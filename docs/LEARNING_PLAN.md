@@ -89,6 +89,9 @@ intercepted syscall.
 
 ## Stage 2 — File System Virtualization (README Phase 2)
 
+> ✅ Complete — learning document: [`docs/stages/stage-2-file-system.md`](stages/stage-2-file-system.md)
+> ([commit `32b3421`](https://github.com/hustxiaoc/microvisor/commit/32b342162369288b333c60b7ab24964a11c49ab0))
+
 Run real programs that touch files, without the Sentry ever opening a host file.
 
 **Concepts to learn**
