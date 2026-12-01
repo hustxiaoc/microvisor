@@ -13,6 +13,27 @@ Legend:
 - 🟡 **partial** — implemented for a subset of cases; the rest is refused
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 
+## Stage 3 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `socket` | 41 | ✅ | AF_INET only (`EAFNOSUPPORT` otherwise); `SOCK_STREAM`/`SOCK_DGRAM`; `SOCK_NONBLOCK` honored. |
+| `bind` | 49 | ✅ | TCP records the port (bound at listen); UDP binds immediately (port 0 → ephemeral). |
+| `listen` | 50 | 🟡 | Backlog ignored: smoltcp queues one pending connection per listener. |
+| `connect` | 42 | ✅ | Blocking (20s cap) or `EINPROGRESS` on non-blocking sockets; completion via `poll` + `SO_ERROR`. |
+| `accept` | 43 | ✅ | The established smoltcp socket moves to the new fd; a fresh listener replaces it. Blocking or `EAGAIN`. |
+| `sendto`, `send`, `write`-on-socket | 44 | ✅ | TCP partial sends; UDP auto-binds ephemeral; `EISCONN` on TCP+dest. |
+| `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | TCP EOF → 0; UDP reports source; `MSG_DONTWAIT` → `EAGAIN`. |
+| `sendmsg` | 46 | 🟡 | Iovecs + address; ancillary data refused (`EOPNOTSUPP`). Fully virtualized since the handoff moved to `pidfd_getfd`. |
+| `recvmsg` | 47 | 🟡 | Iovec scatter, UDP source in `msg_name`, `msg_flags`=0; no ancillary data. |
+| `shutdown` | 48 | 🟡 | SHUT_WR/SHUT_RDWR send FIN; SHUT_RD is a local no-op. |
+| `getsockname`, `getpeername` | 51, 52 | ✅ | From smoltcp endpoints; `ENOTCONN` when unconnected. |
+| `setsockopt` | 54 | 🟡 | Accepted as no-ops (documented). |
+| `getsockopt` | 55 | 🟡 | `SO_ERROR` (async-connect channel, clears on read) and `SO_TYPE`; rest `ENOPROTOOPT`. |
+| `poll` | 7 | ✅ | Aggregates sockets (smoltcp readiness), files (always ready), stdio (native poll). |
+| `ppoll` | 271 | ✅ | Timespec timeout; sigmask ignored until Stage 4 signals. |
+| `epoll_*` | — | ⬜ | Stage 4. |
+
 ## Stage 2 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |

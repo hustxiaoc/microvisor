@@ -17,6 +17,7 @@
 pub mod elf;
 pub mod errno;
 pub mod p9;
+pub mod socket;
 pub mod syscall;
 
 /// Page size on x86_64 Linux. The kernel guarantees 4096 for the base page;

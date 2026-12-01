@@ -250,3 +250,186 @@ fn relative_paths_resolve_from_virtual_cwd() {
     assert_eq!(code, 0);
     assert_eq!(out, "welcome\n");
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3: network stack
+// ---------------------------------------------------------------------------
+
+/// Run a command, returning success; helper for the veth plumbing.
+fn run_ok(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// A veth pair for network tests: host side has `<subnet>.1/30`, the sandbox
+/// side is left unconfigured (the netstack uses its MAC and `<subnet>.2`).
+/// Tears itself down on Drop.
+struct VethPair {
+    host: String,
+    sandbox: String,
+    subnet: String,
+}
+
+impl VethPair {
+    /// Create and configure a pair. Returns `None` (test skips) when sudo or
+    /// iproute2 are unavailable.
+    fn setup(tag: &str, subnet: &str) -> Option<Self> {
+        if !run_ok("sudo", &["-n", "true"]) || !run_ok("ip", &["-V"]) {
+            eprintln!("SKIP: network tests need passwordless sudo and iproute2");
+            return None;
+        }
+        // Interface names are capped at 15 bytes: mv<pid-low-hex><tag>[hs].
+        let base = format!("mv{:x}{tag}", std::process::id() & 0xffff);
+        let pair = VethPair {
+            host: format!("{base}h"),
+            sandbox: format!("{base}s"),
+            subnet: subnet.to_string(),
+        };
+        let ok = run_ok(
+            "sudo",
+            &["-n", "ip", "link", "add", &pair.host, "type", "veth", "peer", "name", &pair.sandbox],
+        ) && run_ok("sudo", &["-n", "ip", "link", "set", &pair.host, "up"])
+            && run_ok("sudo", &["-n", "ip", "link", "set", &pair.sandbox, "up"])
+            && run_ok(
+                "sudo",
+                &["-n", "ip", "addr", "add", &format!("{subnet}.1/30"), "dev", &pair.host],
+            );
+        if !ok {
+            eprintln!("SKIP: veth setup failed");
+            let _ = run_ok("sudo", &["-n", "ip", "link", "del", &pair.host]);
+            return None;
+        }
+        Some(pair)
+    }
+
+    /// The `--net` spec for the sandbox side.
+    fn net_spec(&self) -> String {
+        format!("{}={subnet}.2/30", self.sandbox, subnet = self.subnet)
+    }
+}
+
+impl Drop for VethPair {
+    fn drop(&mut self) {
+        // Deleting one end removes the pair.
+        let _ = run_ok("sudo", &["-n", "ip", "link", "del", &self.host]);
+    }
+}
+
+/// A host-side server process, killed on Drop.
+struct ServerGuard(std::process::Child);
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Wait until a TCP port accepts connections (server readiness).
+fn wait_for_port(ip: &str, port: u16) -> bool {
+    let addr = format!("{ip}:{port}");
+    for _ in 0..250 {
+        if std::net::TcpStream::connect(&addr).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+/// Run microvisor under sudo (the AF_PACKET bridge needs CAP_NET_RAW).
+fn run_mv_net(binary: &Path, net_spec: &str, args: &[&str]) -> (String, String, i32) {
+    let microvisor = env!("CARGO_BIN_EXE_microvisor");
+    let mut cmd = Command::new("sudo");
+    cmd.arg("-n").arg(microvisor).arg("run").arg("--net").arg(net_spec);
+    cmd.arg(binary).args(args);
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sudo microvisor");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait().expect("try_wait") {
+            Some(status) => {
+                let out = child.wait_with_output().expect("collect output");
+                return (
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                    String::from_utf8_lossy(&out.stderr).into_owned(),
+                    status.code().unwrap_or(-1),
+                );
+            }
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                panic!("networked sandbox timed out");
+            }
+        }
+    }
+}
+
+/// The Stage 3 milestone: an HTTP GET from inside the sandbox, over a TCP
+/// connection driven entirely by the in-Sentry netstack.
+#[test]
+fn http_get_through_netstack() {
+    let Some(http) = build_fixture("http") else { return };
+    let Some(veth) = VethPair::setup("h", "10.200.0") else { return };
+
+    // Host-side HTTP server on the veth host address.
+    let www = fixture_dir().join("www");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("index.html"), "microvisor-net-ok\n").unwrap();
+    let server = Command::new("python3")
+        .args(["-m", "http.server", "18080", "--bind", "10.200.0.1", "--directory"])
+        .arg(&www)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn http server");
+    let _server = ServerGuard(server);
+    assert!(wait_for_port("10.200.0.1", 18080), "http server did not start");
+
+    let (out, err, code) = run_mv_net(
+        &http,
+        &veth.net_spec(),
+        &["10.200.0.1", "18080", "/index.html"],
+    );
+    eprintln!("--- sandbox stderr ---\n{err}");
+    assert_eq!(code, 0, "http fixture failed; stderr:\n{err}");
+    assert!(out.contains("microvisor-net-ok"), "unexpected body: {out}");
+}
+
+/// UDP echo through the netstack: sendto/recvfrom with source reporting.
+#[test]
+fn udp_echo_through_netstack() {
+    let Some(udp) = build_fixture("udp_echo") else { return };
+    let Some(veth) = VethPair::setup("u", "10.200.1") else { return };
+
+    // Host-side UDP echo server (python one-liner).
+    let script = "import socket\n\
+                  s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)\n\
+                  s.bind(('10.200.1.1',19099))\n\
+                  while True:\n\
+                  \td,a=s.recvfrom(1024)\n\
+                  \ts.sendto(d,a)\n";
+    let server = Command::new("python3")
+        .args(["-c", script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn udp echo server");
+    let _server = ServerGuard(server);
+    std::thread::sleep(Duration::from_millis(300)); // UDP has no connect to probe
+
+    let (out, err, code) = run_mv_net(&udp, &veth.net_spec(), &["10.200.1.1", "19099"]);
+    eprintln!("--- sandbox stderr ---\n{err}");
+    assert_eq!(code, 0, "udp fixture failed; stderr:\n{err}");
+    assert!(out.contains("ping"), "unexpected reply: {out}");
+    assert!(out.contains("10.200.1.1:19099"), "wrong source: {out}");
+}

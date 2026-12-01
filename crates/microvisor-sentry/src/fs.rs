@@ -24,6 +24,51 @@
 use std::collections::BTreeMap;
 
 use microvisor_abi::errno;
+use microvisor_abi::socket::SockAddrIn;
+use microvisor_netstack::SocketHandle;
+
+/// What kind of transport a socket fd carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SockKind {
+    /// TCP (`SOCK_STREAM`).
+    Tcp,
+    /// UDP (`SOCK_DGRAM`).
+    Udp,
+}
+
+/// The lifecycle state of a socket fd — the Sentry's own bookkeeping, since
+/// smoltcp tracks protocol state but not *syscall-level* state (is this fd
+/// a listener? was connect() started non-blocking?).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SockState {
+    /// `socket()` returned; not yet bound or connected.
+    Fresh,
+    /// TCP: `bind()` recorded a port (0 = pick ephemeral at listen).
+    Bound(u16),
+    /// TCP: `listen()` done; accept()able.
+    Listening,
+    /// TCP: `connect()` started on a non-blocking socket, not yet complete.
+    Connecting,
+    /// TCP established; UDP: bound (and optionally peer-connected).
+    Connected,
+}
+
+/// A socket fd's entry in the virtual fd table.
+#[derive(Debug)]
+pub struct SocketEntry {
+    /// The smoltcp socket this fd refers to.
+    pub handle: SocketHandle,
+    /// TCP or UDP.
+    pub kind: SockKind,
+    /// Syscall-level lifecycle.
+    pub state: SockState,
+    /// UDP `connect()`ed peer (UDP connect is local bookkeeping only).
+    pub peer: Option<SockAddrIn>,
+    /// Pending `SO_ERROR` value (e.g. async connect refusal).
+    pub pending_error: i32,
+    /// `SOCK_NONBLOCK` was requested.
+    pub nonblocking: bool,
+}
 
 /// What one sandbox fd refers to.
 #[derive(Debug)]
@@ -52,9 +97,11 @@ pub enum FdEntry {
         /// `getdents64` resume cookie (the last `d_off` returned).
         offset: u64,
     },
+    /// A socket living in the netstack (Stage 3).
+    Socket(SocketEntry),
     /// One of the child's few *real* fds from before the jump (the
-    /// notification fd and the handoff socket). They must really close in
-    /// the child, so `close` on them answers CONTINUE instead of clunking.
+    /// notification fd). It must really close in the child, so `close` on
+    /// it answers CONTINUE instead of clunking.
     RealFd {
         /// The fd number in the child.
         fd: i32,

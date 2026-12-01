@@ -143,18 +143,27 @@ Give sandboxed programs real TCP/UDP sockets that terminate inside the Sentry.
 - `poll`/`epoll` semantics and how they aggregate heterogeneous fds.
 
 **Implementation tasks**
-- [ ] `microvisor-netstack` crate: embed `smoltcp`, create a virtual interface.
-- [ ] `AF_PACKET` bridge: host NIC ↔ smoltcp device (requires `CAP_NET_RAW`).
-- [ ] Socket syscalls mapped onto smoltcp: `socket`, `bind`, `listen`, `connect`,
+- [x] `microvisor-netstack` crate: embed `smoltcp`, create a virtual interface.
+- [x] `AF_PACKET` bridge: host NIC ↔ smoltcp device (requires `CAP_NET_RAW`).
+      Includes the CHECKSUM_PARTIAL lesson: RX checksum verification must be
+      disabled or veth/NIC offload frames are dropped (see the stage doc).
+- [x] Socket syscalls mapped onto smoltcp: `socket`, `bind`, `listen`, `connect`,
       `accept`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`, `getsockname`,
       `getpeername`, `setsockopt`/`getsockopt` (minimal subset).
-- [ ] Integrate socket fds into the virtual fd table alongside file fds.
-- [ ] `poll`/`ppoll` aggregation over packet fds and internal queues.
-- [ ] Tests: a minimal TCP client fetching an HTTP response; a UDP echo.
+- [x] Integrate socket fds into the virtual fd table alongside file fds
+      → `FdEntry::Socket`.
+- [x] `poll`/`ppoll` aggregation over packet fds and internal queues
+      → `sentry::sock::poll_common`.
+- [x] Bonus (enabler): replaced the `sendmsg`-based fd handoff with
+      `pidfd_getfd` + a shared page — the sandbox filter allow-list is now
+      **empty**; every syscall is mediated.
+- [x] Tests: a minimal TCP client fetching an HTTP response; a UDP echo
+      (both over a veth pair under sudo, with skip logic).
 
-**Milestone:** a static `curl`-like client inside the sandbox completes an HTTP GET
-against a real host; a host-side `tcpdump` shows the traffic arriving via the NIC,
-not via the Gofer.
+**Milestone:** ✅ **PASSED** (2026-12-01) — a static HTTP client inside the sandbox
+completed `GET /index.html` against a host server (HTTP/1.0 200 OK), and host-side
+`tcpdump` on the veth NIC shows the full TCP flow (SYN, SYN-ACK, ACK, GET,
+response, FIN) arriving via the NIC — never via the Gofer.
 
 **Study material**
 - `man 7 socket`, `man 7 packet`, `man 2 epoll`

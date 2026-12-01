@@ -42,9 +42,12 @@ fn print_usage() {
         "microvisor — a learning-oriented gVisor reimplementation in Rust\n\
          \n\
          USAGE:\n\
-         \x20   microvisor run [--root DIR] <binary> [args...]\n\
-         \x20                                   run a static x86_64 binary in the sandbox,\n\
-         \x20                                   with DIR as its file-system root (default: /)\n\
+         \x20   microvisor run [--root DIR] [--net IFACE=CIDR[,GW]] <binary> [args...]\n\
+         \x20                                   run a static x86_64 binary in the sandbox\n\
+         \x20                                     --root DIR      sandbox file-system root (default /)\n\
+         \x20                                     --net I=C[,GW]  bridge IFACE; sandbox address CIDR\n\
+         \x20                                                     (e.g. --net mv1=10.0.0.2/30,10.0.0.1)\n\
+         \x20                                                     requires CAP_NET_RAW (e.g. sudo)\n\
          \x20   microvisor demo-getpid          run the Stage 0 milestone demo\n\
          \n\
          ENVIRONMENT:\n\
@@ -52,28 +55,70 @@ fn print_usage() {
     );
 }
 
-/// `microvisor run [--root DIR] <binary> [args...]`: spawn the sandbox,
-/// supervise it to completion, and propagate its exit status.
+/// Parse `--net IFACE=CIDR[,GW]` into a NetConfig.
+fn parse_net(spec: &str) -> Result<microvisor_netstack::NetConfig, String> {
+    let (iface, rest) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("--net expects IFACE=CIDR[,GW], got {spec:?}"))?;
+    let (cidr, gw) = match rest.split_once(',') {
+        Some((c, g)) => (c, Some(g)),
+        None => (rest, None),
+    };
+    let (ip, prefix) = cidr
+        .split_once('/')
+        .ok_or_else(|| format!("--net CIDR needs a prefix length, got {cidr:?}"))?;
+    Ok(microvisor_netstack::NetConfig {
+        iface: iface.to_string(),
+        ip: ip.parse().map_err(|_| format!("bad IP {ip:?}"))?,
+        prefix: prefix.parse().map_err(|_| format!("bad prefix {prefix:?}"))?,
+        gateway: match gw {
+            Some(g) => Some(g.parse().map_err(|_| format!("bad gateway {g:?}"))?),
+            None => None,
+        },
+    })
+}
+
+/// `microvisor run [--root DIR] [--net ...] <binary> [args...]`: spawn the
+/// sandbox, supervise it to completion, and propagate its exit status.
 fn run_command(args: &[String]) -> io::Result<ExitCode> {
     // Accept an optional `--` separator: `microvisor run -- /bin/hello a b`.
-    let args = if args.first().map(String::as_str) == Some("--") {
+    let mut args = if args.first().map(String::as_str) == Some("--") {
         &args[1..]
     } else {
         args
     };
 
-    // Parse the optional `--root DIR` (the sandbox's file-system root).
-    let (root, cmd) = match args.first().map(String::as_str) {
-        Some("--root") => {
-            let Some(dir) = args.get(1) else {
-                print_usage();
-                return Ok(ExitCode::from(2));
-            };
-            (std::path::PathBuf::from(dir), &args[2..])
+    // Parse the optional flags (order-independent, before the binary).
+    let mut root = std::path::PathBuf::from("/");
+    let mut net = None;
+    loop {
+        match args.first().map(String::as_str) {
+            Some("--root") => {
+                let Some(dir) = args.get(1) else {
+                    print_usage();
+                    return Ok(ExitCode::from(2));
+                };
+                root = std::path::PathBuf::from(dir);
+                args = &args[2..];
+            }
+            Some("--net") => {
+                let Some(spec) = args.get(1) else {
+                    print_usage();
+                    return Ok(ExitCode::from(2));
+                };
+                match parse_net(spec) {
+                    Ok(cfg) => net = Some(cfg),
+                    Err(msg) => {
+                        eprintln!("microvisor: {msg}");
+                        return Ok(ExitCode::from(2));
+                    }
+                }
+                args = &args[2..];
+            }
+            _ => break,
         }
-        _ => (std::path::PathBuf::from("/"), args),
-    };
-    let Some(program) = cmd.first() else {
+    }
+    let Some(program) = args.first() else {
         print_usage();
         return Ok(ExitCode::from(2));
     };
@@ -82,7 +127,7 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
     // and harmless because the sandbox cannot exec or affect the host.
     let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
 
-    let sandbox = supervisor::spawn(program, cmd, &envp, &root)?;
+    let sandbox = supervisor::spawn(program, args, &envp, &root, net.as_ref())?;
     let status = sandbox.run()?;
     Ok(exit_code_of(&status))
 }

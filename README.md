@@ -215,7 +215,8 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 | `cat`, `ls`, `head` | 2 | ✅ passing (cat, ls) |
 | Path confinement (`..`, symlink escapes) | 2 | ✅ tested |
 | Shell scripts (`sh -c`) | 2 | ⬜ planned (needs Stage 4 processes) |
-| TCP client (`curl` subset) | 3 | ⬜ planned |
+| TCP client (HTTP GET) | 3 | ✅ passing |
+| UDP client (echo) | 3 | ✅ passing |
 | Multi-process programs | 4 | ⬜ planned |
 | `epoll`-based servers | 4 | ⬜ planned |
 

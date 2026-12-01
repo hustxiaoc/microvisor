@@ -27,6 +27,8 @@ pub const SYS_MPROTECT: i32 = 10;
 pub const SYS_MUNMAP: i32 = 11;
 /// `brk(addr)`
 pub const SYS_BRK: i32 = 12;
+/// `poll(fds, nfds, timeout)` — Stage 3 aggregates sockets, files, and stdio.
+pub const SYS_POLL: i32 = 7;
 /// `ioctl(fd, request, ...)` — trapped so unknown ioctls get a clean ENOSYS
 /// instead of executing against a host fd the sandbox should not own.
 pub const SYS_IOCTL: i32 = 16;
@@ -36,9 +38,33 @@ pub const SYS_WRITEV: i32 = 20;
 pub const SYS_ACCESS: i32 = 21;
 /// `getpid()`
 pub const SYS_GETPID: i32 = 39;
-/// `sendmsg(fd, msghdr, flags)` — allow-listed in the sandbox filter for the
-/// one-time notification-fd handoff; see `sentry::supervisor`.
+/// `socket(domain, type, protocol)` — Stage 3: AF_INET only, via the netstack.
+pub const SYS_SOCKET: i32 = 41;
+/// `connect(sockfd, addr, len)`
+pub const SYS_CONNECT: i32 = 42;
+/// `accept(sockfd, addr, len)`
+pub const SYS_ACCEPT: i32 = 43;
+/// `sendto(sockfd, buf, len, flags, dest, addrlen)`
+pub const SYS_SENDTO: i32 = 44;
+/// `recvfrom(sockfd, buf, len, flags, src, addrlen)`
+pub const SYS_RECVFROM: i32 = 45;
+/// `sendmsg(sockfd, msghdr, flags)` — fully virtualized since Stage 3 (the
+/// fd handoff that once required allow-listing it uses `pidfd_getfd` now).
 pub const SYS_SENDMSG: i32 = 46;
+/// `recvmsg(sockfd, msghdr, flags)`
+pub const SYS_RECVMSG: i32 = 47;
+/// `shutdown(sockfd, how)`
+pub const SYS_SHUTDOWN: i32 = 48;
+/// `bind(sockfd, addr, len)`
+pub const SYS_BIND: i32 = 49;
+/// `listen(sockfd, backlog)`
+pub const SYS_LISTEN: i32 = 50;
+/// `getsockname(sockfd, addr, len)` / `getpeername(sockfd, addr, len)`
+pub const SYS_GETSOCKNAME: i32 = 51;
+pub const SYS_GETPEERNAME: i32 = 52;
+/// `setsockopt` / `getsockopt` (minimal subset: SO_ERROR, SO_TYPE)
+pub const SYS_SETSOCKOPT: i32 = 54;
+pub const SYS_GETSOCKOPT: i32 = 55;
 /// `exit(code)` — terminate the calling *thread*.
 pub const SYS_EXIT: i32 = 60;
 /// `uname(struct utsname *)`
@@ -84,6 +110,9 @@ pub const SYS_GETRANDOM: i32 = 318;
 /// `clock_gettime(clk, ts)` — reached only when no vDSO is present (our
 /// loader provides none), so it must be answered.
 pub const SYS_CLOCK_GETTIME: i32 = 228;
+/// `ppoll(fds, nfds, timeout_ts, sigmask, sigsetsize)` — what glibc's
+/// `poll(3)` actually invokes.
+pub const SYS_PPOLL: i32 = 271;
 /// `readlink(path, buf, size)` — legacy form of `readlinkat(AT_FDCWD, ...)`.
 pub const SYS_READLINK: i32 = 89;
 /// `newfstatat(dirfd, path, stat, flags)` — the modern stat variant.

@@ -5,6 +5,7 @@ members = [
     ".",
     "crates/microvisor-abi",
     "crates/microvisor-gofer",
+    "crates/microvisor-netstack",
     "crates/microvisor-sentry",
 ]
 resolver = "2"
@@ -25,5 +26,6 @@ name = "syscalls"
 path = "tests/syscalls.rs"
 
 [dependencies]
+microvisor-netstack = { path = "crates/microvisor-netstack" }
 microvisor-sentry = { path = "crates/microvisor-sentry" }
 libc = "0.2"

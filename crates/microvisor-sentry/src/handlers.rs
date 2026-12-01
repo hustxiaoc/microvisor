@@ -32,6 +32,7 @@ use std::sync::Mutex;
 
 use microvisor_abi::errno;
 use microvisor_abi::syscall::*;
+use microvisor_netstack::NetStack;
 
 use crate::child_mem;
 use crate::fs::{FdEntry, FsState};
@@ -49,22 +50,33 @@ pub struct ToyMemory {
     pub mmap_arena: Arena,
 }
 
-/// The Stage 2 "kernel": everything needed to answer one notification.
+/// The Stage 3 "kernel": everything needed to answer one notification.
+///
+/// Fields are `pub(crate)` so the socket handlers in `crate::sock` (a second
+/// `impl Kernel` block) can reach them.
 pub struct Kernel {
     /// PID of the sandboxed child (for `process_vm_*` memory access).
-    child_pid: libc::pid_t,
+    pub(crate) child_pid: libc::pid_t,
     /// Memory model.
-    mem: Mutex<ToyMemory>,
+    pub(crate) mem: Mutex<ToyMemory>,
     /// Virtual fd table + cwd.
-    fs: Mutex<FsState>,
+    pub(crate) fs: Mutex<FsState>,
     /// The Gofer connection (all host file I/O goes through it).
-    gofer: Mutex<P9Client>,
+    pub(crate) gofer: Mutex<P9Client>,
+    /// The network stack, if the sandbox was started with `--net`.
+    pub(crate) net: Mutex<Option<NetStack>>,
 }
 
 impl Kernel {
     /// Build the kernel state from the executed load plan, the initial fd
-    /// state, and a connected Gofer client.
-    pub fn new(child_pid: libc::pid_t, plan: LoadPlan, fs: FsState, gofer: P9Client) -> Self {
+    /// state, a connected Gofer client, and an optional netstack.
+    pub fn new(
+        child_pid: libc::pid_t,
+        plan: LoadPlan,
+        fs: FsState,
+        gofer: P9Client,
+        net: Option<NetStack>,
+    ) -> Self {
         let mem = ToyMemory {
             brk: plan.brk,
             mmap_arena: Arena::new(plan.mmap_arena),
@@ -74,6 +86,7 @@ impl Kernel {
             mem: Mutex::new(mem),
             fs: Mutex::new(fs),
             gofer: Mutex::new(gofer),
+            net: Mutex::new(net),
         }
     }
 
@@ -120,6 +133,24 @@ impl Kernel {
             SYS_FACCESSAT2 => self.sys_faccessat(a[0], a[1], a[2]), // flags ignored (documented)
             SYS_MKDIRAT => self.sys_mkdirat(a[0], a[1], a[2]),
             SYS_UNLINKAT => self.sys_unlinkat(a[0], a[1], a[2]),
+
+            // -- Virtualized: sockets (Stage 3, implemented in crate::sock) --
+            SYS_SOCKET => self.sys_socket(a[0], a[1], a[2]),
+            SYS_BIND => self.sys_bind(a[0], a[1], a[2]),
+            SYS_LISTEN => self.sys_listen(a[0], a[1]),
+            SYS_CONNECT => self.sys_connect(a[0], a[1], a[2]),
+            SYS_ACCEPT => self.sys_accept(a[0], a[1], a[2]),
+            SYS_SENDTO => self.sys_sendto(a[0], a[1], a[2], a[3], a[4], a[5]),
+            SYS_RECVFROM => self.sys_recvfrom(a[0], a[1], a[2], a[3], a[4], a[5]),
+            SYS_SENDMSG => self.sys_sendmsg(a[0], a[1], a[2]),
+            SYS_RECVMSG => self.sys_recvmsg(a[0], a[1], a[2]),
+            SYS_SHUTDOWN => self.sys_shutdown(a[0], a[1]),
+            SYS_GETSOCKNAME => self.sys_getsockname(a[0], a[1], a[2], false),
+            SYS_GETPEERNAME => self.sys_getsockname(a[0], a[1], a[2], true),
+            SYS_SETSOCKOPT => self.sys_setsockopt(a[0], a[1], a[2], a[3], a[4]),
+            SYS_GETSOCKOPT => self.sys_getsockopt(a[0], a[1], a[2], a[3], a[4]),
+            SYS_POLL => self.sys_poll(a[0], a[1], a[2] as i32),
+            SYS_PPOLL => self.sys_ppoll(a[0], a[1], a[2], a[3]),
 
             // -- Virtualized: memory (Stage 1) -------------------------------
             SYS_BRK => self.sys_brk(a[0]),
@@ -212,6 +243,11 @@ impl Kernel {
                 }
             }
             Some(FdEntry::Dir { .. }) => Response::ReturnErrno(errno::EISDIR),
+            Some(FdEntry::Socket(_)) => {
+                // read(2) on a socket is recv(2) without flags or address.
+                drop(fs);
+                self.sys_recvfrom(fd as u64, buf, count, 0, 0, 0)
+            }
             _ => Response::ReturnErrno(errno::EBADF),
         }
     }
@@ -248,6 +284,12 @@ impl Kernel {
                     }
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
                 }
+            }
+            Some(FdEntry::Socket(_)) => {
+                // write(2) on a socket is send(2) without flags or address.
+                drop(fs);
+                drop(data); // re-read inside the sendto path
+                self.sys_sendto(fd as u64, buf, count, 0, 0, 0)
             }
             _ => Response::ReturnErrno(errno::EBADF),
         }
@@ -321,6 +363,13 @@ impl Kernel {
                 Response::ReturnValue(0)
             }
             Some(FdEntry::Stdio { .. }) => Response::ReturnValue(0),
+            Some(FdEntry::Socket(entry)) => {
+                // Tear down the smoltcp socket: FIN for connected TCP, then
+                // drop it from the socket set.
+                drop(fs);
+                self.sock_destroy(entry);
+                Response::ReturnValue(0)
+            }
             Some(FdEntry::RealFd { .. }) => Response::Continue,
             None => Response::ReturnErrno(errno::EBADF),
         }
@@ -401,6 +450,22 @@ impl Kernel {
                         Ok(s) => s,
                         Err(e) => return Response::ReturnErrno(errno_of(&e)),
                     }
+                }
+                Some(FdEntry::Socket(_)) => {
+                    // Sockets have no Gofer stat; synthesize a minimal
+                    // S_IFSOCK struct stat (glibc only checks the type).
+                    drop(fs);
+                    // SAFETY: zeroed stat is a valid value to fill fields of.
+                    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                    st.st_mode = libc::S_IFSOCK as libc::mode_t;
+                    // SAFETY: reading the 144 bytes of a valid struct stat.
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            &st as *const libc::stat as *const u8,
+                            size_of::<libc::stat>(),
+                        )
+                    }
+                    .to_vec()
                 }
                 _ => return Response::ReturnErrno(errno::EBADF),
             }
@@ -707,6 +772,22 @@ fn syscall_name(nr: i32) -> String {
         SYS_WRITEV => "writev",
         SYS_ACCESS => "access",
         SYS_GETPID => "getpid",
+        SYS_SOCKET => "socket",
+        SYS_CONNECT => "connect",
+        SYS_ACCEPT => "accept",
+        SYS_SENDTO => "sendto",
+        SYS_RECVFROM => "recvfrom",
+        SYS_SENDMSG => "sendmsg",
+        SYS_RECVMSG => "recvmsg",
+        SYS_SHUTDOWN => "shutdown",
+        SYS_BIND => "bind",
+        SYS_LISTEN => "listen",
+        SYS_GETSOCKNAME => "getsockname",
+        SYS_GETPEERNAME => "getpeername",
+        SYS_SETSOCKOPT => "setsockopt",
+        SYS_GETSOCKOPT => "getsockopt",
+        SYS_POLL => "poll",
+        SYS_PPOLL => "ppoll",
         SYS_EXIT => "exit",
         SYS_UNAME => "uname",
         SYS_READLINK => "readlink",

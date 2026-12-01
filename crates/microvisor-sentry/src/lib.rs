@@ -32,6 +32,7 @@ pub mod loader;
 pub mod mem;
 pub mod p9client;
 pub mod seccomp;
+pub mod sock;
 pub mod supervisor;
 
 /// Trace logging, enabled when `RUST_LOG` contains `trace` or `debug`
