@@ -342,17 +342,29 @@ fn wait_for_port(ip: &str, port: u16) -> bool {
     false
 }
 
-/// Run microvisor under sudo (the AF_PACKET bridge needs CAP_NET_RAW).
-fn run_mv_net(binary: &Path, net_spec: &str, args: &[&str]) -> (String, String, i32) {
+/// Run microvisor with networking. `use_sudo` is required for the
+/// AF_PACKET backend (CAP_NET_RAW); the tap backend runs WITHOUT it.
+fn run_mv_net_opts(
+    binary: &Path,
+    net_spec: &str,
+    args: &[&str],
+    use_sudo: bool,
+) -> (String, String, i32) {
     let microvisor = env!("CARGO_BIN_EXE_microvisor");
-    let mut cmd = Command::new("sudo");
-    cmd.arg("-n").arg(microvisor).arg("run").arg("--net").arg(net_spec);
+    let mut cmd = if use_sudo {
+        let mut c = Command::new("sudo");
+        c.arg("-n").arg(microvisor);
+        c
+    } else {
+        Command::new(microvisor)
+    };
+    cmd.arg("run").arg("--net").arg(net_spec);
     cmd.arg(binary).args(args);
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn sudo microvisor");
+        .expect("spawn microvisor");
 
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -372,6 +384,77 @@ fn run_mv_net(binary: &Path, net_spec: &str, args: &[&str]) -> (String, String, 
             }
         }
     }
+}
+
+/// Run microvisor under sudo (the AF_PACKET bridge needs CAP_NET_RAW).
+fn run_mv_net(binary: &Path, net_spec: &str, args: &[&str]) -> (String, String, i32) {
+    run_mv_net_opts(binary, net_spec, args, true)
+}
+
+/// A persistent tap device owned by the current user, for sudo-less runs.
+/// Created (once, with sudo — the only privileged step) and deleted on Drop.
+struct TapGuard {
+    name: String,
+}
+
+impl TapGuard {
+    /// Create and configure a persistent tap. Returns `None` (test skips)
+    /// when sudo/iproute2 are unavailable for the one-time setup.
+    fn setup(tag: &str, subnet: &str) -> Option<Self> {
+        if !run_ok("sudo", &["-n", "true"]) || !run_ok("ip", &["-V"]) {
+            eprintln!("SKIP: tap tests need passwordless sudo for one-time setup");
+            return None;
+        }
+        let name = format!("mt{:x}{tag}", std::process::id() & 0xffff);
+        let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+        let ok = run_ok(
+            "sudo",
+            &["-n", "ip", "tuntap", "add", "dev", &name, "mode", "tap", "user", &user],
+        ) && run_ok(
+            "sudo",
+            &["-n", "ip", "addr", "add", &format!("{subnet}.1/30"), "dev", &name],
+        ) && run_ok("sudo", &["-n", "ip", "link", "set", &name, "up"]);
+        if !ok {
+            eprintln!("SKIP: tap setup failed");
+            let _ = run_ok("sudo", &["-n", "ip", "link", "del", &name]);
+            return None;
+        }
+        Some(TapGuard { name })
+    }
+}
+
+impl Drop for TapGuard {
+    fn drop(&mut self) {
+        let _ = run_ok("sudo", &["-n", "ip", "link", "del", &self.name]);
+    }
+}
+
+/// The sudo-less milestone: HTTP GET through a persistent tap, with the
+/// microvisor process running entirely unprivileged.
+#[test]
+fn http_get_through_tap_without_sudo() {
+    let Some(http) = build_fixture("http") else { return };
+    let Some(tap) = TapGuard::setup("h", "10.203.0") else { return };
+
+    let www = fixture_dir().join("www-tap");
+    std::fs::create_dir_all(&www).unwrap();
+    std::fs::write(www.join("index.html"), "microvisor-tap-ok\n").unwrap();
+    let server = Command::new("python3")
+        .args(["-m", "http.server", "28081", "--bind", "10.203.0.1", "--directory"])
+        .arg(&www)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn http server");
+    let _server = ServerGuard(server);
+    assert!(wait_for_port("10.203.0.1", 28081), "http server did not start");
+
+    // No sudo anywhere below this line: the tap is owned by us.
+    let spec = format!("tap:{}=10.203.0.2/30", tap.name);
+    let (out, err, code) = run_mv_net_opts(&http, &spec, &["10.203.0.1", "28081", "/index.html"], false);
+    eprintln!("--- sandbox stderr ---\n{err}");
+    assert_eq!(code, 0, "tap http fixture failed; stderr:\n{err}");
+    assert!(out.contains("microvisor-tap-ok"), "unexpected body: {out}");
 }
 
 /// The Stage 3 milestone: an HTTP GET from inside the sandbox, over a TCP

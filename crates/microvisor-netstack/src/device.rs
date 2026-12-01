@@ -1,24 +1,28 @@
-//! The `AF_PACKET` host bridge: a `smoltcp::phy::Device` over a raw packet
-//! socket.
+//! The host bridge: a `smoltcp::phy::Device` over either of two kernel
+//! interfaces, chosen by [`Backend`].
 //!
-//! `AF_PACKET` (`man 7 packet`) is the kernel's raw-frame interface: with
-//! `SOCK_RAW` we send and receive complete Ethernet frames on a named
-//! interface. It requires `CAP_NET_RAW` (root or the capability) — the one
-//! privilege the Sentry needs for networking.
+//! - **`AF_PACKET`** (`man 7 packet`): raw Ethernet frames on an *existing*
+//!   interface. Needs `CAP_NET_RAW` (root or the file capability). Good for
+//!   bridging onto real NICs and veth pairs.
+//! - **TUN/TAP** (`man 4 tun`): a virtual interface whose "wire" is a file
+//!   descriptor. Root creates a *persistent* tap once
+//!   (`ip tuntap add dev mv0 mode tap user $USER`); after that, opening it
+//!   needs **no privileges at all** — the fully sudo-less path.
 //!
 //! Design notes:
 //!
-//! - **Our MAC is the interface's own MAC** (read from sysfs). Frames to it
-//!   are delivered to our socket without promiscuous mode, and the host
-//!   kernel ignores the sandbox's IP traffic because that IP is not assigned
-//!   to any kernel interface — it drops the packets silently, which is why
-//!   this design needs no iptables rules to suppress RSTs (unlike running
-//!   the stack on the host's own IP).
-//! - **Outgoing frames are filtered out on receive.** A packet socket sees
-//!   its own transmissions (`sll_pkttype == PACKET_OUTGOING`); feeding them
-//!   back to smoltcp would corrupt every protocol state machine.
-//! - **The fd is non-blocking.** smoltcp's `Device::receive` is polled, so
-//!   "no frame" must be an immediate `None`, not a sleep.
+//! - **MACs.** For `AF_PACKET` our MAC is the interface's own (frames to it
+//!   arrive without promiscuous mode). For a tap, the kernel side *is* the
+//!   host endpoint and owns the interface's MAC, so the sandbox derives a
+//!   distinct locally-administered one.
+//! - **Checksums are not verified on receive.** veth, taps, and most NICs
+//!   use TX checksum offload (`CHECKSUM_PARTIAL`): the sender leaves the
+//!   transport checksum unfilled because it expects the *receiving hardware*
+//!   to complete it — and we are the receiving "hardware". Verifying those
+//!   frames stalls every connection (found the hard way in Stage 3).
+//! - **The fd is non-blocking** so smoltcp's polled `receive` never sleeps.
+//! - **AF_PACKET echoes** our own transmissions back (`PACKET_OUTGOING`);
+//!   they are filtered. A tap never echoes, so no filter is needed there.
 
 use std::io;
 use std::os::unix::io::RawFd;
@@ -27,7 +31,7 @@ use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 
 /// `ETH_P_ALL` (`linux/if_ether.h`): receive every ethertype; smoltcp drops
-/// what it does not speak. In network byte order for the socket call.
+/// what it does not speak. Network byte order for the socket calls.
 const ETH_P_ALL: u16 = 0x0003;
 
 /// `PACKET_OUTGOING` (`linux/if_packet.h`): `sll_pkttype` for frames sent by
@@ -37,27 +41,49 @@ const PACKET_OUTGOING: u8 = 4;
 /// Broadcast MAC: ARP requests and friends are addressed here.
 const BROADCAST: [u8; 6] = [0xff; 6];
 
-/// An `AF_PACKET` socket bound to one interface, usable as a smoltcp device.
-pub struct AfPacketDevice {
+/// `TUNSETIFF` (`linux/if_tun.h`): attach to a tap interface.
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+/// `IFF_TAP`: Ethernet framing (as opposed to `IFF_TUN`, raw IP).
+const IFF_TAP: i16 = 0x0002;
+/// `IFF_NO_PI`: no extra packet-information header on reads/writes.
+const IFF_NO_PI: i16 = 0x1000;
+
+/// Which kernel mechanism bridges us to the host network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// Raw packet socket on an existing interface (needs `CAP_NET_RAW`).
+    Packet,
+    /// Persistent TUN/TAP device owned by the current user (sudo-less).
+    Tap,
+}
+
+/// A bridged host interface, usable as a smoltcp device.
+pub struct HostDevice {
     fd: RawFd,
+    backend: Backend,
     mac: [u8; 6],
     mtu: usize,
 }
 
-impl AfPacketDevice {
-    /// Open and bind a raw packet socket on `iface`, reading its MAC and MTU
-    /// from sysfs.
+impl HostDevice {
+    /// Open the bridge described by `backend` + `iface`:
+    /// `Packet` binds an AF_PACKET socket to an existing interface;
+    /// `Tap` attaches to a persistent tap device.
     ///
     /// # Errors
-    /// `EPERM` without `CAP_NET_RAW`; `ENODEV` for unknown interfaces.
-    pub fn open(iface: &str) -> io::Result<Self> {
-        // SAFETY: sysfs reads; iface names cannot contain '/' from our CLI
-        // parsing, but even a hostile name just yields ENOENT here.
+    /// `EPERM` without `CAP_NET_RAW` (Packet) or without ownership of the
+    /// tap (Tap); `ENODEV` for unknown interfaces.
+    pub fn open(backend: Backend, iface: &str) -> io::Result<Self> {
+        match backend {
+            Backend::Packet => Self::open_packet(iface),
+            Backend::Tap => Self::open_tap(iface),
+        }
+    }
+
+    /// AF_PACKET on an existing interface, using the interface's own MAC.
+    fn open_packet(iface: &str) -> io::Result<Self> {
         let mac = read_mac(iface)?;
-        let mtu = std::fs::read_to_string(format!("/sys/class/net/{iface}/mtu"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(1500);
+        let mtu = read_mtu(iface);
 
         // SAFETY: socket(2) with constant arguments.
         let fd = unsafe {
@@ -85,7 +111,7 @@ impl AfPacketDevice {
             idx
         };
 
-        // Bind to the interface so send() needs no per-frame addressing.
+        // Bind to the interface so writes need no per-frame addressing.
         // SAFETY: standard sockaddr_ll initialization.
         let addr = libc::sockaddr_ll {
             sll_family: libc::AF_PACKET as libc::c_ushort,
@@ -112,10 +138,66 @@ impl AfPacketDevice {
             return Err(e);
         }
 
-        Ok(Self { fd, mac, mtu })
+        Ok(Self {
+            fd,
+            backend: Backend::Packet,
+            mac,
+            mtu,
+        })
     }
 
-    /// Our interface's MAC — also the sandbox stack's MAC.
+    /// Attach to a persistent tap created by root for this user.
+    fn open_tap(name: &str) -> io::Result<Self> {
+        // SAFETY: opening the tun clone device; world-accessible on typical
+        // systems, and attaching to a user-owned persistent tap needs no
+        // capability.
+        let fd = unsafe {
+            libc::open(
+                c"/dev/net/tun".as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // TUNSETIFF: ifreq = { char name[16]; short flags; ... }.
+        let mut ifreq = [0u8; 40];
+        let name_bytes = name.as_bytes();
+        if name_bytes.len() >= 16 {
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(io::Error::other("tap name too long (15 bytes max)"));
+        }
+        ifreq[..name_bytes.len()].copy_from_slice(name_bytes);
+        ifreq[16..18].copy_from_slice(&(IFF_TAP | IFF_NO_PI).to_le_bytes());
+        // SAFETY: fd is a tun clone device; ifreq is a valid 40-byte buffer.
+        let ret = unsafe { libc::ioctl(fd, TUNSETIFF, ifreq.as_mut_ptr()) };
+        if ret < 0 {
+            let e = io::Error::last_os_error();
+            unsafe {
+                libc::close(fd);
+            }
+            return Err(e);
+        }
+
+        // The tap's kernel-side MAC belongs to the HOST endpoint; the sandbox
+        // must present a different one. Derive a locally-administered unicast
+        // MAC deterministically from it.
+        let mut mac = read_mac(name)?;
+        mac[0] = (mac[0] | 0x02) & 0xfe;
+        mac[5] ^= 0xa5;
+
+        Ok(Self {
+            fd,
+            backend: Backend::Tap,
+            mac,
+            mtu: read_mtu(name),
+        })
+    }
+
+    /// The MAC the sandbox stack presents.
     pub fn mac(&self) -> [u8; 6] {
         self.mac
     }
@@ -126,7 +208,7 @@ impl AfPacketDevice {
     }
 }
 
-impl Drop for AfPacketDevice {
+impl Drop for HostDevice {
     fn drop(&mut self) {
         // SAFETY: we own the fd.
         unsafe {
@@ -153,12 +235,20 @@ fn read_mac(iface: &str) -> io::Result<[u8; 6]> {
     Ok(mac)
 }
 
+/// Read an interface's MTU from sysfs, defaulting to 1500.
+fn read_mtu(iface: &str) -> usize {
+    std::fs::read_to_string(format!("/sys/class/net/{iface}/mtu"))
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1500)
+}
+
 /// One received frame, owned.
 pub struct RxToken {
     frame: Vec<u8>,
 }
 
-/// A transmit slot: frames are built in a fresh buffer and sent on consume.
+/// A transmit slot: frames are built in a fresh buffer and written out.
 pub struct TxToken {
     fd: RawFd,
 }
@@ -174,17 +264,18 @@ impl phy::RxToken for RxToken {
 }
 
 impl phy::TxToken for TxToken {
-    /// Build the frame in a scratch buffer, then transmit it verbatim —
-    /// `SOCK_RAW` sends complete Ethernet frames.
+    /// Build the frame in a scratch buffer, then transmit it verbatim.
+    /// `write(2)` works for both backends: a bound AF_PACKET socket sends the
+    /// raw frame out its interface, and a tap fd *is* the wire.
     fn consume<R, F>(self, len: usize, f: F) -> R
     where
         F: FnOnce(&mut [u8]) -> R,
     {
         let mut buf = vec![0u8; len];
         let result = f(&mut buf);
-        // SAFETY: `buf` is valid for its length; a short or failed send only
+        // SAFETY: `buf` is valid for its length; a short or failed write only
         // drops this frame, which TCP treats as ordinary loss.
-        let n = unsafe { libc::send(self.fd, buf.as_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        let n = unsafe { libc::write(self.fd, buf.as_ptr().cast(), buf.len()) };
         if n < 0 {
             // Log-worthy but not fatal; smoltcp will retransmit.
             eprintln!("[netstack] frame tx failed: {}", io::Error::last_os_error());
@@ -193,26 +284,40 @@ impl phy::TxToken for TxToken {
     }
 }
 
-impl Device for AfPacketDevice {
+impl Device for HostDevice {
     type RxToken<'a> = RxToken;
     type TxToken<'a> = TxToken;
 
-    /// Dequeue one frame addressed to us, or `None` if the socket is empty.
+    /// Dequeue one frame addressed to us, or `None` if the queue is empty.
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let mut buf = vec![0u8; self.mtu + 64];
         loop {
-            let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-            let mut from_len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
-            // SAFETY: `buf` and `from` are valid for the call.
-            let n = unsafe {
-                libc::recvfrom(
-                    self.fd,
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                    0,
-                    &mut from as *mut libc::sockaddr_ll as *mut libc::sockaddr,
-                    &mut from_len,
-                )
+            let n = match self.backend {
+                Backend::Packet => {
+                    let mut from: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+                    let mut from_len = size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+                    // SAFETY: `buf` and `from` are valid for the call.
+                    let n = unsafe {
+                        libc::recvfrom(
+                            self.fd,
+                            buf.as_mut_ptr().cast(),
+                            buf.len(),
+                            0,
+                            &mut from as *mut libc::sockaddr_ll as *mut libc::sockaddr,
+                            &mut from_len,
+                        )
+                    };
+                    if n >= 0 && from.sll_pkttype == PACKET_OUTGOING {
+                        continue; // our own transmission echoed back
+                    }
+                    n
+                }
+                // A tap never echoes and is point-to-point: every frame that
+                // arrives is for us.
+                Backend::Tap => {
+                    // SAFETY: `buf` is valid for its length.
+                    unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) }
+                }
             };
             if n < 0 {
                 let e = io::Error::last_os_error();
@@ -224,19 +329,17 @@ impl Device for AfPacketDevice {
                 }
                 return None; // transient errors drop the frame
             }
-            // Skip our own transmissions echoed back by the tap.
-            if from.sll_pkttype == PACKET_OUTGOING {
-                continue;
-            }
             let frame = &buf[..n as usize];
             if frame.len() < 14 {
                 continue; // runt: shorter than an Ethernet header
             }
-            // Accept only frames for our MAC or broadcast; the kernel hands
-            // us everything on a shared medium otherwise.
-            let dst: [u8; 6] = frame[0..6].try_into().unwrap();
-            if dst != self.mac && dst != BROADCAST {
-                continue;
+            if self.backend == Backend::Packet {
+                // A packet socket on a shared medium sees everything; accept
+                // only frames for our MAC or broadcast.
+                let dst: [u8; 6] = frame[0..6].try_into().unwrap();
+                if dst != self.mac && dst != BROADCAST {
+                    continue;
+                }
             }
             return Some((
                 RxToken {
@@ -256,13 +359,8 @@ impl Device for AfPacketDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
         caps.max_transmission_unit = self.mtu;
-        // Do not verify receive checksums. Frames from a veth peer (and from
-        // most NICs) carry CHECKSUM_PARTIAL: the sender's kernel leaves the
-        // transport checksum unfilled because it expects the *receiving*
-        // hardware to complete it — and we are the receiving "hardware".
-        // Dropping those frames as corrupt stalls every connection (found
-        // the hard way: SYN-ACKs arrived and smoltcp silently discarded
-        // them). `Tx` = compute on send, skip verification on receive.
+        // See the module docs: `Tx` = compute on send, skip verification on
+        // receive (offloaded frames carry partial checksums).
         let mut csum = smoltcp::phy::ChecksumCapabilities::default();
         csum.ipv4 = smoltcp::phy::Checksum::Tx;
         csum.tcp = smoltcp::phy::Checksum::Tx;

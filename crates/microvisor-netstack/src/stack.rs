@@ -31,11 +31,13 @@ use smoltcp::socket::{tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 
-use crate::device::AfPacketDevice;
+use crate::device::{Backend, HostDevice};
 
 /// How the sandbox reaches the network.
 pub struct NetConfig {
-    /// Host interface to bridge (e.g. `mv1`, `eth0`).
+    /// Which kernel mechanism bridges us (`AF_PACKET` vs persistent tap).
+    pub backend: Backend,
+    /// Host interface to bridge (e.g. `mv1`, `eth0`, or the tap name).
     pub iface: String,
     /// The sandbox's IPv4 address (must not be assigned to any kernel
     /// interface — the kernel silently dropping "foreign" packets is what
@@ -60,7 +62,7 @@ pub enum TcpRecv {
 
 /// smoltcp + bridge + socket set. One per sandbox.
 pub struct NetStack {
-    device: AfPacketDevice,
+    device: HostDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
     /// Next ephemeral port candidate (49152..=65535, wrapping).
@@ -78,7 +80,7 @@ impl NetStack {
     /// # Errors
     /// `EPERM` without `CAP_NET_RAW`, `ENODEV` for a missing interface.
     pub fn new(config: &NetConfig) -> io::Result<Self> {
-        let mut device = AfPacketDevice::open(&config.iface)?;
+        let mut device = HostDevice::open(config.backend, &config.iface)?;
         let mac = EthernetAddress(device.mac());
         // Interface::new borrows the device only for the call (to read its
         // capabilities); ownership stays with us.

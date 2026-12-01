@@ -24,7 +24,7 @@
 pub mod device;
 pub mod stack;
 
-pub use device::AfPacketDevice;
+pub use device::{Backend, HostDevice};
 pub use stack::{NetConfig, NetStack, TcpRecv};
 
 /// smoltcp socket handle, re-exported so the Sentry can name fd entries.

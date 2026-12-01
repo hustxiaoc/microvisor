@@ -55,11 +55,18 @@ fn print_usage() {
     );
 }
 
-/// Parse `--net IFACE=CIDR[,GW]` into a NetConfig.
+/// Parse `--net [tap:]IFACE=CIDR[,GW]` into a NetConfig. The `tap:` prefix
+/// selects the sudo-less TUN/TAP backend (a persistent tap owned by the
+/// current user, created once by root); the default is AF_PACKET, which
+/// needs CAP_NET_RAW.
 fn parse_net(spec: &str) -> Result<microvisor_netstack::NetConfig, String> {
+    let (backend, spec) = match spec.strip_prefix("tap:") {
+        Some(rest) => (microvisor_netstack::Backend::Tap, rest),
+        None => (microvisor_netstack::Backend::Packet, spec),
+    };
     let (iface, rest) = spec
         .split_once('=')
-        .ok_or_else(|| format!("--net expects IFACE=CIDR[,GW], got {spec:?}"))?;
+        .ok_or_else(|| format!("--net expects [tap:]IFACE=CIDR[,GW], got {spec:?}"))?;
     let (cidr, gw) = match rest.split_once(',') {
         Some((c, g)) => (c, Some(g)),
         None => (rest, None),
@@ -68,6 +75,7 @@ fn parse_net(spec: &str) -> Result<microvisor_netstack::NetConfig, String> {
         .split_once('/')
         .ok_or_else(|| format!("--net CIDR needs a prefix length, got {cidr:?}"))?;
     Ok(microvisor_netstack::NetConfig {
+        backend,
         iface: iface.to_string(),
         ip: ip.parse().map_err(|_| format!("bad IP {ip:?}"))?,
         prefix: prefix.parse().map_err(|_| format!("bad prefix {prefix:?}"))?,

@@ -258,6 +258,39 @@ cargo run --release -p microvisor-cli -- demo-getpid
 Dynamic binaries are rejected until a later stage adds an interpreter; the
 loader error says so explicitly.
 
+### Networking without sudo
+
+The netstack bridges to the host through one of two backends
+(`--net [tap:]IFACE=CIDR[,GW]`):
+
+- **AF_PACKET** (default) needs `CAP_NET_RAW`. Either prefix with `sudo`, or
+  grant the capability to the binary once per build:
+
+  ```bash
+  sudo setcap cap_net_raw+ep target/debug/microvisor
+  ./target/debug/microvisor run --net mv1=10.0.0.2/30 ./http ...
+  ```
+
+  (Rebuilding replaces the file and drops the capability — re-run `setcap`.)
+
+- **TUN/TAP (`tap:` prefix)** runs with **no privileges at all** after a
+  one-time setup by root, which creates a persistent tap owned by you:
+
+  ```bash
+  # once, as root:
+  sudo ip tuntap add dev mv-tap mode tap user $USER
+  sudo ip addr add 10.0.0.1/30 dev mv-tap
+  sudo ip link set mv-tap up
+
+  # forever after, no sudo:
+  ./target/debug/microvisor run --net tap:mv-tap=10.0.0.2/30 ./http 10.0.0.1 8080 /
+  ```
+
+  The tap persists across runs (`sudo ip link del mv-tap` removes it). For
+  internet access rather than host-local services, add NAT on the host:
+  `sudo sysctl -w net.ipv4.ip_forward=1` and a masquerade rule for the tap
+  subnet.
+
 ### Debug
 
 The Sentry logs every intercepted syscall at `TRACE` level:
