@@ -223,7 +223,7 @@ pub fn install_user_notif_filter(trapped: &[i32]) -> io::Result<NotifyFd> {
 /// Mirror of `struct seccomp_data` (`linux/seccomp.h`): the trapped syscall's
 /// number, calling architecture, instruction pointer, and raw arguments.
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct SeccompData {
     /// Syscall number (x86_64 numbering, guarded by the arch check).
     pub nr: i32,
@@ -300,6 +300,8 @@ const SECCOMP_IOCTL_NOTIF_ID_VALID: u32 =
     ioc(IOC_WRITE, SECCOMP_IOC_MAGIC, 2, size_of::<u64>() as u32);
 
 /// A decoded `seccomp_notif`: one trapped syscall, ready to be answered.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct Notification {
     /// Unique id of this notification; required to send the response and to
     /// check the trapped task's liveness via `ID_VALID`.

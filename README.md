@@ -236,7 +236,7 @@ See [`docs/syscalls.md`](docs/syscalls.md) for per-syscall coverage.
 ### Build
 
 ```bash
-git clone https://github.com/<you>/microvisor
+git clone https://github.com/hustxiaoc/microvisor
 cd microvisor
 cargo build --release
 ```
