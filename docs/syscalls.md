@@ -13,6 +13,23 @@ Legend:
 - 🟡 **partial** — implemented for a subset of cases; the rest is refused
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 
+## Stage 4 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `clone`, `fork`, `vfork`, `clone3` | 56–58, 435 | 🟡 | Real clone plus virtual fd/state snapshot; namespace flags refused; `clone3` returns `ENOSYS`. vfork waits until exit. |
+| `execve` | 59 | 🟡 | Static ELF via Gofer and in-process trampoline; no native exec. |
+| `wait4`, `waitid`, `exit`, `exit_group` | 61, 247, 60, 231 | 🔁 | Real parent/child relationships and exit-status encoding; exit drops tracked tasks. |
+| `kill`, `tkill`, `tgkill` | 62, 200, 234 | 🟡 | Virtual dispositions for tracked tasks; caught signals delivered at notification boundaries. |
+| `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending` | 13, 14, 127 | 🟡 | Native x86-64 wire layout, toy per-process signal state. |
+| `rt_sigreturn` | 15 | 🔁 | Kernel restores its own unmodified context. |
+| `rt_sigsuspend`, `sigaltstack` | 130, 131 | 🟡 | Suspend occupies a worker; alternate-stack metadata is stored but not used for delivery. |
+| `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; status flags per slot, no actual advisory locks. |
+| `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, one pending signal per read; no complete timer clock/flag support. |
+| `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, `epoll_pwait` mask ignored. |
+| `chdir`, `fchdir`, `getcwd`, `umask`, `ioctl` | 80, 81, 79, 95, 16 | 🟡 | Virtual cwd and umask; narrow ioctl subset. |
+| `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat` | 257, 0, 5, 267 | 🟡 | Synthetic read-only files; see the [Stage 4 design notes](design/stage-4-boundaries.md). |
+
 ## Stage 3 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -32,7 +49,6 @@ Legend:
 | `getsockopt` | 55 | 🟡 | `SO_ERROR` (async-connect channel, clears on read) and `SO_TYPE`; rest `ENOPROTOOPT`. |
 | `poll` | 7 | ✅ | Aggregates sockets (smoltcp readiness), files (always ready), stdio (native poll). |
 | `ppoll` | 271 | ✅ | Timespec timeout; sigmask ignored until Stage 4 signals. |
-| `epoll_*` | — | ⬜ | Stage 4. |
 
 ## Stage 2 coverage (additions)
 
@@ -50,7 +66,7 @@ Legend:
 | `mkdirat` | 258 | ✅ | Confine-the-parent: `openat2(O_PATH|O_DIRECTORY)` on the parent, then `mkdirat(basename)`. |
 | `unlinkat` | 263 | ✅ | Same pattern; `AT_REMOVEDIR` honored (rmdir). |
 | file `mmap` | 9 | ⬜ | Still `ENODEV` — file mappings need page-cache design, a later stage. |
-| `chdir`, `getcwd`, `dup`, `pipe`, `statx` | — | ⬜ | Default `ENOSYS` arm; add when a fixture demands them. |
+| `statx` | 332 | ⬜ | Default `ENOSYS` arm. |
 
 ## Stage 1 coverage
 
@@ -69,7 +85,7 @@ Legend:
 | `set_tid_address` | 218 | 🔁 | Per-thread kernel bookkeeping. Stage 4 virtualizes with the thread model. |
 | `set_robust_list` | 273 | 🔁 | Same as above. |
 | `rseq` | 334 | 🔁 | Same as above. |
-| `getpid`, `gettid`, `getppid` | 39, 186, 110 | 🔁 | Transparent (real ids) in Stage 1; virtual pid namespace arrives in Stage 4. |
+| `getpid`, `gettid`, `getppid` | 39, 186, 110 | 🔁 | Real ids, including in Stage 4. |
 | `getuid`, `geteuid`, `getgid`, `getegid` | 102–108 | 🔁 | Transparent; user-namespace virtualization is future work. |
 | `uname` | 63 | 🔁 | Transparent; Stage 5 serves a virtual utsname. |
 | `getrandom` | 318 | 🔁 | Transparent; Stage 5 virtualizes randomness/time. |
@@ -98,5 +114,5 @@ Legend:
   Stage 4 must revisit.
 - **Arenas never shrink**: `munmap` in the arena updates only the free
   list; pages stay mapped. Toy scope, documented in `sentry::mem`.
-- **Grandchild lifetime** (from Stage 0): moot — `clone`/`fork` are refused
-  with `ENOSYS`. Returns in Stage 4.
+- **Grandchild lifetime**: catchable CLI signals trigger process-group cleanup.
+  `SIGKILL` of the supervisor does not guarantee descendant cleanup.

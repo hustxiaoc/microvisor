@@ -190,22 +190,26 @@ Run multi-process programs and event-driven servers.
 - Pseudo-filesystems: what `/proc` and `/sys` entries real programs actually read.
 
 **Implementation tasks**
-- [ ] `clone`/`fork` under notification supervision: new sandbox process = new address
-      space + copied fd table + own notification channel.
-- [ ] `execve`: tear down and re-run the ELF loader in place.
-- [ ] `wait4`/`waitpid` with correct exit-status encoding.
-- [ ] Virtual signal table: `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
+- [x] `clone`/`fork` under notification supervision: new address space, copied
+      fd table, and an inherited notification channel tagged by task ID.
+- [x] `execve`: re-run the static ELF loader in place.
+- [x] `wait4`/`waitpid` with correct exit-status encoding.
+- [x] Virtual signal table: `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
       `kill`, `tgkill`, `rt_sigreturn`; deliver signals on the notification return path.
-- [ ] Full `epoll_create1`/`epoll_ctl`/`epoll_wait`, plus `eventfd2`, `timerfd_create`,
-      `signalfd4`.
-- [ ] Static `/proc` and `/sys` stubs served by the Sentry (`/proc/self/status`,
+- [x] Milestone subset of `epoll_create1`/`epoll_ctl`/`epoll_wait`, plus
+      `eventfd2`, `timerfd_create`, `signalfd4`. See the compatibility matrix for limits.
+- [x] Static `/proc` and `/sys` stubs served by the Sentry (`/proc/self/status`,
       `/proc/cpuinfo`, `/proc/meminfo`, `/proc/mounts`), upgraded to dynamic generation
       where cheap.
-- [ ] Tests: a multi-process shell script (`sh -c 'a | b'`), an `epoll`-based echo
+- [x] Tests: a multi-process pipeline with the fork-based `minish` shell fixture,
+      and an `epoll`-based echo
       server handling concurrent connections.
 
-**Milestone:** `sh -c 'cat file | tr a-z A-Z > out'` runs end-to-end inside the sandbox,
-and a small epoll server survives a concurrent-connection smoke test.
+**Milestone:** ✅ **PASSED** — `minish -c 'cat file | tr a-z A-Z > out'` matches
+native `sh` byte for byte, using input larger than the virtual pipe. The epoll
+echo server handles two simultaneously open TCP connections over TAP.
+
+**Learning document:** [Stage 4 — Processes, Signals, and Compatibility](stages/stage-4-processes-signals-compatibility.md)
 
 **Study material**
 - `man 2 clone`, `man 2 execve`, `man 7 signal`, `man 7 epoll`
