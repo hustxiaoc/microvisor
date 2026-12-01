@@ -132,6 +132,9 @@ confinement bug during development (a wrong `RESOLVE_IN_ROOT` constant).
 
 ## Stage 3 — Network Stack (README Phase 3)
 
+> ✅ Complete — learning document: [`docs/stages/stage-3-network-stack.md`](stages/stage-3-network-stack.md)
+> ([commit `95b0876`](https://github.com/hustxiaoc/microvisor/commit/95b0876e4dac1ea3b9681a62acf7674740dc1cd7))
+
 Give sandboxed programs real TCP/UDP sockets that terminate inside the Sentry.
 
 **Concepts to learn**
