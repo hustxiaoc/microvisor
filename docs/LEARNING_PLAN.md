@@ -50,6 +50,9 @@ the supervisor) while its real pid, shown via unfiltered `gettid`, was different
 
 ## Stage 1 — Minimal Viable Kernel (matches README Phase 1)
 
+> ✅ Complete — learning document: [`docs/stages/stage-1-minimal-kernel.md`](stages/stage-1-minimal-kernel.md)
+> ([commit `bdddb46`](https://github.com/hustxiaoc/microvisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0))
+
 Run a static binary that prints and exits.
 
 **Concepts to learn**
