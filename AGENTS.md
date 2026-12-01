@@ -71,6 +71,13 @@ preference:
    binary; note divergences in the test or design notes.
 5. **Document deviations.** Whenever our behavior intentionally differs from native Linux
    or from gVisor, record it in `docs/design/` with the rationale.
+6. **Stage completion requires a learning document.** When a stage's milestone passes,
+   write a detailed learning document at `docs/stages/stage-<N>-<slug>.md` before
+   starting the next stage. Each document must be in English and contain: the concepts
+   learned, a walkthrough of what was built, an end-to-end explanation of how it works,
+   how to run and verify it, known limitations and divergences from gVisor, and a link
+   to the stage's commit(s) on GitHub. Link the document from the corresponding stage
+   section in `docs/LEARNING_PLAN.md`.
 
 ## Code Quality Constraints
 
@@ -100,3 +107,5 @@ preference:
 - [ ] Comments meet the rules above.
 - [ ] `docs/syscalls.md` / `docs/design/` updated if the change affects them.
 - [ ] The stage milestone in `docs/LEARNING_PLAN.md` is updated if it was advanced.
+- [ ] If a stage milestone was reached: `docs/stages/stage-<N>-<slug>.md` written and
+      linked from `docs/LEARNING_PLAN.md`, including the stage's commit link(s).

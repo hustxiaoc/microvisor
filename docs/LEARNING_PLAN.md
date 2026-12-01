@@ -12,6 +12,9 @@
 
 ## Stage 0 — Foundations: How Syscalls and Sandboxing Work
 
+> ✅ Complete — learning document: [`docs/stages/stage-0-foundations.md`](stages/stage-0-foundations.md)
+> ([commit `f66b1fa`](https://github.com/hustxiaoc/microvisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe))
+
 Before writing any kernel code, build the mental model.
 
 **Concepts to learn**
