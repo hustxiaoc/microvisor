@@ -60,20 +60,23 @@ Run a static binary that prints and exits.
   it does before `main`.
 
 **Implementation tasks**
-- [ ] Create the crate layout from the README: `microvisor-abi` (syscall numbers,
+- [x] Create the crate layout from the README: `microvisor-abi` (syscall numbers,
       errno, structs) and `microvisor-sentry` (loader, dispatch).
-- [ ] ELF loader: parse a static x86_64 ELF, map its `PT_LOAD` segments into the sandbox
+- [x] ELF loader: parse a static x86_64 ELF, map its `PT_LOAD` segments into the sandbox
       address space, set up an initial stack with `argv`/`envp`/`auxv`.
-- [ ] Install a seccomp filter routing all syscalls to `USER_NOTIF`.
-- [ ] Worker thread pool: receive notifications, dispatch on syscall number.
-- [ ] Syscall handlers: `exit`, `exit_group`, `write`, `writev`, `brk`, `mmap`,
+- [x] Install a seccomp filter routing all syscalls to `USER_NOTIF`.
+- [x] Worker thread pool: receive notifications, dispatch on syscall number.
+- [x] Syscall handlers: `exit`, `exit_group`, `write`, `writev`, `brk`, `mmap`,
       `munmap`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq`.
-- [ ] Toy virtual memory allocator for the sandbox's `mmap`/`brk` (a linear region
+      (Plus `mprotect`, `fstat`, `newfstatat` — pulled in by glibc's startup.)
+- [x] Toy virtual memory allocator for the sandbox's `mmap`/`brk` (a linear region
       tracker; no demand paging yet).
-- [ ] Per-syscall integration tests under `tests/syscalls/`.
+- [x] Per-syscall integration tests under `tests/syscalls/`.
 
-**Milestone:** a static "hello world" binary prints and exits with the right code;
-`strace`-style trace log of every intercepted syscall is available via `RUST_LOG`.
+**Milestone:** ✅ **PASSED** (2026-12-01) — a static "hello world" prints and exits
+with code 42 under full supervision, byte-identical to native execution
+(`tests/syscalls.rs::hello_world_prints_and_exits`); `RUST_LOG=trace` logs every
+intercepted syscall.
 
 **Study material**
 - `man 5 elf`, `man 2 mmap`, `man 2 brk`

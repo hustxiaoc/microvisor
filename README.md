@@ -209,8 +209,9 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 
 | Scenario | Phase | Status |
 | :--- | :--- | :--- |
-| Static "hello world" | 1 | ⬜ planned |
-| `echo`, `true`, `false` | 1 | ⬜ planned |
+| Static "hello world" | 1 | ✅ passing |
+| Static memory exerciser (brk/mmap/munmap) | 1 | ✅ passing |
+| `echo`, `true`, `false` (static builds) | 1 | 🟡 works for static binaries |
 | `cat`, `ls`, `head` | 2 | ⬜ planned |
 | Shell scripts (`sh -c`) | 2 | ⬜ planned |
 | TCP client (`curl` subset) | 3 | ⬜ planned |
@@ -244,14 +245,16 @@ cargo build --release
 ### Run a sandbox
 
 ```bash
-# Phase 1+
-cargo run --release -p microvisor-cli -- run /bin/echo hello
+# Stage 1+: run a *statically linked* x86_64 binary
+# (build one: cc -static -O2 -o hello tests/programs/hello.c)
+cargo run --release -p microvisor-cli -- run ./hello
 
-# Phase 2+ (requires a sandbox root)
-cargo run --release -p microvisor-cli -- \
-    --root ./rootfs \
-    run /bin/cat /etc/hostname
+# Stage 0 milestone demo (faked getpid)
+cargo run --release -p microvisor-cli -- demo-getpid
 ```
+
+Dynamic binaries are rejected until a later stage adds an interpreter; the
+loader error says so explicitly.
 
 ### Debug
 
