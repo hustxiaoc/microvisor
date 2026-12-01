@@ -1,0 +1,230 @@
+# Microvisor — Multi-Stage Learning Plan
+
+> Goal: reimplement most of gVisor's functionality in Rust, one subsystem at a time,
+> learning the underlying kernel concepts deeply at each step.
+>
+> How to use this plan: work through the stages in order. Each stage has **Concepts to
+> learn**, **Implementation tasks**, a **Milestone** that must pass before moving on, and
+> **Study material**. Do not skip ahead — later stages depend on the mental model built
+> in earlier ones.
+
+---
+
+## Stage 0 — Foundations: How Syscalls and Sandboxing Work
+
+Before writing any kernel code, build the mental model.
+
+**Concepts to learn**
+- What a syscall actually is: ring 3 → ring 0 transition, `syscall`/`sysret`, the x86_64
+  syscall ABI (nr in `rax`, args in `rdi, rsi, rdx, r10, r8, r9`, return in `rax`).
+- The Linux seccomp mechanism: classic BPF filters vs. `SECCOMP_RET_USER_NOTIF`
+  (kernel ≥ 5.0) and `SECCOMP_USER_NOTIF_FLAG_CONTINUE` (kernel ≥ 5.9).
+- How gVisor's Sentry intercepts syscalls (its `pkg/sentry/platform` layer) and why
+  Microvisor uses `seccomp-notify` instead of `ptrace` or KVM.
+- Reading a syscall trace: `strace -f` fluency.
+
+**Implementation tasks**
+- [x] Write a tiny C or Rust program that makes syscalls directly via inline assembly
+      (no libc wrappers) and print the results — prove you can drive the ABI by hand.
+      → `examples/raw_syscalls.rs`
+- [x] Write a minimal `seccomp-notify` supervisor: install a filter on a child process,
+      receive one notification (e.g. `getpid`), answer it, let the child exit.
+      → `src/seccomp.rs`, `src/supervisor.rs`
+- [x] Convert the existing `src/main.rs` hello-world into a `microvisor-cli` skeleton
+      that can spawn a child under a trivial seccomp filter.
+      → `src/main.rs` (`demo-getpid` and `run` subcommands)
+
+**Milestone:** ✅ **PASSED** (2026-12-01) — `microvisor demo-getpid`: the child's
+`getpid()` returned `4242424` (a value above the kernel's `pid_max` ceiling, chosen by
+the supervisor) while its real pid, shown via unfiltered `gettid`, was different.
+
+**Study material**
+- `man 2 syscall`, `man 2 seccomp`
+- gVisor docs: *Architecture Guide → Platform*
+- kernel source: `kernel/seccomp.c` (skim `seccomp_do_user_notification`)
+
+---
+
+## Stage 1 — Minimal Viable Kernel (matches README Phase 1)
+
+Run a static binary that prints and exits.
+
+**Concepts to learn**
+- ELF format: `e_phdr`, `PT_LOAD` segments, `p_vaddr`/`p_memsz`/`p_filesz`, entry point.
+- Process address spaces: `mmap` semantics, `PROT_*`, `MAP_*`, `brk` vs `mmap` allocation.
+- `arch_prctl(ARCH_SET_FS)` and thread-local storage.
+- Why glibc/musl startup code (`_start` → `__libc_start_main`) makes the syscall calls
+  it does before `main`.
+
+**Implementation tasks**
+- [ ] Create the crate layout from the README: `microvisor-abi` (syscall numbers,
+      errno, structs) and `microvisor-sentry` (loader, dispatch).
+- [ ] ELF loader: parse a static x86_64 ELF, map its `PT_LOAD` segments into the sandbox
+      address space, set up an initial stack with `argv`/`envp`/`auxv`.
+- [ ] Install a seccomp filter routing all syscalls to `USER_NOTIF`.
+- [ ] Worker thread pool: receive notifications, dispatch on syscall number.
+- [ ] Syscall handlers: `exit`, `exit_group`, `write`, `writev`, `brk`, `mmap`,
+      `munmap`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq`.
+- [ ] Toy virtual memory allocator for the sandbox's `mmap`/`brk` (a linear region
+      tracker; no demand paging yet).
+- [ ] Per-syscall integration tests under `tests/syscalls/`.
+
+**Milestone:** a static "hello world" binary prints and exits with the right code;
+`strace`-style trace log of every intercepted syscall is available via `RUST_LOG`.
+
+**Study material**
+- `man 5 elf`, `man 2 mmap`, `man 2 brk`
+- gVisor: `pkg/sentry/loader/`, `pkg/sentry/syscalls/linux/`
+
+---
+
+## Stage 2 — File System Virtualization (README Phase 2)
+
+Run real programs that touch files, without the Sentry ever opening a host file.
+
+**Concepts to learn**
+- The 9P protocol, specifically 9P2000.L extensions (`Tlopen`, `Tlread`, `Tlgetattr`,
+  `Treaddir`, ...): fids, walks, qids.
+- gVisor's Gofer model and *why* capability removal beats permission checking.
+- Linux VFS concepts as seen from syscalls: fd tables, `struct file`, dentry/path
+  resolution, `openat` semantics, `O_*` flags, `AT_*` flags.
+- `getdents64` wire format.
+
+**Implementation tasks**
+- [ ] `microvisor-gofer` crate: 9P2000.L server over a Unix socket, rooted at a
+      configurable sandbox root; path confinement (no escaping via `..` or symlinks).
+- [ ] Minimal 9P client inside the Sentry.
+- [ ] Virtual fd table: sandbox `fd` → Gofer `fid` mapping, per-process.
+- [ ] Syscalls: `openat`, `read`, `write` (files), `close`, `fstat`/`newfstatat`,
+      `getdents64`, `lseek`, `readlinkat`, `access`, `mkdirat`, `unlinkat`.
+- [ ] `preinit` rootfs setup: a `--root` flag on the CLI; bind nothing from the host
+      except through the Gofer.
+- [ ] Tests: `cat`, `ls`, `head` against the sandbox root.
+
+**Milestone:** `cat /etc/hostname` and `ls /` run inside the sandbox against a rootfs
+directory, and `strace` on the Sentry shows zero direct file opens of sandbox paths.
+
+**Study material**
+- 9P2000.L protocol docs
+- gVisor: `pkg/sentry/fs/`, `pkg/sentry/fsimpl/`, `runsc/gofer/`
+- `man 2 openat`, `man 2 getdents64`
+
+---
+
+## Stage 3 — Network Stack (README Phase 3)
+
+Give sandboxed programs real TCP/UDP sockets that terminate inside the Sentry.
+
+**Concepts to learn**
+- TCP/IP from the socket API down: `socket`/`bind`/`listen`/`connect` state machines,
+  the `sockaddr` family of structs, `sendto`/`recvfrom`/`sendmsg`/`recvmsg`.
+- `AF_PACKET` sockets: crafting/receiving raw Ethernet frames on the host NIC.
+- How `smoltcp` models interfaces, sockets, and polls.
+- gVisor's netstack architecture and its `AF_PACKET`/`tap` endpoints.
+- `poll`/`epoll` semantics and how they aggregate heterogeneous fds.
+
+**Implementation tasks**
+- [ ] `microvisor-netstack` crate: embed `smoltcp`, create a virtual interface.
+- [ ] `AF_PACKET` bridge: host NIC ↔ smoltcp device (requires `CAP_NET_RAW`).
+- [ ] Socket syscalls mapped onto smoltcp: `socket`, `bind`, `listen`, `connect`,
+      `accept`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`, `getsockname`,
+      `getpeername`, `setsockopt`/`getsockopt` (minimal subset).
+- [ ] Integrate socket fds into the virtual fd table alongside file fds.
+- [ ] `poll`/`ppoll` aggregation over packet fds and internal queues.
+- [ ] Tests: a minimal TCP client fetching an HTTP response; a UDP echo.
+
+**Milestone:** a static `curl`-like client inside the sandbox completes an HTTP GET
+against a real host; a host-side `tcpdump` shows the traffic arriving via the NIC,
+not via the Gofer.
+
+**Study material**
+- `man 7 socket`, `man 7 packet`, `man 2 epoll`
+- smoltcp examples and docs
+- gVisor: `pkg/tcpip/`, `pkg/sentry/socket/`
+
+---
+
+## Stage 4 — Processes, Signals, and Compatibility (README Phase 4)
+
+Run multi-process programs and event-driven servers.
+
+**Concepts to learn**
+- Process creation on Linux: `clone` flags (`CLONE_VM`, `CLONE_FILES`, `CLONE_FS`,
+  `CLONE_THREAD`, ...), `fork` vs `clone` vs `vfork`, `execve` semantics, `wait4`/`waitpid`
+  and zombie reaping.
+- The Linux signal model: signal tables, `rt_sigaction`, `rt_sigprocmask`, signal
+  delivery on syscall return, `signalfd`.
+- Full `epoll` semantics: edge vs level triggering, `EPOLLONESHOT`, `eventfd`,
+  `timerfd`, `signalfd`.
+- Pseudo-filesystems: what `/proc` and `/sys` entries real programs actually read.
+
+**Implementation tasks**
+- [ ] `clone`/`fork` under notification supervision: new sandbox process = new address
+      space + copied fd table + own notification channel.
+- [ ] `execve`: tear down and re-run the ELF loader in place.
+- [ ] `wait4`/`waitpid` with correct exit-status encoding.
+- [ ] Virtual signal table: `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending`,
+      `kill`, `tgkill`, `rt_sigreturn`; deliver signals on the notification return path.
+- [ ] Full `epoll_create1`/`epoll_ctl`/`epoll_wait`, plus `eventfd2`, `timerfd_create`,
+      `signalfd4`.
+- [ ] Static `/proc` and `/sys` stubs served by the Sentry (`/proc/self/status`,
+      `/proc/cpuinfo`, `/proc/meminfo`, `/proc/mounts`), upgraded to dynamic generation
+      where cheap.
+- [ ] Tests: a multi-process shell script (`sh -c 'a | b'`), an `epoll`-based echo
+      server handling concurrent connections.
+
+**Milestone:** `sh -c 'cat file | tr a-z A-Z > out'` runs end-to-end inside the sandbox,
+and a small epoll server survives a concurrent-connection smoke test.
+
+**Study material**
+- `man 2 clone`, `man 2 execve`, `man 7 signal`, `man 7 epoll`
+- gVisor: `pkg/sentry/kernel/`, `pkg/sentry/syscalls/linux/sys_clone.go`
+
+---
+
+## Stage 5 — Consolidation: "Most of gVisor's Common Functionality"
+
+Broaden coverage until everyday programs just work, and document the whole system.
+
+**Concepts to learn**
+- The long tail of the syscall ABI: `ioctl` families, `fcntl` flags, `statx`,
+  `getrandom`, `clock_gettime`/`nanosleep`, `uname`, `sysinfo`, `prlimit64`,
+  `getrlimit`/`setrlimit`, `sched_*`, `cap_*`, `keyctl` (stubs), `memfd_create`.
+- Time virtualization: vDSO interaction, why `clock_gettime` must be virtualized
+  consistently.
+- Where the real security boundary is: which host syscalls the Sentry itself makes,
+  and what an attacker who escapes into the Sentry gains.
+
+**Implementation tasks**
+- [ ] Sweep the syscall compatibility matrix in `docs/syscalls.md`: implement or
+      deliberately stub every syscall in the top-200-by-usage list, marking
+      `✅ implemented / 🟡 partial / ⛔ ENOSYS by design`.
+- [ ] `ioctl` framework with per-fd dispatch (terminal ioctls for `isatty`, `TIOCGWINSZ`).
+- [ ] Time & randomness: `clock_gettime`, `nanosleep`, `getrandom`.
+- [ ] Run the test suite from `tests/programs/`: `coreutils` subset, `busybox` applets,
+      a static `python` or `node` binary as the stretch target.
+- [ ] Write `docs/design/security-boundary.md`: enumerate every host capability the
+      Sentry retains and compare against gVisor's hardening.
+- [ ] Final pass on all design notes; fill gaps; update the README compatibility matrix.
+
+**Milestone:** a statically linked `busybox sh` runs interactively inside the sandbox
+and passes a scripted smoke suite (file ops, pipes, network client, signals, job
+control basics); the compatibility matrix shows most common syscalls green.
+
+**Study material**
+- gVisor syscall coverage table (`gvisor.dev/docs/user_guide/compatibility/`)
+- LWN articles on seccomp, namespaces, and syscall interception
+
+---
+
+## Working Agreements for Every Stage
+
+1. **One subsystem at a time** — finish the milestone before starting the next stage.
+2. **Explain-then-build** — each new subsystem starts with a short written explanation
+   of the native mechanism and gVisor's approach before any code lands.
+3. **Tests travel with syscalls** — no handler lands without an integration test and a
+   `docs/syscalls.md` entry.
+4. **Trace-driven validation** — compare behavior against `strace` of the native binary.
+5. **Comments are part of the deliverable** — per `AGENTS.md`, every module and public
+   item documents what it virtualizes, the gVisor counterpart, and every `unsafe`
+   invariant.

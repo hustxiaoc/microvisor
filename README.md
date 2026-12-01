@@ -1,0 +1,319 @@
+# Microvisor
+
+> A gVisor-inspired user-space kernel written in Rust.
+> Intercept. Virtualize. Isolate. — without leaving user space.
+
+[![status](https://img.shields.io/badge/status-early%20development-orange)]()
+[![rust](https://img.shields.io/badge/rust-1.75%2B-blue)]()
+[![license](https://img.shields.io/badge/license-MIT%2FApache--2.0-green)]()
+
+**Microvisor** is a learning-oriented, from-scratch reimplementation of the core ideas behind
+[gVisor](https://gvisor.dev): run unmodified Linux binaries behind a user-space kernel that
+intercepts every system call, virtualizes the resources they touch, and exposes only a narrow,
+auditable surface to the host kernel.
+
+It is **not** a drop-in replacement for gVisor and **not** a hardened security boundary.
+It is a vehicle for deeply understanding how a user-space kernel works — by building one.
+
+---
+
+## Table of Contents
+
+- [Why](#why)
+- [Architecture](#architecture)
+- [Key Design Decisions](#key-design-decisions)
+- [Project Layout](#project-layout)
+- [Roadmap](#roadmap)
+- [Compatibility](#compatibility)
+- [Getting Started](#getting-started)
+- [Status & Limitations](#status--limitations)
+- [Prior Art & Reading List](#prior-art--reading-list)
+- [License](#license)
+
+---
+
+## Why
+
+gVisor demonstrates that the Linux syscall interface can be re-implemented in user space,
+shrinking the host kernel attack surface from "every syscall a container makes" to
+"a handful of mediated operations". Most of us read about it; very few build one.
+
+Microvisor exists to answer the question *"what does it actually take?"* for every subsystem:
+
+- How do you **intercept** syscalls without the cost of `ptrace`?
+- How do you present a **virtual file system** without the Sentry ever touching host files directly?
+- How do you implement a **TCP/IP stack** that speaks real sockets to unmodified programs?
+- Where exactly is the **security boundary**, and what leaks through it?
+
+The goal is breadth over perfection: cover most common real-world scenarios
+(shell scripts, file I/O, network clients, multi-process programs) well enough to learn
+from each one.
+
+---
+
+## Architecture
+
+Microvisor follows gVisor's split-process model: a **Sentry** that acts as the user-space
+kernel, and a **Gofer** that proxies file I/O on its behalf.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│                    Sandboxed Process(es)                     │
+│                (unmodified x86_64 Linux binaries)            │
+└───────────────────────────┬──────────────────────────────────┘
+                            │  syscalls
+                   ┌────────▼─────────┐
+                   │  seccomp filter  │   SECCOMP_RET_USER_NOTIF
+                   └────────┬─────────┘
+                            │  notifications
+┌───────────────────────────▼──────────────────────────────────┐
+│                       Sentry (microvisor-sentry)             │
+│                                                              │
+│   ┌───────────┐  ┌────────────┐  ┌───────────┐  ┌─────────┐  │
+│   │  syscall  │  │  virtual   │  │  virtual  │  │ signal  │  │
+│   │ dispatch  │  │  fd table  │  │  VFS/path │  │  table  │  │
+│   └───────────┘  └────────────┘  └───────────┘  └─────────┘  │
+│                                                              │
+│   ┌──────────────────────┐      ┌──────────────────────────┐ │
+│   │  9P client (2000.L)  │      │   netstack (smoltcp)     │ │
+│   └──────────┬───────────┘      └────────────┬─────────────┘ │
+└──────────────┼───────────────────────────────┼───────────────┘
+               │ 9P over Unix socket           │ AF_PACKET
+        ┌──────▼───────┐                ┌──────▼───────┐
+        │    Gofer     │                │  Host NIC    │
+        │ (host FS)    │                └──────────────┘
+        └──────────────┘
+```
+
+| Component | Role | Privilege |
+| :--- | :--- | :--- |
+| **Sentry** | User-space kernel: syscall dispatch, VFS, fd tables, signals, netstack | Unprivileged, never opens host files directly |
+| **Gofer** | File I/O proxy: serves 9P2000.L requests against a sandbox root | Slightly higher, filesystem-only |
+| **Netstack** | In-Sentry TCP/IP stack bridging `AF_PACKET` to virtual sockets | Unprivileged (`CAP_NET_RAW` for `AF_PACKET`) |
+
+---
+
+## Key Design Decisions
+
+### 1. `seccomp-notify` instead of `ptrace`
+
+`ptrace`-based sandboxes pay a full context switch per syscall and serialize multi-threaded
+workloads. Microvisor uses `SECCOMP_RET_USER_NOTIF`:
+
+- The kernel delivers intercepted syscalls as **notifications** to a listener.
+- A pool of worker threads (sized to CPU count) handles them in parallel.
+- Syscalls that are not interesting can be allowed outright by the filter, keeping the
+  hot path fast.
+
+`ptrace` is kept only as a fallback for edge cases (e.g. `PTRACE_EVENT`-style needs), not
+as the primary mechanism.
+
+### 2. Strict Sentry / Gofer separation
+
+The Sentry holds the seccomp filter and dispatches syscalls, but **never performs file I/O
+against the host**. Every `open`, `read`, `stat`, `getdents` is translated into a 9P2000.L
+message and sent to the Gofer over a Unix socket.
+
+This is the single most important lesson from gVisor: the security value comes from
+*removing capability*, not from adding checks.
+
+### 3. OS thread pool, per-thread isolation
+
+No `tokio`. The notification loop is plain blocking I/O on OS threads, one pool sized to
+`num_cpus()`. Each worker applies `unshare(CLONE_FS | CLONE_FILES)` where needed so that
+per-thread state (cwd, fd table mutations) cannot bleed across threads.
+
+This keeps the implementation debuggable with `gdb`/`strace` and matches the shape of the
+problem: syscall handling is CPU-bound, not I/O-bound in the async sense.
+
+### 4. `smoltcp` as the network engine
+
+Rather than writing a TCP/IP stack from scratch, Microvisor embeds
+[`smoltcp`](https://github.com/smoltcp-rs/smoltcp) and bridges it to the host through
+`AF_PACKET` sockets. Socket syscalls (`socket`, `bind`, `listen`, `connect`, `sendto`,
+`recvfrom`) are mapped onto `smoltcp` socket operations. Network traffic never passes
+through the Gofer.
+
+### 5. Learning-first scope
+
+Every subsystem is implemented well enough to run real programs, then documented with
+notes on what gVisor does differently and why. The code favors clarity over cleverness:
+explicit dispatch tables, exhaustive `match` arms, and comments that link back to the
+corresponding gVisor source.
+
+---
+
+## Project Layout
+
+```
+microvisor/
+├── crates/
+│   ├── microvisor-abi/       # syscall numbers, structs, errno, ioctl constants
+│   ├── microvisor-sentry/    # user-space kernel: dispatch, VFS, fd table, signals
+│   ├── microvisor-gofer/     # 9P2000.L file server over Unix socket
+│   ├── microvisor-netstack/  # smoltcp bridge + AF_PACKET host access
+│   └── microvisor-cli/       # `microvisor run <binary> [args...]`
+├── tests/
+│   ├── syscalls/             # per-syscall integration tests
+│   └── programs/             # real binaries: sh, cat, curl, ...
+└── docs/
+    ├── design/               # subsystem design notes & gVisor comparisons
+    └── syscalls.md           # compatibility matrix
+```
+
+Suggested crate naming keeps each subsystem independently testable and lets you replace,
+say, the netstack without touching the Sentry core.
+
+---
+
+## Roadmap
+
+The phases below are summarized here; the full multi-stage learning plan — with the
+concepts to study, per-stage tasks, milestones, and reading material — lives in
+[`docs/LEARNING_PLAN.md`](docs/LEARNING_PLAN.md). Working rules for anyone (human or
+agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
+
+### Phase 1 — Minimal viable kernel
+- [ ] ELF loader: map `PT_LOAD` segments into the sandbox address space
+- [ ] Install `seccomp` filter routing syscalls to `USER_NOTIF`
+- [ ] Syscall dispatch skeleton (`SYS_*` → handler)
+- [ ] Minimal syscall set: `exit`, `exit_group`, `write`, `writev`, `brk`, `mmap`, `munmap`, `arch_prctl`
+- [ ] Toy virtual memory allocator (linear, no host `mmap` yet)
+- **Milestone:** a static binary prints `hello` and exits
+
+### Phase 2 — File system virtualization
+- [ ] Gofer: 9P2000.L server over Unix socket
+- [ ] Sentry: minimal 9P client
+- [ ] Virtual fd table (`fd` → 9P `fid`)
+- [ ] Path resolution and sandbox root confinement
+- [ ] Syscalls: `openat`, `read`, `close`, `fstat`, `getdents64`, `lseek`
+- **Milestone:** `cat /etc/hostname` and `ls` run inside the sandbox
+
+### Phase 3 — Network stack
+- [ ] Embed `smoltcp`, create virtual interface
+- [ ] `AF_PACKET` bridge to host NIC
+- [ ] Syscalls: `socket`, `bind`, `listen`, `connect`, `sendto`, `recvfrom`, `shutdown`
+- [ ] `poll`/`epoll` aggregation over packet fds and internal queues
+- **Milestone:** a minimal TCP client fetches an HTTP response
+
+### Phase 4 — Processes, signals, compatibility
+- [ ] `clone` / `fork` / `execve` under notification supervision
+- [ ] Virtual signal table: `rt_sigaction`, `rt_sigprocmask`, `kill`, `tgkill`
+- [ ] `epoll` / `poll` full implementation
+- [ ] Static `/proc` and `/sys` stubs, then dynamic generation
+- **Milestone:** a multi-process shell script and a simple `epoll` server run
+
+---
+
+## Compatibility
+
+| Scenario | Phase | Status |
+| :--- | :--- | :--- |
+| Static "hello world" | 1 | ⬜ planned |
+| `echo`, `true`, `false` | 1 | ⬜ planned |
+| `cat`, `ls`, `head` | 2 | ⬜ planned |
+| Shell scripts (`sh -c`) | 2 | ⬜ planned |
+| TCP client (`curl` subset) | 3 | ⬜ planned |
+| Multi-process programs | 4 | ⬜ planned |
+| `epoll`-based servers | 4 | ⬜ planned |
+
+Legend: ⬜ planned · 🟡 in progress · ✅ passing
+
+The matrix is generated from `tests/programs/` and updated as phases land.
+See [`docs/syscalls.md`](docs/syscalls.md) for per-syscall coverage.
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+- Linux kernel **5.9+** (`SECCOMP_RET_USER_NOTIF` with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`)
+- Rust **1.75+**
+- `CAP_NET_RAW` (or run under `sudo`) for Phase 3+
+- `x86_64` only for now; `aarch64` is a stretch goal
+
+### Build
+
+```bash
+git clone https://github.com/<you>/microvisor
+cd microvisor
+cargo build --release
+```
+
+### Run a sandbox
+
+```bash
+# Phase 1+
+cargo run --release -p microvisor-cli -- run /bin/echo hello
+
+# Phase 2+ (requires a sandbox root)
+cargo run --release -p microvisor-cli -- \
+    --root ./rootfs \
+    run /bin/cat /etc/hostname
+```
+
+### Debug
+
+The Sentry logs every intercepted syscall at `TRACE` level:
+
+```bash
+RUST_LOG=microvisor=trace cargo run -p microvisor-cli -- run /bin/echo hi
+```
+
+Compare against native execution to see exactly which calls are virtualized:
+
+```bash
+strace -f /bin/echo hi > native.log 2>&1
+# vs. Microvisor's trace output
+```
+
+---
+
+## Status & Limitations
+
+**Early development.** Expect breakage, incomplete syscall coverage, and API churn.
+
+Known limitations by design:
+
+- **Not a security boundary.** Microvisor is a learning project. Do not use it to run
+  untrusted code. gVisor's production hardening took years; this does not attempt it.
+- **x86_64 only** at present.
+- **No GPU / device passthrough**, no `io_uring`, no `userfaultfd`, no nested virtualization.
+- **Single sandbox per Sentry process** initially; multi-sandbox isolation is future work.
+- **Performance is not a goal.** Correctness and observability are.
+
+---
+
+## Prior Art & Reading List
+
+- **[gVisor](https://github.com/google/gvisor)** — the reference implementation. Read the
+  `pkg/sentry/` tree alongside this code.
+- **[Syd](https://github.com/sydbox/sydbox)** — a Rust `seccomp-notify` sandbox; the closest
+  architectural sibling to Microvisor's interception model.
+- **[DragonOS](https://github.com/DragonOS-Community/DragonOS)** — a Rust OS kernel with
+  Linux ABI compatibility; useful reference for individual subsystems.
+- **[Firecracker](https://github.com/firecracker-microvm/firecracker)** — a different
+  isolation paradigm (microVM), valuable for contrast.
+- **[smoltcp](https://github.com/smoltcp-rs/smoltcp)** — the user-space TCP/IP stack used here.
+- gVisor's [Sentry design doc](https://gvisor.dev/docs/architecture_guide/) and the
+  [9P2000.L protocol](https://github.com/chaos/diod/blob/master/protocol.md).
+
+Reading order that worked for this project: pick **one** gVisor subsystem (VFS or netstack),
+follow a single syscall end-to-end, then read Microvisor's equivalent crate and note every
+place the design diverges and why.
+
+---
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion
+in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.

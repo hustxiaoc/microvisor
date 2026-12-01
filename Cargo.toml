@@ -1,0 +1,16 @@
+[package]
+name = "microvisor-cli"
+version = "0.1.0"
+edition = "2024"
+
+# Stage 0 keeps a single binary crate; Stage 1 splits the code into the
+# workspace layout described in README.md (microvisor-abi, microvisor-sentry, ...).
+[[bin]]
+name = "microvisor"
+path = "src/main.rs"
+
+[dependencies]
+# libc is our only dependency: Stage 0 deliberately builds every seccomp
+# structure by hand rather than hiding them behind a seccomp crate, because
+# transcribing the kernel ABI is part of the learning exercise.
+libc = "0.2"
