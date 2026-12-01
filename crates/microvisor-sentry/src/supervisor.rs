@@ -1,100 +1,169 @@
 //! Spawning and supervising the sandbox: the Sentry's runtime half.
 //!
-//! [`spawn`] performs the Stage 1 launch sequence:
+//! [`spawn`] performs the Stage 2 launch sequence:
 //!
 //! ```text
-//! parent (CLI, unfiltered)                child (future sandbox)
-//! ------------------------                ------------------------
-//! read ELF file, compute LoadPlan
-//! socketpair(AF_UNIX) ──┐
-//! fork() ──────────────►│ close(parent end)
-//!                       │ loader::load(plan)      (segments, arenas, stack)
-//!                       │ install trap-all filter (allow: sendmsg, close)
-//! recvmsg ◄─────────────│ sendmsg(notify fd)      (SCM_RIGHTS handoff)
-//! set O_NONBLOCK        │ close(notify fd), close(socket)
-//! Kernel::new(plan)     │ jump_to_entry()         (never returns)
-//! worker pool loop      │ ...program runs, every syscall trapped...
+//! parent (CLI/Sentry, unfiltered)         children
+//! -------------------------------         ------------------------
+//! socketpair() ──┐
+//! fork() ───────►│ GOFER: serve 9P, confined to --root (openat2)
+//! read ELF, compute LoadPlan
+//! socketpair() ──┐
+//! fork() ───────►│ SANDBOX: close(sentry's gofer socket)
+//!                │   loader::load(plan)      (segments, arenas, stack)
+//!                │   install trap-all filter (allow: sendmsg only)
+//! recvmsg ◄──────│   sendmsg(notify fd + fd numbers)  ← SCM_RIGHTS
+//! Kernel::new    │   close(notify fd)   → trapped, answered CONTINUE
+//! worker pool    │   close(socket)      → trapped, answered CONTINUE
+//!   9P client ═══╪══► GOFER (all host file I/O)
+//!   dispatch     │   jump_to_entry()     (never returns)
 //! ```
 //!
-//! Two design points worth understanding:
+//! Design points:
 //!
-//! - **Why the child installs the filter, not the parent.** In Stage 0 the
-//!   parent installed it and had to live under its own filter (no `getpid`,
-//!   careful syscalls only). Here the child installs it *after* loading, so
-//!   the parent stays unfiltered — free to print, allocate, and use any
-//!   syscall the supervisor needs. The price is the SCM_RIGHTS handoff and
-//!   the two-entry allow-list (`sendmsg` for the handoff itself, `close` so
-//!   the child can drop its fd copies afterwards).
-//! - **Why a worker pool, and why a dequeue lock.** All workers share one
-//!   notification fd. `RECV` on an empty queue blocks, and whether
-//!   `O_NONBLOCK` changes that is kernel-dependent (observed blocking on
-//!   5.15), so workers serialize *poll + dequeue* behind one mutex and only
-//!   dequeue when poll reports a queued notification — race-free on any
-//!   kernel. Dispatch and respond run outside the lock, in parallel. A
-//!   Stage 1 single-threaded sandbox serializes notifications anyway, but
-//!   the pool is the shape the Sentry needs when Stage 4 brings threads
-//!   (`AGENTS.md`: blocking OS threads, no async runtime).
+//! - **The child installs the filter, the parent stays unfiltered** — see
+//!   the Stage 1 learning document. Stage 2 shrinks the allow-list to just
+//!   `sendmsg`: `close` is now *trapped and virtualized*, because Gofer fds
+//!   exist only in the Sentry's table. The child's two real pre-jump fds
+//!   (notification fd, handoff socket) are registered as `RealFd` entries
+//!   from the handoff payload, and closing them answers CONTINUE so the
+//!   teardown really happens in the child.
+//! - **The Gofer is a separate process** forked before the sandbox; the
+//!   sandbox child never holds the 9P socket (it closes its inherited copy
+//!   pre-filter), so the only path to host files is Sentry → 9P → Gofer.
+//! - **Worker pool with a dequeue lock** — see the Stage 1 document for why
+//!   poll+RECV is serialized behind a mutex (RECV blocks on empty queues and
+//!   `O_NONBLOCK` support is kernel-dependent) while dispatch runs in
+//!   parallel outside it.
 
 use std::io;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use microvisor_abi::syscall::{SYS_CLOSE, SYS_GETPID, SYS_SENDMSG};
+use microvisor_abi::syscall::{SYS_GETPID, SYS_SENDMSG};
 
+use crate::fs::FsState;
 use crate::handlers::Kernel;
 use crate::loader;
+use crate::p9client::P9Client;
 use crate::seccomp::{self, FilterPolicy, NotifyFd, Response};
 use crate::trace;
 use microvisor_abi::elf;
 
 /// Syscalls the sandboxed child may execute natively *after* installing the
-/// trap-all filter. Each is a deliberate, documented hole:
+/// trap-all filter. Stage 2 shrinks this to exactly one deliberate hole:
 ///
-/// - `sendmsg`: required once, to hand the notification fd to the parent.
-///   (A later stage will pass the fd before installing the filter instead.)
-/// - `close`: required so the child can drop its copies of the notification
-///   fd and the socket; also semantically harmless for inherited fds.
-const SANDBOX_ALLOWLIST: &[i32] = &[SYS_SENDMSG, SYS_CLOSE];
+/// - `sendmsg`: required once, to hand the notification fd (and the fd
+///   numbers the Sentry needs for `RealFd` bookkeeping) to the parent.
+///
+/// `close` left the list in Stage 2: it is now trapped and virtualized, with
+/// CONTINUE reserved for the child's registered `RealFd` entries.
+const SANDBOX_ALLOWLIST: &[i32] = &[SYS_SENDMSG];
 
-/// A running sandbox: the child pid, the notification fd, and the kernel
-/// state answering its syscalls.
+/// A running sandbox: the child pid, the notification fd, the kernel state
+/// answering its syscalls, and the Gofer process serving its files.
 pub struct Sandbox {
     /// PID of the sandboxed child.
     pub child_pid: libc::pid_t,
     notify: NotifyFd,
     kernel: Arc<Kernel>,
+    /// PID of the Gofer process (shut down and reaped at the end of `run`).
+    gofer_pid: libc::pid_t,
 }
 
-/// Read, parse, and launch `program` under the trap-all filter.
+/// Launch the Gofer process: fork, serve 9P confined to `root`, exit on EOF.
 ///
-/// `argv`/`envp` become the sandbox's initial stack contents; `argv[0]`
-/// should be `program`.
-///
-/// # Errors
-/// ELF read/parse/layout failures, fork/filter/handoff failures. On any
-/// error the child is reaped before returning.
-pub fn spawn(program: &str, argv: &[String], envp: &[String]) -> io::Result<Sandbox> {
-    // 1. Launcher duty: read and plan the ELF. (Sandbox-*initiated* file I/O
-    //    goes through the Gofer from Stage 2; this read is the equivalent of
-    //    runsc opening the binary.)
-    let file_bytes = std::fs::read(program)?;
-    let image = elf::parse(&file_bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let plan = loader::plan(&image)?;
-
-    // 2. The handoff channel.
+/// Returns (gofer pid, the Sentry's end of the 9P socket).
+fn spawn_gofer(root: &Path) -> io::Result<(libc::pid_t, RawFd)> {
     let mut sv = [0; 2];
     // SAFETY: `sv` is a valid two-element array for socketpair to fill.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    let (sentry_end, gofer_end) = (sv[0], sv[1]);
+
+    // SAFETY: single-threaded fork; the gofer child only closes fds, serves
+    // 9P (allocating freely — no other threads exist), and _exits.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(sentry_end);
+            libc::close(gofer_end);
+        }
+        return Err(err);
+    }
+    if pid == 0 {
+        // ------------------------------ gofer ------------------------------
+        // SAFETY: valid inherited fd.
+        unsafe {
+            libc::close(sentry_end);
+        }
+        let code = match microvisor_gofer::serve(gofer_end, root) {
+            Ok(()) => 0, // clean EOF: the Sentry closed the connection
+            Err(e) => {
+                let msg = format!("microvisor-gofer: {e}\n");
+                // SAFETY: msg is valid for its length; stderr is inherited.
+                unsafe {
+                    libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+                }
+                1
+            }
+        };
+        // SAFETY: terminate without running the parent's inherited libc
+        // cleanup handlers.
+        unsafe {
+            libc::_exit(code);
+        }
+    }
+    // SAFETY: parent closes its copy of the gofer's end.
+    unsafe {
+        libc::close(gofer_end);
+    }
+    Ok((pid, sentry_end))
+}
+
+/// Read, parse, and launch `program` under the trap-all filter, with the
+/// Gofer serving `root` as the sandbox's file-system root.
+///
+/// `argv`/`envp` become the sandbox's initial stack contents; `argv[0]`
+/// should be `program`.
+///
+/// # Errors
+/// ELF read/parse/layout failures, fork/filter/handoff/9P-handshake
+/// failures. On failure the children are killed and reaped before returning.
+pub fn spawn(program: &str, argv: &[String], envp: &[String], root: &Path) -> io::Result<Sandbox> {
+    // 1. Launcher duty: read and plan the ELF. (Sandbox-*initiated* file I/O
+    //    goes through the Gofer; this read is the equivalent of runsc
+    //    opening the binary.)
+    let file_bytes = std::fs::read(program)?;
+    let image = elf::parse(&file_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let plan = loader::plan(&image)?;
+
+    // 2. The Gofer, before the sandbox: the sandbox must never hold the 9P
+    //    socket, so the pair exists before the sandbox fork and the child
+    //    closes its inherited copy of the sentry end pre-filter.
+    let (gofer_pid, gofer_sock) = spawn_gofer(root)?;
+
+    // 3. The handoff channel.
+    let mut sv = [0; 2];
+    // SAFETY: `sv` is a valid two-element array for socketpair to fill.
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
+        let err = io::Error::last_os_error();
+        unsafe {
+            libc::close(gofer_sock);
+        }
+        return Err(err);
+    }
     let (parent_sock, child_sock) = (sv[0], sv[1]);
 
-    // 3. Fork. The child never returns from its branch.
+    // 4. Fork the sandbox.
     // SAFETY: single-threaded at this point; the child path uses only
     // async-signal-safe calls plus allocations made safe by the absence of
     // other threads, and ends in jump_to_entry or _exit.
@@ -104,16 +173,17 @@ pub fn spawn(program: &str, argv: &[String], envp: &[String]) -> io::Result<Sand
         unsafe {
             libc::close(parent_sock);
             libc::close(child_sock);
+            libc::close(gofer_sock);
         }
         return Err(err);
     }
 
     if child == 0 {
-        // ------------------------------ child ------------------------------
+        // ------------------------------ sandbox ------------------------------
         // This branch never returns; every failure exits the process.
-        let code = child_main(child_sock, parent_sock, &image, &plan, argv, envp);
+        let err = child_main(child_sock, parent_sock, gofer_sock, &image, &plan, argv, envp);
         // child_main returns only on failure.
-        let msg = format!("microvisor-child: {code}\n");
+        let msg = format!("microvisor-child: {err}\n");
         // SAFETY: msg is valid for its length; stderr is inherited.
         unsafe {
             libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
@@ -127,16 +197,19 @@ pub fn spawn(program: &str, argv: &[String], envp: &[String]) -> io::Result<Sand
         libc::close(child_sock);
     }
 
-    // 4. Receive the notification fd (bounded wait: a stuck child must not
-    //    hang the launcher).
-    let notify_raw = match recv_fd_with_timeout(parent_sock, Duration::from_secs(5)) {
-        Ok(fd) => fd,
+    // 5. Receive the notification fd plus the child's fd numbers (bounded
+    //    wait: a stuck child must not hang the launcher).
+    let handoff = match recv_fd_with_timeout(parent_sock, Duration::from_secs(5)) {
+        Ok(h) => h,
         Err(e) => {
             unsafe {
                 libc::close(parent_sock);
+                libc::close(gofer_sock);
                 libc::kill(child, libc::SIGKILL);
+                libc::kill(gofer_pid, libc::SIGKILL);
                 let mut status = 0;
                 libc::waitpid(child, &mut status, 0);
+                libc::waitpid(gofer_pid, &mut status, 0);
             }
             return Err(io::Error::other(format!(
                 "child did not hand off the notification fd: {e}"
@@ -147,16 +220,22 @@ pub fn spawn(program: &str, argv: &[String], envp: &[String]) -> io::Result<Sand
         libc::close(parent_sock);
     }
 
-    let notify = unsafe { NotifyFd::from_raw(notify_raw) };
+    // 6. Wire up the kernel: the fd table starts with stdio plus the child's
+    //    two real fds (their closes must CONTINUE); all file I/O goes to the
+    //    Gofer through a fresh 9P client.
+    let notify = unsafe { NotifyFd::from_raw(handoff.notify_fd) };
+    let fs = FsState::new(&[handoff.child_notify_fd, handoff.child_sock_fd]);
+    let client = P9Client::connect(gofer_sock)?;
 
     trace!(
-        "sandbox spawned: child pid {}, entry {:#x}",
-        child, plan.entry
+        "sandbox spawned: child pid {}, gofer pid {}, entry {:#x}",
+        child, gofer_pid, plan.entry
     );
     Ok(Sandbox {
         child_pid: child,
         notify,
-        kernel: Arc::new(Kernel::new(child, plan)),
+        kernel: Arc::new(Kernel::new(child, plan, fs, client)),
+        gofer_pid,
     })
 }
 
@@ -165,15 +244,20 @@ pub fn spawn(program: &str, argv: &[String], envp: &[String]) -> io::Result<Sand
 fn child_main(
     child_sock: RawFd,
     parent_sock: RawFd,
+    gofer_sock: RawFd,
     image: &elf::ElfImage,
     plan: &loader::LoadPlan,
     argv: &[String],
     envp: &[String],
 ) -> String {
-    // Close the parent's socket end (ours is child_sock).
-    // SAFETY: valid fd inherited across fork.
+    // Close fds the sandbox must never hold, while close(2) is still native:
+    // the parent's handoff end and — critically — the Sentry's 9P socket. A
+    // sandbox holding the 9P socket could talk to the Gofer directly,
+    // bypassing every check the Sentry applies.
+    // SAFETY: valid fds inherited across fork.
     unsafe {
         libc::close(parent_sock);
+        libc::close(gofer_sock);
     }
 
     // Load the program: segments, arenas, initial stack. Pre-filter, so
@@ -185,20 +269,22 @@ fn child_main(
         Err(e) => return format!("loader failed: {e}"),
     };
 
-    // Install the trap-all filter. From here until the jump, only the
-    // allow-listed syscalls (sendmsg, close) execute natively.
+    // Install the trap-all filter. From here until the jump only sendmsg
+    // executes natively; the two closes below now trap and are answered
+    // CONTINUE (the fds are registered as RealFd entries).
     let notify = match seccomp::install_filter(FilterPolicy::TrapAllExcept(SANDBOX_ALLOWLIST)) {
         Ok(n) => n,
         Err(e) => return format!("filter install failed: {e}"),
     };
 
-    // Hand the notification fd to the parent.
-    if let Err(e) = send_fd(child_sock, notify.raw()) {
+    // Hand the notification fd and both fd numbers to the parent.
+    if let Err(e) = send_fd(child_sock, notify.raw(), child_sock) {
         return format!("fd handoff failed: {e}");
     }
 
-    // Drop our copies: a sandbox holding the listener fd could answer its
-    // own syscalls (see the stage-0 document). Both closes are allow-listed.
+    // Drop our copies of the notification fd and the handoff socket. These
+    // closes trap; the Sentry answers CONTINUE so they really execute here.
+    // The parent is already draining notifications, so this cannot deadlock.
     // SAFETY: both fds are owned by this process.
     unsafe {
         libc::close(notify.raw());
@@ -214,18 +300,14 @@ fn child_main(
 
 impl Sandbox {
     /// Run the worker pool until the child exits; returns its exit status.
+    /// Shuts the Gofer down (EOF on the 9P socket) and reaps it.
     pub fn run(&self) -> io::Result<ExitStatus> {
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .min(8);
         let shutdown = Arc::new(AtomicBool::new(false));
-        // Serializes poll+RECV across workers. RECV blocks on an empty
-        // queue and O_NONBLOCK support for it is kernel-dependent, so the
-        // only race-free discipline is: whoever holds this lock polls, and
-        // only dequeues when the poll says something is queued. Dispatch and
-        // respond happen *outside* the lock, so workers still service
-        // notifications in parallel.
+        // Serializes poll+RECV across workers; see the module docs.
         let recv_lock = Arc::new(std::sync::Mutex::new(()));
 
         let mut workers = Vec::with_capacity(worker_count);
@@ -245,6 +327,15 @@ impl Sandbox {
         shutdown.store(true, Ordering::Relaxed);
         for w in workers {
             let _ = w.join();
+        }
+
+        // Shut the Gofer down: closing the 9P socket gives it EOF, and it
+        // exits; we reap it so no zombie outlives the sandbox.
+        self.kernel.close_gofer();
+        let mut gstatus = 0;
+        // SAFETY: blocking reap of our own gofer child.
+        unsafe {
+            libc::waitpid(self.gofer_pid, &mut gstatus, 0);
         }
         Ok(status)
     }
@@ -327,16 +418,30 @@ fn waitpid_blocking(pid: libc::pid_t) -> io::Result<ExitStatus> {
 // SCM_RIGHTS fd passing
 // ---------------------------------------------------------------------------
 
-/// Send `fd` over the Unix socket `sock`, with one payload byte so the
-/// receiver can distinguish a real message from EOF.
-fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
-    let mut payload = b'F';
+/// What the handoff message carries: the notification fd itself (via
+/// SCM_RIGHTS) plus, in the payload, the fd *numbers* it has in the child
+/// and the number of the handoff socket — the Sentry registers both as
+/// `RealFd` entries so their closes are answered CONTINUE.
+struct Handoff {
+    /// The received notification fd (in our table).
+    notify_fd: RawFd,
+    /// The notification fd's number in the child.
+    child_notify_fd: i32,
+    /// The handoff socket's number in the child.
+    child_sock_fd: i32,
+}
+
+/// Send `fd` over the Unix socket `sock`, with an 8-byte payload carrying
+/// the child's fd numbers (see [`Handoff`]).
+fn send_fd(sock: RawFd, fd: RawFd, child_sock_fd: RawFd) -> io::Result<()> {
+    let mut payload = [0u8; 8];
+    payload[..4].copy_from_slice(&fd.to_le_bytes());
+    payload[4..].copy_from_slice(&child_sock_fd.to_le_bytes());
     let mut iov = libc::iovec {
-        iov_base: (&mut payload as *mut u8).cast(),
-        iov_len: 1,
+        iov_base: payload.as_mut_ptr().cast(),
+        iov_len: payload.len(),
     };
-    // One control message carrying one fd: CMSG_LEN(sizeof(int)) bytes,
-    // rounded up by CMSG_SPACE for the buffer.
+    // One control message carrying one fd: CMSG_SPACE rounds the buffer.
     let mut control = [0u8; 64];
     // SAFETY: all pointers reference stack variables that outlive the call;
     // CMSG_* helpers compute in-bounds offsets for a buffer this size.
@@ -362,10 +467,10 @@ fn send_fd(sock: RawFd, fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Receive one fd over `sock`, waiting at most `timeout`. Errors on timeout,
-/// EOF (child died before the handoff), or a malformed message.
-fn recv_fd_with_timeout(sock: RawFd, timeout: Duration) -> io::Result<RawFd> {
-    // SO_RCVTIMEO bounds the wait; the child has 5 seconds to load+handoff.
+/// Receive the handoff message, waiting at most `timeout`. Errors on
+/// timeout, EOF (child died before the handoff), or a malformed message.
+fn recv_fd_with_timeout(sock: RawFd, timeout: Duration) -> io::Result<Handoff> {
+    // SO_RCVTIMEO bounds the wait; the child has seconds to load+handoff.
     let tv = libc::timeval {
         tv_sec: timeout.as_secs() as libc::time_t,
         tv_usec: 0,
@@ -384,10 +489,10 @@ fn recv_fd_with_timeout(sock: RawFd, timeout: Duration) -> io::Result<RawFd> {
         return Err(io::Error::last_os_error());
     }
 
-    let mut payload = [0u8; 1];
+    let mut payload = [0u8; 8];
     let mut iov = libc::iovec {
         iov_base: payload.as_mut_ptr().cast(),
-        iov_len: 1,
+        iov_len: payload.len(),
     };
     let mut control = [0u8; 64];
     // SAFETY: same stack-buffer discipline as send_fd.
@@ -406,6 +511,11 @@ fn recv_fd_with_timeout(sock: RawFd, timeout: Duration) -> io::Result<RawFd> {
                 io::Error::last_os_error()
             });
         }
+        if n != 8 {
+            return Err(io::Error::other(format!(
+                "short handoff payload: {n} bytes"
+            )));
+        }
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         if cmsg.is_null()
             || (*cmsg).cmsg_level != libc::SOL_SOCKET
@@ -422,7 +532,11 @@ fn recv_fd_with_timeout(sock: RawFd, timeout: Duration) -> io::Result<RawFd> {
         if fd < 0 {
             return Err(io::Error::other("handoff delivered an invalid fd"));
         }
-        Ok(fd)
+        Ok(Handoff {
+            notify_fd: fd,
+            child_notify_fd: i32::from_le_bytes(payload[..4].try_into().unwrap()),
+            child_sock_fd: i32::from_le_bytes(payload[4..].try_into().unwrap()),
+        })
     }
 }
 
@@ -442,7 +556,7 @@ fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
 }
 
 // ---------------------------------------------------------------------------
-// Stage 0 milestone demo (kept green across the restructure)
+// Stage 0 milestone demo (kept green across the restructures)
 // ---------------------------------------------------------------------------
 
 /// The Stage 0 milestone, unchanged in behavior: a child's `getpid` returns

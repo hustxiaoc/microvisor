@@ -21,9 +21,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "microvisor-gofer"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "microvisor-abi",
+]
+
+[[package]]
 name = "microvisor-sentry"
 version = "0.1.0"
 dependencies = [
  "libc",
  "microvisor-abi",
+ "microvisor-gofer",
 ]

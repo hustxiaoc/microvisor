@@ -26,9 +26,11 @@
 //! worker pool that answers every syscall the loaded program makes.
 
 pub mod child_mem;
+pub mod fs;
 pub mod handlers;
 pub mod loader;
 pub mod mem;
+pub mod p9client;
 pub mod seccomp;
 pub mod supervisor;
 

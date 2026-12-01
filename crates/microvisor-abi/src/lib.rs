@@ -16,6 +16,7 @@
 
 pub mod elf;
 pub mod errno;
+pub mod p9;
 pub mod syscall;
 
 /// Page size on x86_64 Linux. The kernel guarantees 4096 for the base page;
@@ -107,3 +108,17 @@ pub const AT_CLKTCK: u64 = 17;
 /// is not emitted): without it, libc falls back to real `clock_gettime` syscalls,
 /// which we trap and CONTINUE. gVisor ships its own vDSO; that is future work.
 pub const AT_SYSINFO_EHDR: u64 = 33;
+
+// ---------------------------------------------------------------------------
+// `*at(2)` flags (`uapi/linux/fcntl.h`)
+// ---------------------------------------------------------------------------
+
+/// `AT_FDCWD`: "the current working directory" as a dirfd value.
+pub const AT_FDCWD: i32 = -100;
+/// `AT_SYMLINK_NOFOLLOW`: stat the link itself, not its target.
+pub const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
+/// `AT_REMOVEDIR`: `unlinkat` removes a directory (i.e. `rmdir`).
+pub const AT_REMOVEDIR: u32 = 0x200;
+/// `AT_EMPTY_PATH`: the path argument is empty and the dirfd itself is the
+/// object of the call.
+pub const AT_EMPTY_PATH: u32 = 0x1000;

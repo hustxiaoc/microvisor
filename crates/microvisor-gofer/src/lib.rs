@@ -1,0 +1,519 @@
+//! The Gofer: Microvisor's file-I/O proxy and the *only* component allowed
+//! to touch the host file system on the sandbox's behalf.
+//!
+//! This is the architectural lesson of gVisor's gofer
+//! ([`runsc/gofer`](https://github.com/google/gvisor/tree/master/runsc/gofer)):
+//! **remove capability instead of adding checks.** The Sentry never opens
+//! host files; it sends 9P messages here, and this process — small, auditable,
+//! and holding exactly one capability (a directory fd for the sandbox root) —
+//! executes them. A bug in syscall handling cannot read `/etc/shadow` from
+//! the Sentry, because the Sentry has no way to reach it.
+//!
+//! ## Confinement: `openat2(RESOLVE_IN_ROOT)`
+//!
+//! Every path from the Sentry is root-relative. The Gofer resolves it with
+//! `openat2(root_fd, path, { resolve: RESOLVE_IN_ROOT })`, the kernel's
+//! container-grade confinement (the same mechanism container runtimes use):
+//! absolute symlinks are re-rooted, `..` cannot escape above the root, and
+//! magic links (`/proc/self/fd/...`) are refused. For operations without an
+//! `openat2`-style API (`mkdirat`, `unlinkat`, `readlinkat`, `faccessat`), the
+//! Gofer confines the *parent* directory with `openat2(O_PATH)` and then
+//! operates on the basename — the standard capability-walking pattern.
+//!
+//! ## Known limitations (documented, accepted for Stage 2)
+//!
+//! - The Gofer process itself is not further sandboxed (gVisor runs its
+//!   gofer in a stripped mount namespace created by the privileged `runsc`;
+//!   unprivileged Microvisor cannot chroot). Its attack surface is this file.
+//! - One outstanding request at a time; the Sentry serializes transactions.
+//! - `Rreaddir`/`Rgetattr` pass host ABI structures through verbatim (see
+//!   `microvisor_abi::p9` for the rationale).
+
+use std::collections::HashMap;
+use std::io;
+use std::os::unix::io::RawFd;
+use std::path::Path;
+
+use microvisor_abi::p9::{
+    self, MSIZE, Qid, RMessage, TMessage, VERSION, decode_t, encode_r,
+};
+
+/// `RESOLVE_IN_ROOT` (`uapi/linux/openat2.h`): resolve absolute symlinks
+/// against the dirfd and pin `..` beneath it. **0x10** — an earlier revision
+/// of this file used 0x02, which is `RESOLVE_NO_MAGICLINKS`, silently
+/// disabling root confinement; the escape tests in `tests/syscalls.rs`
+/// caught it. The values:
+/// NO_XDEV=0x01, NO_MAGICLINKS=0x02, NO_SYMLINKS=0x04, BENEATH=0x08,
+/// IN_ROOT=0x10, CACHED=0x20.
+const RESOLVE_IN_ROOT: u64 = 0x10;
+
+/// `RESOLVE_NO_MAGICLINKS`: also refuse `/proc/*/fd`-style magic links —
+/// defense in depth on top of IN_ROOT (a sandbox path should never name one,
+/// and following one would leak host state).
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+
+/// The resolve mask applied to every confined open.
+const RESOLVE_MASK: u64 = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+
+/// Mirror of `struct open_how` (`uapi/linux/openat2.h`).
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+/// A fid's binding: an open host file and its root-relative path (kept for
+/// debugging/tracing).
+struct FidEntry {
+    file: std::fs::File,
+    #[allow(dead_code)]
+    path: String,
+}
+
+/// Serve 9P on `sock` until EOF (the Sentry closed its end / died), confined
+/// to `root`. Runs in the dedicated Gofer process; never returns to the
+/// caller's control flow (the caller `_exit`s afterwards).
+pub fn serve(sock: RawFd, root: &Path) -> io::Result<()> {
+    // Open the root once; every confined operation starts from this fd.
+    let root_fd = {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(root.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("root path contains NUL"))?;
+        // SAFETY: `c` is a valid C string; O_PATH|O_DIRECTORY gives a
+        // capability-style handle we can resolve against but not read.
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        fd
+    };
+
+    let mut fids: HashMap<u32, FidEntry> = HashMap::new();
+    loop {
+        let Some((msg_type, tag, body)) = read_frame(sock)? else {
+            return Ok(()); // EOF: the Sentry is gone; exit quietly.
+        };
+        let response = match decode_t(msg_type, &body) {
+            Ok(msg) => handle(msg, root_fd, &mut fids),
+            Err(_) => RMessage::LError {
+                errno: microvisor_abi::errno::EINVAL as u32,
+            },
+        };
+        write_all(sock, &encode_r(tag, &response))?;
+    }
+}
+
+/// Dispatch one decoded request. Errors become `Rlerror` with the host errno
+/// — the Sentry passes it straight back to the sandbox, preserving real
+/// Linux error semantics.
+fn handle(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) -> RMessage {
+    match dispatch(msg, root_fd, fids) {
+        Ok(r) => r,
+        Err(e) => RMessage::LError {
+            // io::Errors without an OS errno shouldn't occur here; EIO is
+            // the honest fallback.
+            errno: e.raw_os_error().unwrap_or(libc::EIO) as u32,
+        },
+    }
+}
+
+fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) -> io::Result<RMessage> {
+    match msg {
+        TMessage::Version { msize, version } => {
+            if version != VERSION {
+                return Err(io::Error::from_raw_os_error(libc::EPROTONOSUPPORT));
+            }
+            Ok(RMessage::Version {
+                msize: msize.min(MSIZE),
+                version: VERSION.into(),
+            })
+        }
+
+        TMessage::Attach { fid } => {
+            fids.insert(
+                fid,
+                FidEntry {
+                    file: open_confined(root_fd, ".", libc::O_PATH as u64 | libc::O_DIRECTORY as u64, 0)?,
+                    path: String::new(),
+                },
+            );
+            Ok(RMessage::Attach {
+                qid: Qid {
+                    qtype: 0x80, // QTDIR
+                    version: 0,
+                    path: 0,
+                },
+            })
+        }
+
+        TMessage::Lopen {
+            fid,
+            path,
+            flags,
+            mode,
+        } => {
+            // The sandbox's O_* flags pass straight through: openat2 applies
+            // the same semantics, and RESOLVE_IN_ROOT supplies confinement.
+            let file = open_confined(root_fd, &path, flags as u64, mode as u64)?;
+            let stat = fstat_of(&file)?;
+            let qtype = if stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                0x80
+            } else {
+                0
+            };
+            fids.insert(
+                fid,
+                FidEntry {
+                    file,
+                    path: path.clone(),
+                },
+            );
+            Ok(RMessage::Lopen {
+                qid: Qid {
+                    qtype,
+                    version: 0,
+                    path: stat.st_ino,
+                },
+                // Usable payload per message: msize minus framing overhead.
+                iounit: MSIZE - 64,
+            })
+        }
+
+        TMessage::Read { fid, offset, count } => {
+            let entry = fid_entry(fids, fid)?;
+            let mut buf = vec![0u8; count.min(MSIZE - 64) as usize];
+            // SAFETY: `buf` is valid for its length; pread does not change
+            // the file's implicit offset, so concurrent fids stay independent.
+            let n = unsafe {
+                libc::pread(
+                    fd_of(&entry.file),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    offset as libc::off_t,
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            buf.truncate(n as usize);
+            Ok(RMessage::Read { data: buf })
+        }
+
+        TMessage::Write { fid, offset, data } => {
+            let entry = fid_entry(fids, fid)?;
+            // SAFETY: `data` is valid for its length.
+            let n = unsafe {
+                libc::pwrite(
+                    fd_of(&entry.file),
+                    data.as_ptr().cast(),
+                    data.len(),
+                    offset as libc::off_t,
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Write { count: n as u32 })
+        }
+
+        TMessage::Clunk { fid } => {
+            // Dropping the entry closes the host fd.
+            fids.remove(&fid);
+            Ok(RMessage::Clunk)
+        }
+
+        TMessage::Getattr {
+            fid,
+            path,
+            nofollow,
+        } => {
+            let stat = if path.is_empty() {
+                fstat_of(&fid_entry(fids, fid)?.file)?
+            } else {
+                // Confined stat-by-path: open with O_PATH (+O_NOFOLLOW for
+                // lstat semantics), fstat the handle, let it drop.
+                let mut flags = libc::O_PATH as u64;
+                if nofollow {
+                    flags |= libc::O_NOFOLLOW as u64;
+                }
+                let f = open_confined(root_fd, &path, flags, 0)?;
+                fstat_of(&f)?
+            };
+            // Pass the raw x86_64 struct stat through (see p9 module docs).
+            // SAFETY: reading `size_of::<stat>` bytes of a valid stat.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &stat as *const libc::stat as *const u8,
+                    size_of::<libc::stat>(),
+                )
+            };
+            Ok(RMessage::Getattr {
+                stat: bytes.to_vec(),
+            })
+        }
+
+        TMessage::Readdir { fid, offset, count } => {
+            let entry = fid_entry(fids, fid)?;
+            let fd = fd_of(&entry.file);
+            // Seek to the resume cookie (0 = start of directory). lseek on a
+            // directory fd positions the getdents cursor.
+            // SAFETY: fd is an open directory.
+            if unsafe { libc::lseek(fd, offset as libc::off_t, libc::SEEK_SET) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = vec![0u8; count.min(MSIZE - 64) as usize];
+            // SAFETY: buf valid for its length.
+            let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            buf.truncate(n as usize);
+            Ok(RMessage::Readdir { data: buf })
+        }
+
+        TMessage::Readlink { path } => {
+            // O_PATH|O_NOFOLLOW pins the link itself; readlinkat(fd, "")
+            // reads the link without ever following it.
+            let f = open_confined(
+                root_fd,
+                &path,
+                libc::O_PATH as u64 | libc::O_NOFOLLOW as u64,
+                0,
+            )?;
+            let mut buf = vec![0u8; 4096];
+            // SAFETY: buf valid; AT_EMPTY_PATH makes the fd the target.
+            let n = unsafe {
+                libc::readlinkat(
+                    fd_of(&f),
+                    c"".as_ptr(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            buf.truncate(n as usize);
+            let target =
+                String::from_utf8(buf).map_err(|_| io::Error::other("non-UTF8 symlink target"))?;
+            Ok(RMessage::Readlink { target })
+        }
+
+        TMessage::Access { path, mode } => {
+            let f = open_confined(root_fd, &path, libc::O_PATH as u64, 0)?;
+            // faccessat2 with AT_EMPTY_PATH checks permissions on the pinned
+            // object; O_PATH fds are accepted for exactly this pattern.
+            // SAFETY: fd is a live O_PATH handle.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_faccessat2,
+                    fd_of(&f),
+                    c"".as_ptr(),
+                    mode as i32,
+                    microvisor_abi::AT_EMPTY_PATH as i32,
+                )
+            };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Access)
+        }
+
+        TMessage::Mkdir { path, mode } => {
+            let (parent, base) = split_parent(&path);
+            let pfd = open_parent(root_fd, parent)?;
+            // SAFETY: pfd is a confined directory handle; base has no slashes.
+            let ret = unsafe { libc::mkdirat(fd_of(&pfd), base.as_ptr(), mode as libc::mode_t) };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Mkdir)
+        }
+
+        TMessage::Unlinkat { path, flags } => {
+            let (parent, base) = split_parent(&path);
+            let pfd = open_parent(root_fd, parent)?;
+            // SAFETY: as above; flags carries AT_REMOVEDIR or 0.
+            let ret = unsafe { libc::unlinkat(fd_of(&pfd), base.as_ptr(), flags as i32) };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Unlinkat)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Confinement helpers
+// ---------------------------------------------------------------------------
+
+/// Open `path` (root-relative; empty means the root itself) confined to
+/// `root_fd` via `openat2(RESOLVE_IN_ROOT)`.
+fn open_confined(root_fd: RawFd, path: &str, flags: u64, mode: u64) -> io::Result<std::fs::File> {
+    use std::os::unix::io::FromRawFd;
+    // openat2 treats "" as ENOENT; "." is the root itself.
+    let path = if path.is_empty() { "." } else { path };
+    let c = std::ffi::CString::new(path).map_err(|_| io::Error::other("path contains NUL"))?;
+    let how = OpenHow {
+        flags,
+        mode,
+        resolve: RESOLVE_MASK,
+    };
+    // SAFETY: `c` is a valid C string; `how` is a valid open_how of the
+    // stated size; the returned fd (on success) is owned by the new File.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root_fd,
+            c.as_ptr(),
+            &how as *const OpenHow,
+            size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened, owned fd (libc::syscall returns the
+    // raw c_long; it is a valid fd after the < 0 check).
+    Ok(unsafe { std::fs::File::from_raw_fd(fd as i32) })
+}
+
+/// Split a root-relative path into (parent, basename) for the
+/// confine-the-parent pattern. Basename is NUL-terminated for the `*at` calls.
+fn split_parent(path: &str) -> (&str, std::ffi::CString) {
+    let (parent, base) = match path.rfind('/') {
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => ("", path),
+    };
+    // A NUL in the path is impossible (Sentry paths come from C strings);
+    // an empty basename (path was "" or ended in /) fails at the syscall.
+    let base = std::ffi::CString::new(base).unwrap_or_default();
+    (parent, base)
+}
+
+/// Open the parent directory of an operation, confined.
+fn open_parent(root_fd: RawFd, parent: &str) -> io::Result<std::fs::File> {
+    open_confined(
+        root_fd,
+        if parent.is_empty() { "." } else { parent },
+        libc::O_PATH as u64 | libc::O_DIRECTORY as u64,
+        0,
+    )
+}
+
+/// Borrow the entry for `fid`, or EBADF.
+fn fid_entry(fids: &mut HashMap<u32, FidEntry>, fid: u32) -> io::Result<&mut FidEntry> {
+    fids.get_mut(&fid)
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))
+}
+
+/// The raw fd of an open file.
+fn fd_of(file: &std::fs::File) -> RawFd {
+    use std::os::unix::io::AsRawFd;
+    file.as_raw_fd()
+}
+
+/// fstat helper returning the raw struct.
+fn fstat_of(file: &std::fs::File) -> io::Result<libc::stat> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: zeroed stat is a valid out-buffer.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: live fd, valid out-pointer.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+// ---------------------------------------------------------------------------
+// Framing I/O
+// ---------------------------------------------------------------------------
+
+/// Read one frame; `Ok(None)` on clean EOF at a frame boundary.
+///
+/// `ECONNRESET` is treated as EOF: when the Sentry goes away, the kernel may
+/// report the dead peer as a reset instead of a clean EOF (a close with any
+/// in-flight byte in the receive queue sends RST on unix stream sockets).
+/// Either way the meaning for us is identical — the Sentry is gone, exit.
+fn read_frame(sock: RawFd) -> io::Result<Option<(u8, u16, Vec<u8>)>> {
+    let mut header = [0u8; 4];
+    let mut got = 0;
+    while got < 4 {
+        // SAFETY: header[got..] is valid writable memory.
+        let n = unsafe {
+            libc::read(
+                sock,
+                header[got..].as_mut_ptr().cast(),
+                4 - got,
+            )
+        };
+        if n == 0 {
+            return Ok(None); // EOF
+        }
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if e.raw_os_error() == Some(libc::ECONNRESET) {
+                return Ok(None); // peer died; same as EOF (see doc comment)
+            }
+            return Err(e);
+        }
+        got += n as usize;
+    }
+    let size = u32::from_le_bytes(header) as usize;
+    if size < p9::HEADER_LEN + 4 || size > MSIZE as usize {
+        return Err(io::Error::other(format!("bad 9P frame size {size}")));
+    }
+    let mut frame = vec![0u8; size];
+    frame[..4].copy_from_slice(&header);
+    read_exact(sock, &mut frame[4..])?;
+    let (t, tag, _) = p9::unframe(&frame).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(Some((t, tag, frame[p9::HEADER_LEN..].to_vec())))
+}
+
+/// Read exactly `buf.len()` bytes.
+fn read_exact(sock: RawFd, buf: &mut [u8]) -> io::Result<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        // SAFETY: buf[got..] is valid writable memory.
+        let n = unsafe { libc::read(sock, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if n == 0 {
+            return Err(io::Error::other("9P connection closed mid-frame"));
+        }
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        got += n as usize;
+    }
+    Ok(())
+}
+
+/// Write all of `buf`.
+fn write_all(sock: RawFd, buf: &[u8]) -> io::Result<()> {
+    let mut put = 0;
+    while put < buf.len() {
+        // SAFETY: buf[put..] is valid readable memory.
+        let n = unsafe { libc::write(sock, buf[put..].as_ptr().cast(), buf.len() - put) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        put += n as usize;
+    }
+    Ok(())
+}

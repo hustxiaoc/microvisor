@@ -54,12 +54,17 @@ fn build_fixture(name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-/// Run `microvisor run <binary>` with a timeout; returns (stdout, exit code).
-fn run_in_sandbox(binary: &Path) -> (String, i32) {
+/// Run `microvisor run [--root DIR] <binary> [args…]` with a timeout;
+/// returns (stdout, stderr, exit code).
+fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String, i32) {
     let microvisor = env!("CARGO_BIN_EXE_microvisor");
-    let mut child = Command::new(microvisor)
-        .arg("run")
-        .arg(binary)
+    let mut cmd = Command::new(microvisor);
+    cmd.arg("run");
+    if let Some(root) = root {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg(binary).args(args);
+    let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -69,14 +74,11 @@ fn run_in_sandbox(binary: &Path) -> (String, i32) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         match child.try_wait().expect("try_wait") {
-            Some(status) => {
+            Some(_status) => {
                 let out = child.wait_with_output().expect("collect output");
                 let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-                if !status.success() && status.code().is_none() {
-                    eprintln!("sandbox killed by signal; stderr follows");
-                }
-                eprintln!("--- sandbox stderr ---\n{}", String::from_utf8_lossy(&out.stderr));
-                return (stdout, status.code().unwrap_or(-1));
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                return (stdout, stderr, _status.code().unwrap_or(-1));
             }
             None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             None => {
@@ -85,6 +87,15 @@ fn run_in_sandbox(binary: &Path) -> (String, i32) {
             }
         }
     }
+}
+
+/// Run `microvisor run <binary>` with a timeout; returns (stdout, exit code).
+fn run_in_sandbox(binary: &Path) -> (String, i32) {
+    let (stdout, stderr, code) = run_mv(binary, None, &[]);
+    if code != 0 {
+        eprintln!("--- sandbox stderr ---\n{stderr}");
+    }
+    (stdout, code)
 }
 
 /// Run a binary natively (the ground truth for comparison).
@@ -142,4 +153,100 @@ fn loader_rejects_garbage() -> io::Result<()> {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("error"), "expected an error, got: {stderr}");
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: file-system virtualization
+// ---------------------------------------------------------------------------
+
+/// Build (once) a rootfs fixture directory with a few known files, returning
+/// its path. Shared across tests (usage is read-only). Layout:
+///   etc/hostname      "microvisor-host\n"
+///   etc/motd          "welcome\n"
+///   bin/              (empty dir)
+///   evil -> /etc      (absolute symlink: the confinement trap)
+fn build_rootfs() -> &'static Path {
+    static ROOTFS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOTFS.get_or_init(|| {
+        let root = fixture_dir().join("rootfs");
+        std::fs::create_dir_all(root.join("etc")).expect("mkdir etc");
+        std::fs::create_dir_all(root.join("bin")).expect("mkdir bin");
+        std::fs::write(root.join("etc/hostname"), "microvisor-host\n").unwrap();
+        std::fs::write(root.join("etc/motd"), "welcome\n").unwrap();
+        // The escape attempt: an absolute symlink pointing at the HOST's /etc.
+        let _ = std::fs::remove_file(root.join("evil"));
+        std::os::unix::fs::symlink("/etc", root.join("evil")).expect("symlink evil");
+        root
+    })
+}
+
+/// The Stage 2 milestone: `cat /etc/hostname` inside the sandbox reads the
+/// file from the sandbox root, matching native `cat` on the same file.
+#[test]
+fn cat_reads_file_through_gofer() {
+    let Some(cat) = build_fixture("cat") else { return };
+    let root = build_rootfs();
+
+    let (out, _err, code) = run_mv(&cat, Some(root), &["/etc/hostname"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "microvisor-host\n");
+
+    // Ground truth: native cat on the same file.
+    let native = Command::new("cat")
+        .arg(root.join("etc/hostname"))
+        .output()
+        .unwrap();
+    assert_eq!(out, String::from_utf8_lossy(&native.stdout));
+}
+
+/// The milestone's other half: `ls /` inside the sandbox lists the rootfs.
+#[test]
+fn ls_lists_sandbox_root() {
+    let Some(ls) = build_fixture("ls") else { return };
+    let root = build_rootfs();
+
+    let (out, _err, code) = run_mv(&ls, Some(root), &["/"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "bin\netc\nevil\n");
+}
+
+/// Confinement, attempt 1: `..` cannot climb out of the sandbox root. The
+/// host's /etc/passwd exists; if the sandbox could reach it, cat would
+/// succeed. It must fail instead.
+#[test]
+fn dotdot_cannot_escape_root() {
+    let Some(cat) = build_fixture("cat") else { return };
+    let root = build_rootfs();
+
+    let (out, _err, code) = run_mv(&cat, Some(root), &["../../../../etc/passwd"]);
+    assert_ne!(code, 0, "escaping via .. must fail");
+    assert!(!out.contains("root:"), "host /etc/passwd leaked: {out}");
+}
+
+/// Confinement, attempt 2: an absolute symlink inside the rootfs (`evil ->
+/// /etc`) must resolve *inside* the root (`/etc` of the sandbox), never to
+/// the host's /etc. The sandbox has no etc/passwd, so cat must fail.
+#[test]
+fn absolute_symlink_cannot_escape_root() {
+    let Some(cat) = build_fixture("cat") else { return };
+    let root = build_rootfs();
+
+    let (out, _err, code) = run_mv(&cat, Some(root), &["/evil/passwd"]);
+    assert_ne!(code, 0, "escaping via absolute symlink must fail");
+    assert!(
+        !out.contains("root:"),
+        "host /etc/passwd leaked through symlink: {out}"
+    );
+}
+
+/// Relative paths resolve against the sandbox's virtual cwd (which starts
+/// at the root).
+#[test]
+fn relative_paths_resolve_from_virtual_cwd() {
+    let Some(cat) = build_fixture("cat") else { return };
+    let root = build_rootfs();
+
+    let (out, _err, code) = run_mv(&cat, Some(root), &["etc/motd"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "welcome\n");
 }

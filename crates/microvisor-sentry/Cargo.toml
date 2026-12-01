@@ -6,4 +6,5 @@ description = "Microvisor's user-space kernel: ELF loader, seccomp-notify superv
 
 [dependencies]
 microvisor-abi = { path = "../microvisor-abi" }
+microvisor-gofer = { path = "../microvisor-gofer" }
 libc = "0.2"

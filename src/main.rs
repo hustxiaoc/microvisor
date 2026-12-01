@@ -42,22 +42,36 @@ fn print_usage() {
         "microvisor — a learning-oriented gVisor reimplementation in Rust\n\
          \n\
          USAGE:\n\
-         \x20   microvisor run <binary> [args...]   run a static x86_64 binary in the sandbox\n\
-         \x20   microvisor demo-getpid              run the Stage 0 milestone demo\n\
+         \x20   microvisor run [--root DIR] <binary> [args...]\n\
+         \x20                                   run a static x86_64 binary in the sandbox,\n\
+         \x20                                   with DIR as its file-system root (default: /)\n\
+         \x20   microvisor demo-getpid          run the Stage 0 milestone demo\n\
          \n\
          ENVIRONMENT:\n\
-         \x20   RUST_LOG=trace                      log every intercepted syscall"
+         \x20   RUST_LOG=trace                  log every intercepted syscall"
     );
 }
 
-/// `microvisor run <binary> [args...]`: spawn the sandbox, supervise it to
-/// completion, and propagate its exit status.
+/// `microvisor run [--root DIR] <binary> [args...]`: spawn the sandbox,
+/// supervise it to completion, and propagate its exit status.
 fn run_command(args: &[String]) -> io::Result<ExitCode> {
     // Accept an optional `--` separator: `microvisor run -- /bin/hello a b`.
-    let cmd = if args.first().map(String::as_str) == Some("--") {
+    let args = if args.first().map(String::as_str) == Some("--") {
         &args[1..]
     } else {
         args
+    };
+
+    // Parse the optional `--root DIR` (the sandbox's file-system root).
+    let (root, cmd) = match args.first().map(String::as_str) {
+        Some("--root") => {
+            let Some(dir) = args.get(1) else {
+                print_usage();
+                return Ok(ExitCode::from(2));
+            };
+            (std::path::PathBuf::from(dir), &args[2..])
+        }
+        _ => (std::path::PathBuf::from("/"), args),
     };
     let Some(program) = cmd.first() else {
         print_usage();
@@ -65,11 +79,10 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
     };
 
     // The sandbox inherits our environment: predictable for a learning tool,
-    // and harmless because the sandbox can do nothing with it yet (no exec,
-    // no file access until Stage 2).
+    // and harmless because the sandbox cannot exec or affect the host.
     let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
 
-    let sandbox = supervisor::spawn(program, cmd, &envp)?;
+    let sandbox = supervisor::spawn(program, cmd, &envp, &root)?;
     let status = sandbox.run()?;
     Ok(exit_code_of(&status))
 }

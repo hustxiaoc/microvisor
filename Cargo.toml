@@ -1,7 +1,12 @@
 # Workspace: the root package is the `microvisor` CLI; subsystems live under
 # crates/ so each stays independently testable (see README.md → Project Layout).
 [workspace]
-members = [".", "crates/microvisor-abi", "crates/microvisor-sentry"]
+members = [
+    ".",
+    "crates/microvisor-abi",
+    "crates/microvisor-gofer",
+    "crates/microvisor-sentry",
+]
 resolver = "2"
 
 [package]

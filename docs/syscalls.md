@@ -13,6 +13,24 @@ Legend:
 - 🟡 **partial** — implemented for a subset of cases; the rest is refused
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 
+## Stage 2 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `openat` | 257 | ✅ | Virtual path resolution (cwd, `.`/`..`) in the Sentry; confined open in the Gofer via `openat2(RESOLVE_IN_ROOT \| RESOLVE_NO_MAGICLINKS)`. `O_CREAT` etc. pass through. |
+| `read` | 0 | ✅ | Gofer `Tread` (positioned) for files; supervisor's own fd for stdio. Directories → `EISDIR`. |
+| `close` | 3 | ✅ | Gofer `Tclunk` for Gofer fds; stdio entries just leave the virtual table; the child's real pre-jump fds get CONTINUE. Left the filter allow-list this stage. |
+| `getdents64` | 217 | ✅ | Gofer proxies raw host `linux_dirent64` records (already the child's ABI); the Sentry tracks the `d_off` resume cookie per fd. |
+| `lseek` | 8 | ✅ | Sentry-side offset bookkeeping (9P reads are positioned); `SEEK_END` via `Tgetattr`; `lseek(dir,0,SET)` = rewinddir; stdio → `ESPIPE`. |
+| `fstat` | 5 | ✅ | Extended: Gofer fds stat via `Tgetattr` (raw `struct stat` passthrough); stdio unchanged. |
+| `newfstatat` | 262 | ✅ | `AT_EMPTY_PATH` → fstat; path form → `Tgetattr` by path (`AT_SYMLINK_NOFOLLOW` honored). |
+| `readlink`, `readlinkat` | 89, 267 | ✅ | Gofer `Treadlink` (O_PATH + `readlinkat(fd, "")` — never follows the link). |
+| `access`, `faccessat`, `faccessat2` | 21, 269, 439 | ✅ | Gofer `Taccess` via `faccessat2` on an `O_PATH` handle (`faccessat2`'s flag argument is ignored for now — documented). |
+| `mkdirat` | 258 | ✅ | Confine-the-parent: `openat2(O_PATH|O_DIRECTORY)` on the parent, then `mkdirat(basename)`. |
+| `unlinkat` | 263 | ✅ | Same pattern; `AT_REMOVEDIR` honored (rmdir). |
+| file `mmap` | 9 | ⬜ | Still `ENODEV` — file mappings need page-cache design, a later stage. |
+| `chdir`, `getcwd`, `dup`, `pipe`, `statx` | — | ⬜ | Default `ENOSYS` arm; add when a fixture demands them. |
+
 ## Stage 1 coverage
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -40,19 +58,24 @@ Legend:
 
 ## Known gaps carried forward
 
-- **x32 ABI leak** (from Stage 0, still open): the filter compares raw
-  syscall numbers, so x32-ABI syscalls (bit 30 set) fall through — in the
-  Stage 1 trap-all filter they fall through to *USER_NOTIF*, where the
-  dispatcher refuses them as unknown numbers. Net effect: x32 programs fail
-  closed, which is safe but should become an explicit arch check.
-- **fd identity assumption**: the supervisor services fd N by using its own
-  fd N. True only because the sandbox cannot open anything yet; Stage 2's
-  virtual fd table replaces this.
+- **fd identity for stdio**: fds 0–2 are still serviced by the supervisor's
+  identically-numbered fds. True only because the sandbox inherits exactly
+  those; a future stage should route stdio through explicit entries.
+- **Virtual normalization precedes symlink expansion**: `open("link/..")`
+  resolves `..` against the link's location, not its target (stock Linux
+  does the opposite). Confinement is unaffected (the Gofer's
+  `RESOLVE_IN_ROOT` is the enforcement layer); full component-wise walking
+  arrives with the real VFS.
+- **The Gofer process is not itself sandboxed** (no chroot/namespaces —
+  unprivileged Microvisor can't). Its attack surface is one file; gVisor
+  strips its gofer's mount namespace via the privileged `runsc`.
+- **x32 ABI leak** (from Stage 0, still open): x32 syscalls fall through to
+  USER_NOTIF and are refused as unknown numbers — fail closed, but should
+  become an explicit arch check.
 - **TOCTOU on child memory**: `process_vm_readv` copies race with a
-  (future) multi-threaded child modifying its buffers mid-service. Safe
-  today (single-threaded child, blocked during service); Stage 4 must
-  revisit, as gVisor's `HostMemory` rules do.
+  (future) multi-threaded child. Safe today (single-threaded, blocked);
+  Stage 4 must revisit.
 - **Arenas never shrink**: `munmap` in the arena updates only the free
   list; pages stay mapped. Toy scope, documented in `sentry::mem`.
-- **Grandchild lifetime** (from Stage 0): moot in Stage 1 — `clone`/`fork`
-  are refused with `ENOSYS`, so no grandchildren exist. Returns in Stage 4.
+- **Grandchild lifetime** (from Stage 0): moot — `clone`/`fork` are refused
+  with `ENOSYS`. Returns in Stage 4.

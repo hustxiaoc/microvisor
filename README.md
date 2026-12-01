@@ -212,8 +212,9 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 | Static "hello world" | 1 | ✅ passing |
 | Static memory exerciser (brk/mmap/munmap) | 1 | ✅ passing |
 | `echo`, `true`, `false` (static builds) | 1 | 🟡 works for static binaries |
-| `cat`, `ls`, `head` | 2 | ⬜ planned |
-| Shell scripts (`sh -c`) | 2 | ⬜ planned |
+| `cat`, `ls`, `head` | 2 | ✅ passing (cat, ls) |
+| Path confinement (`..`, symlink escapes) | 2 | ✅ tested |
+| Shell scripts (`sh -c`) | 2 | ⬜ planned (needs Stage 4 processes) |
 | TCP client (`curl` subset) | 3 | ⬜ planned |
 | Multi-process programs | 4 | ⬜ planned |
 | `epoll`-based servers | 4 | ⬜ planned |

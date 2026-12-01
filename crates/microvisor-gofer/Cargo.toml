@@ -1,0 +1,9 @@
+[package]
+name = "microvisor-gofer"
+version = "0.1.0"
+edition = "2024"
+description = "Microvisor's file-I/O proxy: a 9P2000.L server confined to the sandbox root"
+
+[dependencies]
+microvisor-abi = { path = "../microvisor-abi" }
+libc = "0.2"

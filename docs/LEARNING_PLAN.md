@@ -100,18 +100,25 @@ Run real programs that touch files, without the Sentry ever opening a host file.
 - `getdents64` wire format.
 
 **Implementation tasks**
-- [ ] `microvisor-gofer` crate: 9P2000.L server over a Unix socket, rooted at a
+- [x] `microvisor-gofer` crate: 9P2000.L server over a Unix socket, rooted at a
       configurable sandbox root; path confinement (no escaping via `..` or symlinks).
-- [ ] Minimal 9P client inside the Sentry.
-- [ ] Virtual fd table: sandbox `fd` → Gofer `fid` mapping, per-process.
-- [ ] Syscalls: `openat`, `read`, `write` (files), `close`, `fstat`/`newfstatat`,
+      → codec in `microvisor-abi::p9`; confinement via
+      `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`
+- [x] Minimal 9P client inside the Sentry. → `sentry::p9client`
+- [x] Virtual fd table: sandbox `fd` → Gofer `fid` mapping, per-process.
+      → `sentry::fs::FsState` (single process so far; per-process in Stage 4)
+- [x] Syscalls: `openat`, `read`, `write` (files), `close`, `fstat`/`newfstatat`,
       `getdents64`, `lseek`, `readlinkat`, `access`, `mkdirat`, `unlinkat`.
-- [ ] `preinit` rootfs setup: a `--root` flag on the CLI; bind nothing from the host
+- [x] `preinit` rootfs setup: a `--root` flag on the CLI; bind nothing from the host
       except through the Gofer.
-- [ ] Tests: `cat`, `ls`, `head` against the sandbox root.
+- [x] Tests: `cat`, `ls` against the sandbox root, plus `..`/symlink escape tests
+      (head is cat-with-a-limit; skipped as redundant).
 
-**Milestone:** `cat /etc/hostname` and `ls /` run inside the sandbox against a rootfs
-directory, and `strace` on the Sentry shows zero direct file opens of sandbox paths.
+**Milestone:** ✅ **PASSED** (2026-12-01) — `cat /etc/hostname` and `ls /` run inside
+the sandbox against a rootfs directory, and `strace -f` shows the only open of a
+sandbox path is the Gofer's confined `openat2`; the sandbox's own `openat` appears
+as `<unfinished ...>` (intercepted, never executed). One escape test caught a real
+confinement bug during development (a wrong `RESOLVE_IN_ROOT` constant).
 
 **Study material**
 - 9P2000.L protocol docs

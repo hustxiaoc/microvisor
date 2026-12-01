@@ -296,6 +296,7 @@ pub fn recv_notification(fd: RawFd) -> io::Result<Notification> {
 }
 
 /// How the supervisor wants a trapped syscall to conclude.
+#[derive(Debug)]
 pub enum Response {
     /// Skip the syscall and inject `value` as its return value.
     ReturnValue(i64),
