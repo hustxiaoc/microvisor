@@ -135,6 +135,7 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
     // and harmless because the sandbox cannot exec or affect the host.
     let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
 
+    supervisor::install_shutdown_handlers()?;
     let sandbox = supervisor::spawn(program, args, &envp, &root, net.as_ref())?;
     let status = sandbox.run()?;
     Ok(exit_code_of(&status))

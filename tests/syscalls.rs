@@ -10,6 +10,8 @@
 //! have one — the skip exists so `cargo test` stays usable elsewhere).
 
 use std::io;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -64,14 +66,19 @@ fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String,
         cmd.arg("--root").arg(root);
     }
     cmd.arg(binary).args(args);
-    let mut child = cmd
+    let child = cmd
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn microvisor");
 
-    // Wait with a deadline: a sandbox bug must fail the test, not hang it.
-    let deadline = Instant::now() + Duration::from_secs(15);
+    collect_sandbox(child, Duration::from_secs(15))
+}
+
+/// Bound sandbox runs and give the supervisor a chance to reap forked tasks.
+fn collect_sandbox(mut child: std::process::Child, timeout: Duration) -> (String, String, i32) {
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait().expect("try_wait") {
             Some(_status) => {
@@ -82,7 +89,15 @@ fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String,
             }
             None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             None => {
+                // SAFETY: negative PID addresses the test command's private
+                // process group, not the test runner's group.
+                unsafe { libc::kill(-(child.id() as i32), libc::SIGTERM) };
+                let cleanup_deadline = Instant::now() + Duration::from_secs(5);
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < cleanup_deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("sandbox timed out");
             }
         }
@@ -360,30 +375,163 @@ fn run_mv_net_opts(
     };
     cmd.arg("run").arg("--net").arg(net_spec);
     cmd.arg(binary).args(args);
-    let mut child = cmd
+    let child = cmd
+        .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn microvisor");
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        match child.try_wait().expect("try_wait") {
-            Some(status) => {
-                let out = child.wait_with_output().expect("collect output");
-                return (
-                    String::from_utf8_lossy(&out.stdout).into_owned(),
-                    String::from_utf8_lossy(&out.stderr).into_owned(),
-                    status.code().unwrap_or(-1),
-                );
-            }
-            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-            None => {
-                let _ = child.kill();
-                panic!("networked sandbox timed out");
-            }
-        }
+    collect_sandbox(child, Duration::from_secs(30))
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: processes, signals and event-driven servers
+// ---------------------------------------------------------------------------
+
+/// Real wait4(2) must preserve exit codes and report ECHILD after reaping.
+#[test]
+fn stage4_fork_and_wait_match_linux() {
+    let Some(bin) = build_fixture("fork_wait") else { return };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("fork ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
+/// SIGTERM to the CLI must reap both the sandbox init and its fork child.
+#[test]
+fn stage4_shutdown_reaps_forked_tasks() {
+    let Some(bin) = build_fixture("fork_wait") else { return };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_microvisor"))
+        .arg("run")
+        .arg(bin)
+        .arg("park")
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cli_pid = child.id() as i32;
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let ready = std::thread::spawn(move || {
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        line
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !ready.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
     }
+    // SAFETY: cli_pid names this test's still-owned child.
+    assert_eq!(unsafe { libc::kill(cli_pid, libc::SIGTERM) }, 0);
+    let (_, err, code) = collect_sandbox(child, Duration::from_secs(6));
+    assert_eq!(code, 128 + libc::SIGTERM, "{err}");
+    let line = ready.join().unwrap();
+    let pids: Vec<i32> = line.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+    assert_eq!(pids.len(), 2, "fixture did not report both tasks");
+    for pid in pids {
+        // SAFETY: signal zero only checks existence; it delivers no signal.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{pid} survived shutdown");
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+}
+
+/// The guest handler receives native siginfo and returns through rt_sigreturn.
+#[test]
+fn stage4_signal_delivery_matches_linux() {
+    let Some(bin) = build_fixture("sig_hand") else { return };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("handler ran with siginfo\nsignals ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
+/// Exec must resume at the second image with its new argv and exit status.
+#[test]
+fn stage4_exec_replaces_image() {
+    let Some(first) = build_fixture("exec_chain") else { return };
+    let Some(second) = build_fixture("second") else { return };
+    let second = second.to_str().unwrap();
+    let native = Command::new(&first).arg(second).output().unwrap();
+    let (out, err, code) = run_mv(&first, None, &[second]);
+    assert_eq!(code, 42, "{err}");
+    assert_eq!(Some(code), native.status.code());
+    assert_eq!(out.as_bytes(), native.stdout);
+}
+
+/// The same fd syscalls operate on kernel fds natively and virtual fds here.
+#[test]
+fn stage4_pollables_and_proc() {
+    let Some(bin) = build_fixture("pollables") else { return };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("pollables ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
+/// Real forks share pipe endpoints and Gofer file descriptions across dup2
+/// and exec. Compare the redirected bytes with a native shell pipeline.
+#[test]
+fn stage4_shell_pipeline() {
+    let Some(shell) = build_fixture("minish") else { return };
+    let Some(cat) = build_fixture("cat") else { return };
+    let Some(tr) = build_fixture("tr") else { return };
+    let root = fixture_dir().join("pipeline-root");
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::copy(cat, root.join("bin/cat")).unwrap();
+    std::fs::copy(tr, root.join("bin/tr")).unwrap();
+    // Larger than the virtual pipe: the producer must block until the
+    // consumer drains it, and the consumer must wait for the last writer.
+    std::fs::write(root.join("file"), "aBc 123 xYz\n".repeat(12_000)).unwrap();
+    let native = Command::new("sh")
+        .current_dir(&root)
+        .args(["-c", "cat file | tr a-z A-Z > native"])
+        .output()
+        .unwrap();
+    assert!(native.status.success());
+    let (_, err, code) = run_mv(&shell, Some(&root), &["-c", "cat file | tr a-z A-Z > out"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read(root.join("out")).unwrap(), std::fs::read(root.join("native")).unwrap());
+}
+
+/// Two live TCP connections must both be serviced by one epoll server.
+#[test]
+fn stage4_epoll_echo_concurrent_connections() {
+    let Some(echo) = build_fixture("epoll_echo") else { return };
+    let Some(tap) = TapGuard::setup("e", "10.204.0") else { return };
+    let spec = format!("tap:{}=10.204.0.2/30", tap.name);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    cmd.args(["run", "--net", &spec])
+        .arg(echo)
+        .args(["10.204.0.2", "28082"])
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let clients = std::thread::spawn(|| -> io::Result<()> {
+        let address = "10.204.0.2:28082".parse().unwrap();
+        let connect = || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    result => return result,
+                }
+            }
+        };
+        let mut first = connect()?;
+        let mut second = connect()?;
+        for (stream, message) in [(&mut first, b"first"), (&mut second, b"other")] {
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+            stream.write_all(message)?;
+            let mut echoed = [0; 5];
+            stream.read_exact(&mut echoed)?;
+            assert_eq!(&echoed, message);
+        }
+        Ok(())
+    });
+    let (out, err, code) = collect_sandbox(child, Duration::from_secs(12));
+    assert_eq!(code, 0, "{err}\n{out}");
+    clients.join().unwrap().unwrap();
+    assert_eq!(out, "epoll_echo: served 2 connections\n");
 }
 
 /// Run microvisor under sudo (the AF_PACKET bridge needs CAP_NET_RAW).

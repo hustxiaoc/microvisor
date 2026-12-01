@@ -11,6 +11,7 @@
 
 use std::io;
 use std::os::unix::io::RawFd;
+use std::sync::{Arc, Mutex, Weak};
 
 use microvisor_abi::p9::{
     self, MSIZE, RMessage, TMessage, VERSION, decode_r, encode_t,
@@ -25,6 +26,39 @@ pub struct P9Client {
     next_fid: u32,
     /// Set false by [`close`](Self::close) so Drop doesn't double-close.
     open: bool,
+}
+
+/// One open file description for a Gofer-backed openat(2). Fork and dup
+/// share both its positioned-I/O cursor and the lifetime of its 9P fid.
+#[derive(Debug)]
+pub struct OpenFile {
+    pub(crate) fid: u32,
+    pub(crate) offset: Mutex<u64>,
+    client: Weak<Mutex<P9Client>>,
+}
+
+impl OpenFile {
+    /// Bind a successfully opened fid to the client that will clunk it.
+    pub(crate) fn new(fid: u32, client: &Arc<Mutex<P9Client>>) -> Arc<Self> {
+        Arc::new(Self { fid, offset: Mutex::new(0), client: Arc::downgrade(client) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detached(fid: u32) -> Arc<Self> {
+        Arc::new(Self { fid, offset: Mutex::new(0), client: Weak::new() })
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.upgrade() {
+            let mut client = client.lock().unwrap();
+            if client.open {
+                // Linux close cannot keep its fd alive after an I/O error.
+                let _ = client.clunk(self.fid);
+            }
+        }
+    }
 }
 
 impl P9Client {
@@ -216,7 +250,8 @@ fn read_frame(sock: RawFd) -> io::Result<(u8, u16, Vec<u8>)> {
     let mut size_buf = [0u8; 4];
     read_exact(sock, &mut size_buf)?;
     let size = u32::from_le_bytes(size_buf) as usize;
-    if size < p9::HEADER_LEN + 4 || size > MSIZE as usize {
+    // Rclunk (among others) has no body; the header already includes size.
+    if !(p9::HEADER_LEN..=MSIZE as usize).contains(&size) {
         return Err(io::Error::other(format!("bad 9P frame size {size}")));
     }
     let mut frame = vec![0u8; size];

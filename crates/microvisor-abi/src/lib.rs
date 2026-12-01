@@ -17,6 +17,8 @@
 pub mod elf;
 pub mod errno;
 pub mod p9;
+pub mod poll;
+pub mod signal;
 pub mod socket;
 pub mod syscall;
 

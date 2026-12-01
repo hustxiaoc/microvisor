@@ -303,42 +303,46 @@ fn build_initial_stack(
     stack_base: u64,
     stack_top: u64,
 ) -> io::Result<u64> {
-    // `cursor` walks downward from the top as we place data.
-    let mut cursor = stack_top;
-
-    // Copy bytes onto the stack, returning their address.
-    let push_bytes = |cursor: &mut u64, data: &[u8]| -> io::Result<u64> {
-        let new = cursor
-            .checked_sub(data.len() as u64)
-            .filter(|new| *new >= stack_base)
-            .ok_or_else(|| io::Error::other("initial stack overflow"))?;
-        // SAFETY: [new, cursor) is inside the freshly mapped stack and does
-        // not overlap any live data (we only ever move downward).
-        unsafe {
-            std::ptr::copy_nonoverlapping(data.as_ptr(), new as *mut u8, data.len());
+    let image = build_stack_image(plan, argv, envp)?;
+    // Align the image base down: rsp (= base + rsp_off) must be 16-byte
+    // aligned at process entry.
+    let base = (stack_top - image.blob.len() as u64) & !0xF;
+    if base < stack_base {
+        return Err(io::Error::other("initial stack overflow"));
+    }
+    // SAFETY: [base, base + blob.len()) lies inside the mapped stack; the
+    // pointers are relocated from the planned base 0 to `base`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(image.blob.as_ptr(), base as *mut u8, image.blob.len());
+        for r in &image.relocs {
+            let slot = (base + r) as *mut u64;
+            *slot += base;
         }
-        *cursor = new;
-        Ok(new)
-    };
-
-    // Push a NUL-terminated C string; returns the address of its first byte.
-    // The terminator is pushed first so it lands at a *lower* address than
-    // the string bytes (the stack grows downward).
-    let push_cstr = |cursor: &mut u64, s: &str| -> io::Result<u64> {
-        push_bytes(cursor, &[0])?;
-        push_bytes(cursor, s.as_bytes())
-    };
-
-    let execfn_addr = push_cstr(&mut cursor, argv.first().map(String::as_str).unwrap_or(""))?;
-    let mut envp_addrs = Vec::with_capacity(envp.len());
-    for s in envp {
-        envp_addrs.push(push_cstr(&mut cursor, s)?);
     }
-    let mut argv_addrs = Vec::with_capacity(argv.len());
-    for s in argv {
-        argv_addrs.push(push_cstr(&mut cursor, s)?);
-    }
+    Ok(base + image.rsp_off)
+}
 
+/// The initial stack synthesized as a **relocatable image** (Stage 4): a
+/// byte blob whose word 0 is `argc` (so the final rsp is `base + rsp_off`),
+/// with every pointer expressed as an offset from the blob start (planned
+/// base 0). `relocs` lists the byte offsets of the pointer words; the loader
+/// and the exec trampoline each copy the blob to their real stack base and
+/// add it to every relocation slot.
+///
+/// Layout: `[argc, argv…, NULL, envp…, NULL, auxv…, pad16][execfn, envp
+/// strings…, argv strings…, AT_RANDOM bytes]`.
+pub struct StackImage {
+    /// The blob, word 0 = argc.
+    pub blob: Vec<u8>,
+    /// Byte offsets (within the blob) of every pointer word.
+    pub relocs: Vec<u64>,
+    /// rsp offset within the blob (0 — the blob starts at argc).
+    pub rsp_off: u64,
+}
+
+/// Build the relocatable initial stack image. Shared by the spawn loader and
+/// the exec trampoline so both synthesize byte-identical auxv.
+pub fn build_stack_image(plan: &LoadPlan, argv: &[String], envp: &[String]) -> io::Result<StackImage> {
     // AT_RANDOM: 16 bytes of kernel randomness for the stack canary.
     let mut random = [0u8; 16];
     // SAFETY: `random` is a valid 16-byte buffer; getrandom fills it.
@@ -346,66 +350,109 @@ fn build_initial_stack(
     if got != random.len() as isize {
         return Err(io::Error::last_os_error());
     }
-    let random_addr = push_bytes(&mut cursor, &random)?;
 
-    // The auxiliary vector, in (key, value) pairs. Order is irrelevant.
-    let mut auxv: Vec<(u64, u64)> = vec![
-        (AT_PAGESZ, PAGE_SIZE),
-        (AT_PHENT, 56),
-        (AT_PHNUM, plan.phnum),
-        (AT_BASE, 0),           // no interpreter
-        (AT_FLAGS, 0),          //
-        (AT_ENTRY, plan.entry), //
-        (AT_UID, unsafe { libc::getuid() } as u64),
-        (AT_EUID, unsafe { libc::geteuid() } as u64),
-        (AT_GID, unsafe { libc::getgid() } as u64),
-        (AT_EGID, unsafe { libc::getegid() } as u64),
-        (AT_HWCAP, 0),   // force generic ifunc paths (see abi docs)
-        (AT_SECURE, 0),  // never setuid
-        (AT_CLKTCK, 100), //
-        (AT_RANDOM, random_addr),
-        (AT_EXECFN, execfn_addr),
+    // The auxiliary vector, in (key, value) pairs. Values that point INTO
+    // the stack image get recorded as relocations; image addresses (entry,
+    // phdr) are absolute and do not.
+    let mut relocs: Vec<u64> = Vec::new();
+    let mut auxv: Vec<(u64, u64, bool)> = vec![
+        (AT_PAGESZ, PAGE_SIZE, false),
+        (AT_PHENT, 56, false),
+        (AT_PHNUM, plan.phnum, false),
+        (AT_BASE, 0, false),
+        (AT_FLAGS, 0, false),
+        (AT_ENTRY, plan.entry, false),
+        (AT_UID, unsafe { libc::getuid() } as u64, false),
+        (AT_EUID, unsafe { libc::geteuid() } as u64, false),
+        (AT_GID, unsafe { libc::getgid() } as u64, false),
+        (AT_EGID, unsafe { libc::getegid() } as u64, false),
+        (AT_HWCAP, 0, false),
+        (AT_SECURE, 0, false),
+        (AT_CLKTCK, 100, false),
+        // Relocated at load: AT_RANDOM/AT_EXECFN point into the blob.
+        (AT_RANDOM, 0, true),
+        (AT_EXECFN, 0, true),
     ];
     if let Some(phdr) = plan.phdr_vaddr {
-        auxv.push((AT_PHDR, phdr));
+        auxv.push((AT_PHDR, phdr, false));
     }
-    auxv.push((AT_NULL, 0));
+    auxv.push((AT_NULL, 0, false));
 
-    // Compute the table size, then align rsp down so the final stack pointer
-    // (pointing at argc) is 16-byte aligned as the x86_64 ABI requires at
-    // process entry. The alignment padding lands between the tables and the
-    // strings, where nothing can observe it.
+    // The table size, padded so the blob's string area starts 16-aligned.
     let table_words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;
-    let table_bytes = (table_words * 8) as u64;
-    let rsp = (cursor - table_bytes) & !0xF;
-    cursor = rsp;
+    let tables_len = ((table_words * 8) + 15) & !15;
 
-    // Write the tables upward from rsp. SAFETY: [rsp, rsp + table_bytes) is
-    // inside the stack and above nothing we still need (strings are above).
-    let mut w = cursor as *mut u64;
-    let push_word = |w: &mut *mut u64, v: u64| {
-        // SAFETY: caller guarantees the range; each write advances 8 bytes.
-        unsafe {
-            w.write(v);
-            *w = w.add(1);
-        }
+    // Strings area: execfn, envp strings, argv strings, then the random
+    // bytes. Each pointer's planned value = its offset within the blob.
+    let mut blob: Vec<u8> = Vec::with_capacity(tables_len as usize + 4096);
+
+    // Reserve the table area (filled by indexed writes below).
+    blob.resize(tables_len as usize, 0);
+
+    let put_word = |blob: &mut Vec<u8>, word_idx: u64, v: u64| {
+        let off = word_idx * 8;
+        blob[off as usize..off as usize + 8].copy_from_slice(&v.to_le_bytes());
     };
-    push_word(&mut w, argv.len() as u64); // argc
-    for &a in &argv_addrs {
-        push_word(&mut w, a);
-    }
-    push_word(&mut w, 0); // argv NULL
-    for &a in &envp_addrs {
-        push_word(&mut w, a);
-    }
-    push_word(&mut w, 0); // envp NULL
-    for &(k, v) in &auxv {
-        push_word(&mut w, k);
-        push_word(&mut w, v);
-    }
-    debug_assert_eq!(w as u64, rsp + table_bytes);
 
-    Ok(rsp)
+    // Strings.
+    let execfn = argv.first().map(String::as_str).unwrap_or("");
+    let push_cstr = |blob: &mut Vec<u8>, s: &str| -> u64 {
+        let off = blob.len() as u64;
+        blob.extend_from_slice(s.as_bytes());
+        blob.push(0);
+        off
+    };
+    let execfn_off = push_cstr(&mut blob, execfn);
+    let mut envp_offs = Vec::with_capacity(envp.len());
+    for s in envp {
+        envp_offs.push(push_cstr(&mut blob, s));
+    }
+    let mut argv_offs = Vec::with_capacity(argv.len());
+    for s in argv {
+        argv_offs.push(push_cstr(&mut blob, s));
+    }
+    let random_off = blob.len() as u64;
+    blob.extend_from_slice(&random);
+
+    // Tables.
+    let mut w = 0u64; // word index within the blob
+    put_word(&mut blob, w, argv.len() as u64);
+    w += 1;
+    for &off in &argv_offs {
+        // The reloc slot is the pointer WORD's own offset (8-aligned); its
+        // planned value is the string offset (rebased by +base at load).
+        relocs.push(w * 8);
+        put_word(&mut blob, w, off);
+        w += 1;
+    }
+    put_word(&mut blob, w, 0);
+    w += 1;
+    for &off in &envp_offs {
+        relocs.push(w * 8);
+        put_word(&mut blob, w, off);
+        w += 1;
+    }
+    put_word(&mut blob, w, 0);
+    w += 1;
+    for &(key, mut value, reloc) in &auxv {
+        if key == AT_RANDOM {
+            value = random_off;
+        } else if key == AT_EXECFN {
+            value = execfn_off;
+        }
+        put_word(&mut blob, w, key);
+        put_word(&mut blob, w + 1, value);
+        if reloc {
+            relocs.push((w + 1) * 8);
+        }
+        w += 2;
+    }
+
+    Ok(StackImage {
+        blob,
+        relocs,
+        rsp_off: 0,
+    })
 }
 
 /// Jump to the program entry with the prepared stack. Never returns.

@@ -26,14 +26,20 @@
 //! worker pool that answers every syscall the loaded program makes.
 
 pub mod child_mem;
+pub mod exec;
 pub mod fs;
 pub mod handlers;
 pub mod loader;
 pub mod mem;
 pub mod p9client;
+pub mod pollables;
+pub mod process;
+pub mod procfs;
 pub mod seccomp;
+pub mod signal;
 pub mod sock;
 pub mod supervisor;
+pub mod task;
 
 /// Trace logging, enabled when `RUST_LOG` contains `trace` or `debug`
 /// (matching the README's `RUST_LOG=microvisor=trace` invocation). Kept

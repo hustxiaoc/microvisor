@@ -1,0 +1,613 @@
+//! In-process `execve`: how a sandboxed program becomes a new program
+//! without the host kernel ever exec'ing — Stage 4's centerpiece.
+//!
+//! ## Why not a real execve?
+//!
+//! Three blockers, all fundamental to seccomp-notify supervision:
+//!
+//! 1. **Confinement.** A real `execve` would make the *host* kernel open the
+//!    path — the sandbox's virtual `/bin/tr` would resolve against the host
+//!    filesystem, escaping the Gofer root.
+//! 2. **The filter.** `execve` from a filtered process is trapped; answering
+//!    `CONTINUE` execs for real (blocker 1), and any other answer means no
+//!    exec happens at all.
+//! 3. **Injection.** The supervisor cannot perform syscalls *in* the child;
+//!    there is no "set RIP" in the notification response.
+//!
+//! ## The trampoline
+//!
+//! The solution is a small piece of *ours* that keeps living in every
+//! sandbox task: at spawn, the child installs (pre-filter, via raw
+//! `rt_sigaction`) a handler for a **reserved signal** (`SIGUSR2`) pointing
+//! at [`exec_trampoline`], a Rust function that lives in the Sentry's own
+//! still-mapped text (the loader never unmaps it — see `crate::loader`).
+//! Signal handlers survive `fork`/`clone` copies, so every sandbox task
+//! carries the trampoline at the same address.
+//!
+//! On `execve(path, argv, envp)` the Sentry then:
+//!
+//! 1. Resolves `path` virtually and reads the ELF **through the Gofer**.
+//! 2. Plans the layout (pure computation, same `loader::plan` as spawn).
+//! 3. Builds the complete initial-stack image — argv/envp/auxv **with every
+//!    pointer pre-relocated to base 0** — plus a relocation list, and copies
+//!    the ELF segment bytes, all into a fixed `MAP_SHARED` **staging
+//!    region** (inherited across fork, so every task sees it).
+//! 4. Sends `SIGUSR2` to the exec'ing task and answers the trapped `execve`
+//!    with `EINTR`. Probe-verified kernel behavior (see the stage doc): the
+//!    pending handled signal runs the trampoline **instead of** the old
+//!    program's continuation — with a faithful ucontext.
+//! 5. The trampoline re-maps the image (`MAP_FIXED` over the old one),
+//!    **re-maps both arenas** (zeroing them — heap secrets must not survive
+//!    exec), copies the stack image onto a fresh stack, adds the base to
+//!    every relocation slot, and jumps to the entry point with `rsp` at the
+//!    image and `rdx = 0`.
+//!
+//! The trampoline's `mmap`/`mprotect` calls are real syscalls from a
+//! filtered task — they trap; the Sentry answers `CONTINUE`. A per-process
+//! syscall counter (`Process::exec_steps`, exactly `2*n_mappings + 3`) ends
+//! "exec-in-flight" mode, after which `mmap` is virtual again.
+//!
+//! ## Concurrency
+//!
+//! All sandbox tasks share one staging region, so concurrent execs (or an
+//! exec racing a signal delivery) must serialize. A shared atomic gate
+//! stays held until the trampoline has finished reading the payload.
+//! Unlike [gVisor's loader](https://github.com/google/gvisor/tree/master/pkg/sentry/loader),
+//! this trampoline must run inside the application's native address space.
+
+use std::io;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+
+use microvisor_abi::errno;
+
+use crate::child_mem;
+use crate::handlers::{errno_of, Kernel};
+use crate::loader;
+use crate::seccomp::Response;
+use crate::task::Task;
+use crate::trace;
+
+// ---------------------------------------------------------------------------
+// The staging region layout
+// ---------------------------------------------------------------------------
+
+/// Fixed base of the staging region. Chosen in a low 47-bit hole: above the
+/// DYN load base and the arenas (`0x2000_0000_0000`), below the mmap/ASLR
+/// ranges (`0x5555…`, `0x7f…`) so `MAP_FIXED_NOREPLACE` collisions are
+/// practically impossible — and loud if they ever happen.
+pub const STAGING_BASE: u64 = 0x4000_0000_0000;
+/// Region size: generous enough for any static fixture (busybox ≈ 1 MiB).
+pub const STAGING_LEN: u64 = 128 * 1024 * 1024;
+/// Exec payload data begins after the header and the reserved signal page.
+pub const DATA_OFF: u64 = 8192;
+/// Signal payload offset, outside the exec header and payload.
+pub const SIGNAL_OFF: u64 = 4096;
+
+/// Selects the execve(2) or signal delivery path of the reserved SIGUSR2.
+#[derive(Clone, Copy)]
+pub(crate) enum StagingKind {
+    Exec = 1,
+    Signal = 2,
+}
+
+fn staging_owner() -> &'static AtomicI32 {
+    // SAFETY: the supervisor maps and initializes this aligned shared word
+    // before forking; only atomic operations access it thereafter.
+    unsafe { AtomicI32::from_ptr(STAGING_BASE as *mut i32) }
+}
+
+fn staging_kind() -> &'static AtomicU64 {
+    // SAFETY: the word is aligned and disjoint from the owner and payload.
+    unsafe { AtomicU64::from_ptr((STAGING_BASE + 8) as *mut u64) }
+}
+
+// Exec payload (u64 words from W_KIND+1..).
+const E_ENTRY: usize = 2;
+const E_N_MAPPINGS: usize = 3;
+const E_MAPPINGS_OFF: usize = 4;
+const E_BRK_BASE: usize = 5;
+const E_BRK_LEN: usize = 6;
+const E_MMAP_BASE: usize = 7;
+const E_MMAP_LEN: usize = 8;
+const E_STACK_LEN: usize = 9;
+const E_BLOB_OFF: usize = 10;
+const E_BLOB_LEN: usize = 11;
+const E_RSP_OFF: usize = 12;
+const E_N_RELOCS: usize = 13;
+const E_RELOCS_OFF: usize = 14;
+// One mapping record = 6 words: map_vaddr, map_len, prot, data_off,
+// copy_dst, copy_len. Map ranges are page-aligned (MAP_FIXED demands it);
+// the copy may start mid-page at the segment's raw vaddr.
+const M_WORDS: usize = 6;
+
+/// Map the shared staging region (called by the supervisor **before** the
+/// sandbox fork, so every task inherits it; `MAP_SHARED` so the Sentry's
+/// writes are visible in all of them).
+///
+/// # Safety
+/// The address must be free (NOREPLACE makes a collision a loud error, not
+/// corruption).
+pub unsafe fn map_staging() -> io::Result<()> {
+    const MAP_FIXED_NOREPLACE: i32 = 0x100000;
+    // SAFETY: fixed-address mapping request; the kernel refuses collisions.
+    let p = unsafe {
+        libc::mmap(
+            STAGING_BASE as *mut libc::c_void,
+            STAGING_LEN as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the region is mapped and exclusively ours.
+    unsafe {
+        (STAGING_BASE as *mut AtomicI32).write(AtomicI32::new(0));
+        ((STAGING_BASE + 8) as *mut AtomicU64).write(AtomicU64::new(0));
+    }
+    Ok(())
+}
+
+/// Install the trampoline as the kernel-level `SIGUSR2` handler (called in
+/// the child, pre-filter). The handler survives fork/clone copies and our
+/// own trampoline-execs (we never unmap the Sentry's text), so every task
+/// of the sandbox carries it.
+pub fn install_trampoline() -> io::Result<()> {
+    /// The kernel x86_64 `struct sigaction` (32 bytes; see abi::signal).
+    #[repr(C)]
+    struct KernelSigAction {
+        handler: u64,
+        flags: u64,
+        restorer: u64,
+        mask: u64,
+    }
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    // Cast through the fn-item's pointer type to keep the address-of-code
+    // explicit (direct fn-item-as-usize casts are flagged by the compiler).
+    let trampoline_addr = exec_trampoline as unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::ucontext_t) -> ! as usize;
+    let restorer_addr = restorer_stub as extern "C" fn() -> ! as usize;
+    let act = KernelSigAction {
+        handler: trampoline_addr as u64,
+        flags: SA_SIGINFO | SA_RESTORER,
+        restorer: restorer_addr as u64,
+        mask: 0,
+    };
+    let mut old: KernelSigAction = unsafe { std::mem::zeroed() };
+    // SAFETY: act/old are valid 32-byte kernel sigaction structs; SIGUSR2 is
+    // 12 on Linux. The raw syscall number avoids libc's larger sigaction.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_rt_sigaction,
+            microvisor_abi::signal::SIGUSR2,
+            &act as *const KernelSigAction,
+            &mut old as *mut KernelSigAction,
+            8,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The trampoline restorer: `rt_sigreturn` for real (CONTINUE'd by the
+/// Sentry), restoring the frame the trampoline constructed. Reached via the
+/// `pretcode` field of a delivered signal — never via normal return.
+#[unsafe(naked)]
+extern "C" fn restorer_stub() -> ! {
+    // The handler's ret has popped pretcode. A prologue or libc call would
+    // move rsp away from the exact frame location rt_sigreturn(2) expects.
+    core::arch::naked_asm!("mov eax, {nr}", "syscall", "ud2", nr = const libc::SYS_rt_sigreturn);
+}
+
+/// The trampoline: kernel-level SIGUSR2 handler running *inside* a sandbox
+/// task. Dispatches on the staging kind; never returns (exec jumps to the
+/// new entry; signal delivery jumps to the program's handler frame).
+///
+/// # Safety
+/// Called by the kernel with a live (sandbox) execution context; reads only
+/// the staging region and the arguments; performs no allocation.
+unsafe extern "C" fn exec_trampoline(
+    _sig: i32,
+    info: *mut libc::siginfo_t,
+    uctx: *mut libc::ucontext_t,
+) -> ! {
+    let hdr = STAGING_BASE as *const u64;
+    // Acquire pairs with publish_staging: the target owns the payload until
+    // it has copied every byte it needs.
+    match staging_kind().load(Ordering::Acquire) {
+        // SAFETY: the published exec payload belongs to this trampoline.
+        kind if kind == StagingKind::Exec as u64 => unsafe { trampoline_exec(hdr) },
+        // SAFETY: pointers were supplied by the kernel for this signal frame.
+        kind if kind == StagingKind::Signal as u64 => unsafe { crate::signal::trampoline_deliver(info, uctx) },
+        _ => {
+            // Stale/unknown payload: cannot happen (the Sentry only signals
+            // with a fresh payload); die rather than run the wrong program.
+            // SAFETY: _exit has no memory effects.
+            unsafe { libc::_exit(127) }
+        }
+    }
+}
+
+/// The exec half of the trampoline: map the staged image in place, zero the
+/// arenas, build the stack, jump. Every mmap/mprotect here traps and is
+/// CONTINUE'd by the Sentry (counted by `Process::exec_steps`).
+unsafe fn trampoline_exec(hdr: *const u64) -> ! {
+    // SAFETY: all reads are from the staging header the Sentry just wrote.
+    let (n_mappings, mappings_off) = unsafe { (*hdr.add(E_N_MAPPINGS), *hdr.add(E_MAPPINGS_OFF)) };
+    for i in 0..n_mappings as usize {
+        // SAFETY: mapping records are 6 words each at mappings_off.
+        let m = unsafe { hdr.add((mappings_off / 8) as usize + i * M_WORDS) };
+        let vaddr = unsafe { *m };
+        let len = unsafe { *m.add(1) } as usize;
+        let prot = unsafe { *m.add(2) } as i32;
+        let data_off = unsafe { *m.add(3) };
+        let copy_dst = unsafe { *m.add(4) };
+        let copy_len = unsafe { *m.add(5) } as usize;
+        // Map RW first, copy, then apply the segment's real permissions —
+        // the loader's own recipe (see loader::load).
+        // SAFETY: MAP_FIXED over the (old-image) range; the kernel replaces
+        // it. The trampoline's own code lives in the Sentry's mappings, far
+        // from the image span.
+        let mapped = unsafe {
+            libc::mmap(
+                vaddr as *mut libc::c_void,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED || mapped != vaddr as *mut libc::c_void {
+            // An exec the trampoline cannot map is unrecoverable; die rather
+            // than run a corrupted image (the Sentry reports the exit).
+            // SAFETY: _exit has no memory effects.
+            unsafe { libc::_exit(126) };
+        }
+        if data_off != 0 && copy_len > 0 {
+            // SAFETY: src is the staged segment bytes (copy_len of them);
+            // dst is copy_dst inside the freshly mapped, still-writable
+            // range (the map covers [vaddr, vaddr+len) ⊇ the copy).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (STAGING_BASE + data_off) as *const u8,
+                    copy_dst as *mut u8,
+                    copy_len,
+                );
+            }
+        }
+        // Always called (even for RW segments) so the Sentry's syscall count
+        // stays exact.
+        // SAFETY: the range is mapped (checked above).
+        unsafe { libc::mprotect(vaddr as *mut libc::c_void, len, prot) };
+    }
+
+    // Re-map the arenas: fresh zero pages — the new program must not see the
+    // old program's heap. Fixed addresses from the plan.
+    // SAFETY: same fixed-address replacement argument as above; the staging
+    // region and the Sentry's own mappings do not overlap the arenas.
+    let (brk_base, brk_len) = unsafe { (*hdr.add(E_BRK_BASE), *hdr.add(E_BRK_LEN)) };
+    unsafe {
+        libc::mmap(
+            brk_base as *mut libc::c_void,
+            brk_len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        );
+    }
+    let (mmap_base, mmap_len) = unsafe { (*hdr.add(E_MMAP_BASE), *hdr.add(E_MMAP_LEN)) };
+    unsafe {
+        libc::mmap(
+            mmap_base as *mut libc::c_void,
+            mmap_len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        );
+    }
+
+    // Fresh stack; copy the staged image; rebase every pointer slot.
+    // SAFETY: plain anonymous mapping; the returned address is the base.
+    let stack_len = unsafe { *hdr.add(E_STACK_LEN) } as usize;
+    let stack = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            stack_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    let blob_off = unsafe { *hdr.add(E_BLOB_OFF) };
+    let blob_len = unsafe { *hdr.add(E_BLOB_LEN) } as usize;
+    let rsp_off = unsafe { *hdr.add(E_RSP_OFF) };
+    let base = ((stack as u64) + stack_len as u64 - blob_len as u64) & !0xF;
+    // SAFETY: base..base+blob_len is inside the fresh stack; the source is
+    // the staged blob.
+    unsafe {
+        std::ptr::copy_nonoverlapping((STAGING_BASE + blob_off) as *const u8, base as *mut u8, blob_len);
+    }
+    let n_relocs = unsafe { *hdr.add(E_N_RELOCS) } as usize;
+    let relocs_off = unsafe { *hdr.add(E_RELOCS_OFF) } as usize;
+    for i in 0..n_relocs {
+        // SAFETY: reloc entries are u64 offsets within the blob.
+        let r = unsafe { *hdr.add(relocs_off / 8 + i) } as usize;
+        // SAFETY: r + 8 <= blob_len (the Sentry emitted them); base+r is the
+        // pointer slot to rebase from the planned base 0 to `base`.
+        unsafe {
+            let slot = (base + r as u64) as *mut u64;
+            *slot += base;
+        }
+    }
+    let rsp = base + rsp_off;
+    let entry = unsafe { *hdr.add(E_ENTRY) };
+    release_staging();
+
+    // Jump. Process-entry contract: rsp at argc, rdx = 0 (no atexit hook).
+    // Explicit registers (see trampoline_deliver for why in(reg) + sequential
+    // movs is unsafe).
+    // SAFETY: rsp points at the synthesized initial stack (16-byte aligned by
+    // construction); entry is the image's entry point; the filter is still
+    // installed so every subsequent syscall stays supervised.
+    unsafe {
+        std::arch::asm!(
+            "mov rsp, r10",
+            "xor edx, edx",
+            "jmp rax",
+            in("r10") rsp,
+            in("rax") entry,
+            options(noreturn)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The execve syscall
+// ---------------------------------------------------------------------------
+
+/// `execve(path, argv, envp)` — `man 2 execve`, virtualized per the module
+/// docs. On success the answer is `EINTR` and the trampoline does the rest;
+/// on failure the answer is the real errno and the old program continues.
+pub fn sys_execve(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Response {
+    match exec_staged(k, t, path, argv_ptr, envp_ptr) {
+        Ok(()) => Response::ReturnErrno(errno::EINTR),
+        Err(err) => Response::ReturnErrno(err),
+    }
+}
+
+/// Prepare the image, then reserve and publish its staging payload.
+fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Result<(), i32> {
+    // 1. Resolve the virtual path and read the ELF through the Gofer.
+    let resolved = k.resolve_path_pub(t, microvisor_abi::AT_FDCWD as u64, path)?;
+    let file_bytes = read_via_gofer(k, &resolved).map_err(|error| {
+        trace!("execve({resolved}): Gofer read failed: {error}");
+        errno_of(&error)
+    })?;
+    // 2. Parse and plan.
+    let image = match microvisor_abi::elf::parse(&file_bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            trace!("execve({resolved}): ELF parse failed: {e}");
+            return Err(errno::ENOEXEC);
+        }
+    };
+    let plan = match loader::plan(&image) {
+        Ok(p) => p,
+        Err(e) => {
+            trace!("execve({resolved}): plan failed: {e}");
+            return Err(errno::ENOEXEC);
+        }
+    };
+    // 3. argv/envp from the child's memory.
+    let argv = read_strvec(t, argv_ptr).inspect_err(|err| trace!("execve({resolved}): argv errno {err}"))?;
+    let envp = read_strvec(t, envp_ptr).inspect_err(|err| trace!("execve({resolved}): envp errno {err}"))?;
+    // 4. Stack image (pointers planned at base 0).
+    let image2 = match loader::build_stack_image(&plan, &argv, &envp) {
+        Ok(i) => i,
+        Err(e) => {
+            trace!("execve: stack image failed: {e}");
+            return Err(errno::E2BIG);
+        }
+    };
+    // 5. Write the staging region: header, mapping table, segment data,
+    //    stack blob, relocation table. Capacity check first.
+    let n_mappings = plan.segments.len();
+    let mappings_bytes = (n_mappings * M_WORDS * 8) as u64;
+    let relocs_bytes = (image2.relocs.len() * 8) as u64;
+    let data_off = DATA_OFF;
+    let seg_data_off = data_off + mappings_bytes;
+    let seg_bytes: u64 = plan
+        .segments
+        .iter()
+        .map(|s| microvisor_abi::page_ceil(s.filesz))
+        .sum();
+    let blob_off = seg_data_off + seg_bytes;
+    // Every table in the staging region is u64-word addressed; the blob's
+    // byte length is arbitrary, so the relocation table starts at the next
+    // 8-byte boundary (a misaligned u64 read here panics in debug builds —
+    // caught by the panic-in-the-trampoline heisenbug).
+    let align8 = |v: u64| (v + 7) & !7;
+    let relocs_off = align8(blob_off + image2.blob.len() as u64);
+    let end = relocs_off + relocs_bytes;
+    if end > STAGING_LEN {
+        trace!("execve({resolved}): image too large for the staging region");
+        return Err(errno::E2BIG);
+    }
+    reserve_staging(t.real_tgid);
+
+    // SAFETY: the staging region is mapped read/write for STAGING_LEN; all
+    // offsets were bounds-checked above.
+    unsafe {
+        let hdr = STAGING_BASE as *mut u64;
+        hdr.add(E_ENTRY).write(plan.entry);
+        hdr.add(E_N_MAPPINGS).write(n_mappings as u64);
+        hdr.add(E_MAPPINGS_OFF).write(data_off);
+        hdr.add(E_BRK_BASE).write(plan.brk.arena().start);
+        hdr.add(E_BRK_LEN).write(plan.brk.arena().len);
+        hdr.add(E_MMAP_BASE).write(plan.mmap_arena.start);
+        hdr.add(E_MMAP_LEN).write(plan.mmap_arena.len);
+        hdr.add(E_STACK_LEN).write(loader::STACK_LEN);
+        hdr.add(E_BLOB_OFF).write(blob_off);
+        hdr.add(E_BLOB_LEN).write(image2.blob.len() as u64);
+        hdr.add(E_RSP_OFF).write(image2.rsp_off);
+        hdr.add(E_N_RELOCS).write(image2.relocs.len() as u64);
+        hdr.add(E_RELOCS_OFF).write(relocs_off);
+
+        let mut cursor = seg_data_off;
+        for (i, seg) in plan.segments.iter().enumerate() {
+            // MAP_FIXED requires page-aligned ranges (loader::load maps
+            // page_floor(vaddr)..page_ceil(vaddr+memsz)); the copy itself
+            // lands at the segment's raw, possibly unaligned vaddr.
+            let map_start = microvisor_abi::page_floor(seg.vaddr);
+            let map_end = microvisor_abi::page_ceil(seg.vaddr + seg.memsz);
+            let m = STAGING_BASE as *mut u64;
+            let idx = (data_off / 8) as usize + i * M_WORDS;
+            m.add(idx).write(map_start);
+            m.add(idx + 1).write(map_end - map_start);
+            m.add(idx + 2).write(seg.prot as u32 as u64);
+            m.add(idx + 3).write(if seg.filesz > 0 { cursor } else { 0 });
+            m.add(idx + 4).write(seg.vaddr);
+            m.add(idx + 5).write(seg.filesz);
+            if seg.filesz > 0 {
+                std::ptr::copy_nonoverlapping(
+                    image.bytes.as_ptr().add(seg.file_off as usize),
+                    (STAGING_BASE + cursor) as *mut u8,
+                    seg.filesz as usize,
+                );
+                cursor += microvisor_abi::page_ceil(seg.filesz);
+            }
+        }
+        std::ptr::copy_nonoverlapping(
+            image2.blob.as_ptr(),
+            (STAGING_BASE + blob_off) as *mut u8,
+            image2.blob.len(),
+        );
+        for (i, r) in image2.relocs.iter().enumerate() {
+            ((STAGING_BASE + relocs_off) as *mut u64)
+                .add(i)
+                .write(*r);
+        }
+    }
+
+    // 6. Sentry-side state for the post-exec process (the old program is
+    //    blocked and can never observe these).
+    {
+        // Drop close-on-exec fds.
+        let mut files = t.proc_.files.lock().unwrap();
+        for fd in files.cloexec_fds() {
+            let slot = files.remove_slot(fd).expect("cloexec fd present");
+            crate::pollables::close_slot_side_effects(k, slot);
+        }
+        // Reset the memory model (fresh arenas from the plan).
+        *t.proc_.mem.lock().unwrap() = crate::mem::ToyMemory::from_plan(&plan);
+        // Reset caught signal dispositions; keep the mask; drop pending.
+        let mut signals = t.proc_.signals.lock().unwrap();
+        for action in signals.actions.iter_mut() {
+            if action.handler > microvisor_abi::signal::SIG_IGN {
+                *action = Default::default();
+            }
+        }
+        signals.pending = 0;
+        signals.pending_thread.clear();
+        drop(signals);
+        *t.proc_.exe.lock().unwrap() = resolved.clone();
+        *t.proc_.argv.lock().unwrap() = argv.clone();
+    }
+
+    // 7. The trampoline performs exactly 2*n_mappings mapping syscalls plus
+    //    brk mmap, arena mmap, stack mmap.
+    let steps = (n_mappings * 2 + 3) as i64;
+    t.proc_.exec_steps.store(steps, Ordering::Release);
+
+    // 8. Signal + answer EINTR: the trampoline runs on the return path.
+    publish_staging(StagingKind::Exec);
+    // SAFETY: send the reserved signal to the exact tracked sandbox thread.
+    if unsafe { libc::syscall(libc::SYS_tgkill, t.real_tgid, t.real_tid, microvisor_abi::signal::SIGUSR2) } != 0 {
+        let error = errno_of(&io::Error::last_os_error());
+        t.proc_.exec_steps.store(0, Ordering::Release);
+        release_staging();
+        return Err(error);
+    }
+    trace!("execve({resolved}) staged: {n_mappings} mappings, {} blob bytes", image2.blob.len());
+    Ok(())
+}
+
+/// Read a whole file through the Gofer (positioned reads in 1 MiB chunks).
+fn read_via_gofer(k: &Kernel, resolved: &str) -> io::Result<Vec<u8>> {
+    let (fid, _qid) = k.gofer.lock().unwrap().lopen(resolved, libc::O_RDONLY as u32, 0)?;
+    let mut out = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let chunk = {
+            let mut g = k.gofer.lock().unwrap();
+            let r = g.read(fid, offset, 1024 * 1024);
+            drop(g);
+            r?
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        offset += chunk.len() as u64;
+        out.extend_from_slice(&chunk);
+        if out.len() as u64 > STAGING_LEN / 2 {
+            let mut g = k.gofer.lock().unwrap();
+            let _ = g.clunk(fid);
+            return Err(io::Error::other("exec file too large"));
+        }
+    }
+    let mut g = k.gofer.lock().unwrap();
+    let _ = g.clunk(fid);
+    drop(g);
+    Ok(out)
+}
+
+/// Read a NULL-terminated `char **`-style argv/envp vector from the child.
+fn read_strvec(t: &Task, ptr: u64) -> Result<Vec<String>, i32> {
+    let mut out = Vec::new();
+    let mut addr = ptr;
+    for _ in 0..1024 {
+        let word = child_mem::read(t.mem_pid(), addr, 8).map_err(|e| errno_of(&e))?;
+        let p = u64::from_le_bytes(word[0..8].try_into().unwrap());
+        if p == 0 {
+            return Ok(out);
+        }
+        let s = child_mem::read_cstr(t.mem_pid(), p, 128 * 1024).map_err(|e| errno_of(&e))?;
+        out.push(s);
+        addr += 8;
+    }
+    Err(errno::E2BIG)
+}
+
+/// Reserve the staging mapping for one execve(2) or signal transaction.
+/// The caller must publish a payload or release the gate on failure.
+pub(crate) fn reserve_staging(tgid: i32) {
+    while staging_owner().compare_exchange(0, tgid, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    staging_kind().store(0, Ordering::Relaxed);
+}
+
+/// Publish a complete payload before sending the reserved signal to its owner.
+pub(crate) fn publish_staging(kind: StagingKind) {
+    staging_kind().store(kind as u64, Ordering::Release);
+}
+
+/// Release the gate after the trampoline's final read or a failed send.
+pub(crate) fn release_staging() {
+    staging_kind().store(0, Ordering::Relaxed);
+    staging_owner().store(0, Ordering::Release);
+}
+
+/// Reclaim a staging reservation abandoned by a reaped process.
+pub(crate) fn reap_staging(tgid: i32) {
+    let _ = staging_owner().compare_exchange(tgid, 0, Ordering::Release, Ordering::Relaxed);
+}

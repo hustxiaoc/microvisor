@@ -33,8 +33,7 @@ use microvisor_abi::{page_ceil, page_floor};
 
 /// A range of virtual addresses `[start, start + len)` inside one arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Range {
-    /// First address.
+pub struct Range {    /// First address.
     pub start: u64,
     /// Length in bytes (page-aligned by construction).
     pub len: u64,
@@ -61,7 +60,11 @@ impl Range {
 ///
 /// Free ranges are kept in a `BTreeMap<start, len>` so allocation, freeing,
 /// and coalescing are all simple ordered-map operations.
-#[derive(Debug)]
+///
+/// `Clone` (Stage 4): a forked child inherits a *copy* of the parent's
+/// address-space layout, so the free-list copy describes the child's own
+/// (identical) arena exactly.
+#[derive(Debug, Clone)]
 pub struct Arena {
     /// The whole arena, for containment checks.
     bounds: Range,
@@ -186,13 +189,40 @@ impl Arena {
     }
 }
 
+/// The Sentry's mutable model of one sandbox address space: the program
+/// break tracker plus the anonymous-mmap arena allocator (see the module
+/// docs for why the arenas are pre-mapped and the allocator is "toy").
+///
+/// `Clone` is the fork copy: a forked child's address space is a COW copy
+/// of the parent's, so the parent's free-list describes the child's arena
+/// exactly until one of them mutates it.
+#[derive(Debug, Clone)]
+pub struct ToyMemory {
+    /// The program break, backed by the pre-mapped brk arena.
+    pub brk: BrkTracker,
+    /// The anonymous-mmap free list, backed by the pre-mapped mmap arena.
+    pub mmap_arena: Arena,
+}
+
+impl ToyMemory {
+    /// Build the model from a load plan (also used to reset it at exec).
+    pub fn from_plan(plan: &crate::loader::LoadPlan) -> Self {
+        Self {
+            brk: plan.brk.clone(),
+            mmap_arena: Arena::new(plan.mmap_arena),
+        }
+    }
+}
+
 /// The program break (`brk(2)`) tracker.
 ///
 /// The kernel's contract (`man 2 brk`): `brk(addr)` sets the break to `addr`
 /// and returns the new break; on failure — or when called as `brk(0)` — it
 /// returns the *current* break, never an errno. Our break lives inside the
 /// brk arena the loader pre-mapped after the program's BSS.
-#[derive(Debug)]
+///
+/// `Clone` (Stage 4): fork copies the break like the kernel copies the mm.
+#[derive(Debug, Clone)]
 pub struct BrkTracker {
     /// Lowest legal break: end of the program image, page-aligned.
     base: u64,

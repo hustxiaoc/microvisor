@@ -125,3 +125,112 @@ pub const SYS_OPENAT2: i32 = 437;
 /// `faccessat2(dirfd, path, mode, flags)` — modern access(2); glibc's
 /// `access()` lands here, and the Gofer uses it on `O_PATH` fds.
 pub const SYS_FACCESSAT2: i32 = 439;
+
+// ---------------------------------------------------------------------------
+// Stage 4: processes, signals, and the pollable-fd family
+// ---------------------------------------------------------------------------
+
+/// `clone(flags, stack, ptid, ctid, tls)` — process/thread creation. Stage 4:
+/// the kernel performs the real clone (CONTINUE) while the Sentry snapshots
+/// the virtual state (fd table, memory tracker, signals) for the child to
+/// claim on its first notification.
+pub const SYS_CLONE: i32 = 56;
+/// `fork()` — legacy clone; same Stage 4 handling as `clone`.
+pub const SYS_FORK: i32 = 57;
+/// `vfork()` — clone sharing the parent's address space. Stage 4 continues
+/// it and documents the resulting serialization (see the stage doc).
+pub const SYS_VFORK: i32 = 58;
+/// `execve(path, argv, envp)` — Stage 4: the Sentry stages the resolved ELF
+/// in a shared region and the in-process trampoline loads it (never a real
+/// host exec, so the Gofer confinement holds and the filter survives).
+pub const SYS_EXECVE: i32 = 59;
+/// `wait4(pid, status, options, rusage)` — Stage 4: pure CONTINUE; the
+/// real parent/child relationship makes the kernel reap correctly.
+pub const SYS_WAIT4: i32 = 61;
+/// `kill(pid, sig)` — virtual: validated against the task table, recorded
+/// pending, delivered via the trampoline on the target's next trapped call.
+pub const SYS_KILL: i32 = 62;
+/// `dup(fd)` / `dup2(old, new)` / `dup3(old, new, flags)`.
+pub const SYS_DUP: i32 = 32;
+pub const SYS_DUP2: i32 = 33;
+pub const SYS_DUP3: i32 = 292;
+/// `pipe(fds[2])` / `pipe2(fds[2], flags)` — Stage 4: a Sentry-side byte
+/// queue shared between the two ends (and across fork).
+pub const SYS_PIPE: i32 = 22;
+pub const SYS_PIPE2: i32 = 293;
+/// `fcntl(fd, cmd, arg)`.
+pub const SYS_FCNTL: i32 = 72;
+/// `chdir(path)` / `fchdir(fd)` — virtual cwd bookkeeping (the cwd is a
+/// Sentry-side path; the Gofer validates it exists).
+pub const SYS_CHDIR: i32 = 80;
+pub const SYS_FCHDIR: i32 = 81;
+/// `getcwd(buf, size)` — synthesizes the virtual cwd.
+pub const SYS_GETCWD: i32 = 79;
+/// `umask(mask)` — per-process virtual mode mask.
+pub const SYS_UMASK: i32 = 95;
+/// `rt_sigaction(signo, act, oldact, sigsetsize)`.
+pub const SYS_RT_SIGACTION: i32 = 13;
+/// `rt_sigprocmask(how, set, oldset, sigsetsize)`.
+pub const SYS_RT_SIGPROCMASK: i32 = 14;
+/// `rt_sigreturn()` — must really restore the (Sentry-constructed) frame,
+/// so it is CONTINUE'd; the trampoline's restorer stub invokes it.
+pub const SYS_RT_SIGRETURN: i32 = 15;
+/// `rt_sigpending(set)`.
+pub const SYS_RT_SIGPENDING: i32 = 127;
+/// `rt_sigsuspend(mask, sigsetsize)`.
+pub const SYS_RT_SIGSUSPEND: i32 = 130;
+/// `sigaltstack(ss, old_ss)` — stored for the trampoline (basic support).
+pub const SYS_SIGALTSTACK: i32 = 131;
+/// `tkill(tid, sig)` / `tgkill(tgid, tid, sig)` — like `kill`, targeted.
+pub const SYS_TKILL: i32 = 200;
+pub const SYS_TGKILL: i32 = 234;
+/// `getpgid(pid)` / `setpgid(pid, pgid)` — CONTINUE (real process groups).
+pub const SYS_GETPGID: i32 = 121;
+pub const SYS_SETPGID: i32 = 109;
+/// `setsid()` — CONTINUE.
+pub const SYS_SETSID: i32 = 112;
+/// `getsid(pid)` — CONTINUE.
+pub const SYS_GETSID: i32 = 124;
+/// `epoll_create1(flags)`.
+pub const SYS_EPOLL_CREATE1: i32 = 291;
+/// `epoll_ctl(epfd, op, fd, event)`.
+pub const SYS_EPOLL_CTL: i32 = 233;
+/// `epoll_wait(epfd, events, maxevents, timeout)`.
+pub const SYS_EPOLL_WAIT: i32 = 232;
+/// `epoll_pwait(...)` — same as `epoll_wait` (sigmask ignored, like ppoll).
+pub const SYS_EPOLL_PWAIT: i32 = 281;
+/// `eventfd2(initval, flags)`.
+pub const SYS_EVENTFD2: i32 = 290;
+/// `timerfd_create(clockid, flags)`.
+pub const SYS_TIMERFD_CREATE: i32 = 283;
+/// `timerfd_settime(fd, flags, new, old)`.
+pub const SYS_TIMERFD_SETTIME: i32 = 286;
+/// `timerfd_gettime(fd, cur)`.
+pub const SYS_TIMERFD_GETTIME: i32 = 287;
+/// `signalfd4(fd, mask, flags)` — reads the process's pending signal set.
+pub const SYS_SIGNALFD4: i32 = 289;
+/// `accept4(fd, addr, len, flags)` — accept + `SOCK_NONBLOCK`/`SOCK_CLOEXEC`.
+pub const SYS_ACCEPT4: i32 = 288;
+/// `clone3(args, size)` — refused `ENOSYS` (glibc falls back to `clone`).
+pub const SYS_CLONE3: i32 = 435;
+/// `waitid(which, pid, infop, options, rusage)` — CONTINUE like wait4.
+pub const SYS_WAITID: i32 = 247;
+// (`exit` nr 60 is defined above; grouped with the Stage 4 process calls.)
+
+// ---------------------------------------------------------------------------
+// Stage 4 pass-through additions (timekeeping stays real until Stage 5's
+// time virtualization; sleeping is thread-local so CONTINUE is exact).
+// ---------------------------------------------------------------------------
+
+/// `nanosleep(req, rem)` — pass-through.
+pub const SYS_NANOSLEEP: i32 = 230;
+/// `clock_nanosleep(clk, flags, req, rem)` — pass-through.
+pub const SYS_CLOCK_NANOSLEEP: i32 = 243;
+/// `sched_yield()` — pass-through.
+pub const SYS_SCHED_YIELD: i32 = 24;
+/// `gettimeofday(tv, tz)` — pass-through.
+pub const SYS_GETTIMEOFDAY: i32 = 96;
+/// `times(buf)` — pass-through.
+pub const SYS_TIMES: i32 = 100;
+/// `getrusage(who, buf)` — pass-through.
+pub const SYS_GETRUSAGE: i32 = 98;

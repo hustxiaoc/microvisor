@@ -45,16 +45,18 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use microvisor_abi::syscall::SYS_GETPID;
 
-use crate::fs::FsState;
+use crate::exec;
+use crate::fs::FdTable;
 use crate::handlers::Kernel;
 use crate::loader;
 use crate::p9client::P9Client;
 use crate::seccomp::{self, FilterPolicy, NotifyFd, Response};
+use crate::task::{Process, Task};
 use crate::trace;
 use microvisor_abi::elf;
 use microvisor_netstack::{NetConfig, NetStack};
@@ -63,6 +65,26 @@ use microvisor_netstack::{NetConfig, NetStack};
 /// libc's function API, so we call them by number.
 const SYS_PIDFD_OPEN: i64 = 434;
 const SYS_PIDFD_GETFD: i64 = 438;
+
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn request_shutdown(signal: libc::c_int) {
+    STOP_SIGNAL.store(signal, Ordering::Relaxed);
+}
+
+/// Have the CLI's run loop clean up on SIGTERM, SIGINT, or SIGHUP instead
+/// of exiting before it can kill and reap its sandbox descendants.
+pub fn install_shutdown_handlers() -> io::Result<()> {
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: the handler has C ABI and only performs a lock-free atomic store.
+        if unsafe { libc::signal(signal, request_shutdown as *const () as libc::sighandler_t) }
+            == libc::SIG_ERR
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
 
 /// The shared page through which the child publishes its notification-fd
 /// number: word 0 is the fd number (or -1 = not yet), word 1 is the ready
@@ -168,7 +190,14 @@ pub fn spawn(
     };
     let net_fd = netstack.as_ref().map(|ns| ns.raw_fd());
 
-    // 2. The shared handoff page (see HandoffPage). MAP_SHARED so the child's
+    // 2. The shared exec/signal staging region: mapped BEFORE the sandbox
+    //    fork so every task inherits it (MAP_SHARED — one region for the
+    //    whole sandbox; see crate::exec).
+    // SAFETY: fixed address chosen in an unoccupied hole; NOREPLACE fails
+    // loudly on the (unexpected) collision.
+    unsafe { exec::map_staging() }?;
+
+    // 3. The shared handoff page (see HandoffPage). MAP_SHARED so the child's
     //    write is visible to us.
     // SAFETY: a fresh anonymous shared mapping of one page.
     let page = unsafe {
@@ -200,6 +229,9 @@ pub fn spawn(
     // SAFETY: single-threaded at this point; the child path uses only
     // async-signal-safe calls plus allocations made safe by the absence of
     // other threads, and ends in jump_to_entry or _exit.
+    // SAFETY: getpid has no arguments or memory side effects.
+    let supervisor_pid = unsafe { libc::getpid() };
+    // SAFETY: same single-threaded fork contract as above.
     let child = unsafe { libc::fork() };
     if child < 0 {
         let err = io::Error::last_os_error();
@@ -212,6 +244,23 @@ pub fn spawn(
 
     if child == 0 {
         // ------------------------------ sandbox ------------------------------
+        // SAFETY: only the child's own pgid, death signal, and dispositions
+        // are changed. The parent check closes the death-before-prctl race.
+        unsafe {
+            if libc::setpgid(0, 0) != 0
+                || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                || libc::getppid() != supervisor_pid
+            {
+                libc::_exit(127);
+            }
+            // Rust installs crash handlers in the supervisor. They cannot
+            // reset their dispositions once rt_sigaction is virtualized.
+            for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGPIPE, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                    libc::_exit(127);
+                }
+            }
+        }
         // This branch never returns; every failure exits the process.
         let err = child_main(gofer_sock, net_fd, handoff, &image, &plan, argv, envp);
         // child_main returns only on failure.
@@ -286,9 +335,17 @@ pub fn spawn(
 
     // 6. Wire up the kernel: the fd table starts with stdio plus the child's
     //    one real fd (its close must CONTINUE); file I/O goes to the Gofer.
+    //    The init task wraps the process state; later tasks arrive via the
+    //    fork-snapshot protocol (see crate::task).
     let notify = unsafe { NotifyFd::from_raw(notify_raw) };
-    let fs = FsState::new(&[child_notify_num]);
+    let fs = FdTable::new(&[child_notify_num]);
     let client = P9Client::connect(gofer_sock)?;
+    let proc_ = Process::from_plan(&plan, fs, program.to_string(), argv.to_vec());
+    let init_task = Arc::new(Task {
+        real_tid: child,
+        real_tgid: child,
+        proc_,
+    });
 
     trace!(
         "sandbox spawned: child pid {}, gofer pid {}, entry {:#x}",
@@ -297,7 +354,7 @@ pub fn spawn(
     Ok(Sandbox {
         child_pid: child,
         notify,
-        kernel: Arc::new(Kernel::new(child, plan, fs, client, netstack)),
+        kernel: Arc::new(Kernel::new(init_task, client, netstack)),
         gofer_pid,
     })
 }
@@ -333,6 +390,13 @@ fn child_main(
         Err(e) => return format!("loader failed: {e}"),
     };
 
+    // Install the exec/signal trampoline as the kernel-level SIGUSR2 handler
+    // BEFORE the filter: it survives fork/clone copies and our own
+    // trampoline-execs, so every sandbox task carries it (see crate::exec).
+    if let Err(e) = exec::install_trampoline() {
+        return format!("trampoline install failed: {e}");
+    }
+
     // Install the trap-all filter with an EMPTY allow-list: every syscall
     // from here on is mediated by the Sentry.
     let notify = match seccomp::install_filter(FilterPolicy::TrapAllExcept(&[])) {
@@ -366,16 +430,33 @@ fn child_main(
 }
 
 impl Sandbox {
-    /// Run the worker pool until the child exits; returns its exit status.
-    /// Shuts the Gofer down (EOF on the 9P socket) and reaps it.
+    /// Run the worker pool until the sandbox is fully reaped; returns the
+    /// init task's exit status. Shuts the Gofer down (EOF on the 9P socket)
+    /// and reaps it.
+    ///
+    /// Termination: the sandbox ends when the **init task has exited and the
+    /// task table is empty** — fork children are reaped by their sandbox
+    /// parents (real parent/child relations, CONTINUE'd wait4), and orphans
+    /// reparent to us: we declare ourselves a subreaper so the kernel hands
+    /// them to our reaper loop instead of init. A grace valve bounds the
+    /// wait for misbehaving stragglers (detached grandchildren): after the
+    /// init task exits we allow a few seconds, then SIGKILL what remains —
+    /// the CLI process exits right after `run` returns, which would kill
+    /// stuck workers anyway (a worker may be parked in a blocking read of a
+    /// pipe whose writer died silently).
     pub fn run(&self) -> io::Result<ExitStatus> {
+        // SAFETY: prctl on our own process, no memory effects.
+        unsafe {
+            libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        }
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .min(8);
+            .clamp(2, 8); // Stage 4: sigsuspend parks a worker; keep ≥ 2.
         let shutdown = Arc::new(AtomicBool::new(false));
         // Serializes poll+RECV across workers; see the module docs.
         let recv_lock = Arc::new(std::sync::Mutex::new(()));
+        let finished = Arc::new(AtomicUsize::new(0));
 
         let mut workers = Vec::with_capacity(worker_count);
         for id in 0..worker_count {
@@ -383,17 +464,81 @@ impl Sandbox {
             let kernel = Arc::clone(&self.kernel);
             let shutdown = Arc::clone(&shutdown);
             let recv_lock = Arc::clone(&recv_lock);
+            let finished = Arc::clone(&finished);
             workers.push(std::thread::spawn(move || {
                 worker_loop(id, notify_raw, kernel, shutdown, recv_lock);
+                finished.fetch_add(1, Ordering::Relaxed);
             }));
         }
 
-        // The main thread reaps; workers notice via the shutdown flag.
-        let status = waitpid_blocking(self.child_pid)?;
-        trace!("child {} exited: {status:?}", self.child_pid);
+        // The main thread reaps: WNOHANG sweeps until the init task is gone
+        // and every known sandbox task has been reaped out of the table.
+        let mut init_status: Option<ExitStatus> = None;
+        let mut init_exit_at: Option<Instant> = None;
+        let mut last_table_note = Instant::now();
+        let mut shutdown_at = None;
+        loop {
+            // Reap every child that has exited (our direct children plus
+            // reparented sandbox orphans).
+            loop {
+                let mut status = 0;
+                // SAFETY: `status` valid; WNOHANG returns 0 when none ready.
+                let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                if r <= 0 {
+                    break;
+                }
+                let st = ExitStatus::from_raw(status);
+                trace!("reaped pid {r}: {st:?}");
+                if r == self.child_pid && init_status.is_none() {
+                    init_status = Some(st);
+                    init_exit_at = Some(Instant::now());
+                }
+                self.kernel.tasks.lock().unwrap().remove(r);
+                exec::reap_staging(r);
+            }
+
+            let stop_signal = STOP_SIGNAL.load(Ordering::Relaxed);
+            if stop_signal != 0 && shutdown_at.is_none() {
+                self.kill_sandbox();
+                shutdown_at = Some(Instant::now());
+            }
+            let table_empty = self.kernel.tasks.lock().unwrap().is_empty();
+            // After cancellation, also wait for unregistered group members
+            // to disappear; they may have died before their first syscall.
+            // SAFETY: signal zero checks existence of the private child group.
+            let group_gone = shutdown_at.is_none()
+                || unsafe { libc::kill(-self.child_pid, 0) } != 0;
+            if init_status.is_some() && group_gone && (table_empty || shutdown_at.is_some()) {
+                break;
+            }
+            if shutdown_at.is_some_and(|start| start.elapsed() > Duration::from_secs(2)) {
+                break;
+            }
+            if init_status.is_some() {
+                let grace = init_exit_at.unwrap().elapsed();
+                // Note stubborn stragglers once a second.
+                if last_table_note.elapsed() > Duration::from_secs(1) {
+                    last_table_note = Instant::now();
+                    let left: Vec<i32> = self.kernel.tasks.lock().unwrap().tids();
+                    trace!("init exited {grace:.1?} ago; waiting on {left:?}");
+                }
+                if grace > Duration::from_secs(5) {
+                    self.kill_sandbox();
+                }
+                if grace > Duration::from_secs(8) {
+                    trace!("grace hard-stop with tasks still listed");
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         shutdown.store(true, Ordering::Relaxed);
-        for w in workers {
-            let _ = w.join();
+        // Workers notice within their poll timeout; give them a grace period
+        // and let the process exit take any genuinely stuck ones.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while finished.load(Ordering::Relaxed) < worker_count && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
 
         // Shut the Gofer down: closing the 9P socket gives it EOF, and it
@@ -404,7 +549,23 @@ impl Sandbox {
         unsafe {
             libc::waitpid(self.gofer_pid, &mut gstatus, 0);
         }
-        Ok(status)
+        let stop_signal = STOP_SIGNAL.load(Ordering::Relaxed);
+        Ok(if stop_signal != 0 {
+            ExitStatus::from_raw(stop_signal)
+        } else {
+            init_status.unwrap_or_else(|| ExitStatus::from_raw(0))
+        })
+    }
+
+    fn kill_sandbox(&self) {
+        // SAFETY: the initial child created this private process group before
+        // installing seccomp. The group also covers not-yet-registered forks.
+        unsafe { libc::kill(-self.child_pid, libc::SIGKILL) };
+        for tid in self.kernel.tasks.lock().unwrap().tids() {
+            // SAFETY: these are tracked sandbox tasks, including those that
+            // moved out of the initial process group.
+            unsafe { libc::kill(tid, libc::SIGKILL) };
+        }
     }
 }
 
@@ -460,24 +621,6 @@ fn answer(notify_raw: RawFd, id: u64, response: Response) {
         && e.raw_os_error() != Some(libc::ENOENT)
     {
         trace!("respond failed: {e}");
-    }
-}
-
-/// Blocking waitpid with EINTR retry.
-fn waitpid_blocking(pid: libc::pid_t) -> io::Result<ExitStatus> {
-    let mut status = 0;
-    loop {
-        // SAFETY: `status` is a valid out-int; blocking wait for our child.
-        let ret = unsafe { libc::waitpid(pid, &mut status, 0) };
-        if ret == pid {
-            return Ok(ExitStatus::from_raw(status));
-        }
-        if ret < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
     }
 }
 

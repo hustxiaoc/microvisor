@@ -22,14 +22,16 @@ use std::time::{Duration, Instant};
 
 use microvisor_abi::errno;
 use microvisor_abi::socket::{
-    self, AF_INET, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM,
-    SOCK_TYPE_MASK, SockAddrIn,
+    self, AF_INET, POLLERR, POLLHUP, POLLIN, POLLNVAL, SOCK_DGRAM, SOCK_STREAM, SOCK_TYPE_MASK,
+    SockAddrIn,
 };
 use microvisor_netstack::{NetStack, TcpRecv};
 
 use crate::child_mem;
 use crate::fs::{FdEntry, SockKind, SockState, SocketEntry};
 use crate::handlers::Kernel;
+use crate::pollables::{fd_readiness, signalfd_mask_ready};
+use crate::task::Task;
 use crate::seccomp::Response;
 use crate::trace;
 
@@ -37,6 +39,10 @@ use crate::trace;
 const SOCK_NONBLOCK: i32 = 0o4000;
 /// `MSG_DONTWAIT` (`linux/socket.h`).
 const MSG_DONTWAIT: i32 = 0x40;
+/// `SOCK_NONBLOCK`, as it rides in `accept4`'s flags argument.
+const SOCK_NONBLOCK_C: i32 = 0o4000;
+/// `SOCK_CLOEXEC`, likewise.
+const SOCK_CLOEXEC_C: i32 = 0o2000000;
 /// Default cap for one blocking connect (Linux would retry for ~2 minutes;
 /// a sandbox tool should fail faster).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -69,7 +75,7 @@ macro_rules! with_net {
 
 impl Kernel {
     /// `socket(domain, type, protocol)` — `man 2 socket`. AF_INET only.
-    pub(crate) fn sys_socket(&self, domain: u64, ty: u64, _protocol: u64) -> Response {
+    pub(crate) fn sys_socket(&self, t: &Task, domain: u64, ty: u64, _protocol: u64) -> Response {
         let ty = ty as i32;
         if domain as u32 as u16 != AF_INET {
             trace!("socket(domain={domain}) -> EAFNOSUPPORT (AF_INET only)");
@@ -91,7 +97,7 @@ impl Kernel {
             Ok(h) => h,
             Err(e) => return Response::ReturnErrno(e),
         };
-        let fd = self.fs.lock().unwrap().install(FdEntry::Socket(SocketEntry {
+        let fd = t.proc_.files.lock().unwrap().install(FdEntry::Socket(SocketEntry {
             handle,
             kind,
             state: SockState::Fresh,
@@ -104,13 +110,13 @@ impl Kernel {
     }
 
     /// `bind(sockfd, addr, len)` — `man 2 bind`.
-    pub(crate) fn sys_bind(&self, fd: u64, addr: u64, len: u64) -> Response {
+    pub(crate) fn sys_bind(&self, t: &Task, fd: u64, addr: u64, len: u64) -> Response {
         let fd = fd as u32 as i32;
-        let sa = match self.read_sockaddr(addr, len) {
+        let sa = match self.read_sockaddr(t, addr, len) {
             Ok(sa) => sa,
             Err(e) => return Response::ReturnErrno(e),
         };
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         if entry.state != SockState::Fresh {
             return Response::ReturnErrno(errno::EINVAL);
@@ -130,7 +136,7 @@ impl Kernel {
                 if let Err(e) = r {
                     return Response::ReturnErrno(e);
                 }
-                let mut fs = self.fs.lock().unwrap();
+                let mut fs = t.proc_.files.lock().unwrap();
                 if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
                     e.state = SockState::Connected;
                 }
@@ -142,9 +148,9 @@ impl Kernel {
 
     /// `listen(sockfd, backlog)` — `man 2 listen`. Backlog is ignored
     /// (smoltcp queues one pending connection; documented).
-    pub(crate) fn sys_listen(&self, fd: u64, _backlog: u64) -> Response {
+    pub(crate) fn sys_listen(&self, t: &Task, fd: u64, _backlog: u64) -> Response {
         let fd = fd as u32 as i32;
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         if entry.kind != SockKind::Tcp {
             return Response::ReturnErrno(errno::EOPNOTSUPP);
@@ -170,7 +176,7 @@ impl Kernel {
         if let Err(e) = r {
             return Response::ReturnErrno(e);
         }
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
             e.state = SockState::Listening;
         }
@@ -179,13 +185,13 @@ impl Kernel {
     }
 
     /// `connect(sockfd, addr, len)` — `man 2 connect`.
-    pub(crate) fn sys_connect(&self, fd: u64, addr: u64, len: u64) -> Response {
+    pub(crate) fn sys_connect(&self, t: &Task, fd: u64, addr: u64, len: u64) -> Response {
         let fd = fd as u32 as i32;
-        let sa = match self.read_sockaddr(addr, len) {
+        let sa = match self.read_sockaddr(t, addr, len) {
             Ok(sa) => sa,
             Err(e) => return Response::ReturnErrno(e),
         };
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
         match kind {
@@ -201,7 +207,7 @@ impl Kernel {
                     let r = with_net!(self, |ns: &mut NetStack| ns.tcp_connect_start(handle, sa.ip, sa.port));
                     return match r {
                         Ok(()) => {
-                            let mut fs = self.fs.lock().unwrap();
+                            let mut fs = t.proc_.files.lock().unwrap();
                             if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
                                 e.state = SockState::Connecting;
                             }
@@ -216,7 +222,7 @@ impl Kernel {
                 });
                 match r {
                     Ok(()) => {
-                        let mut fs = self.fs.lock().unwrap();
+                        let mut fs = t.proc_.files.lock().unwrap();
                         if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
                             e.state = SockState::Connected;
                         }
@@ -237,14 +243,14 @@ impl Kernel {
     /// smoltcp's listening socket *becomes* the connection, so accepting
     /// means: hand the established socket to the new fd, and install a fresh
     /// listener on the same port for the next client.
-    pub(crate) fn sys_accept(&self, fd: u64, addr: u64, addr_len: u64) -> Response {
+    pub(crate) fn sys_accept(&self, t: &Task, fd: u64, addr: u64, addr_len: u64, flags: i32) -> Response {
         let fd = fd as u32 as i32;
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         if entry.kind != SockKind::Tcp || entry.state != SockState::Listening {
             return Response::ReturnErrno(errno::EINVAL);
         }
-        let (handle, nonblocking) = (entry.handle, entry.nonblocking);
+        let (handle, nonblocking) = (entry.handle, entry.nonblocking || flags & SOCK_NONBLOCK_C != 0);
         drop(fs);
 
         let deadline = if nonblocking {
@@ -270,18 +276,22 @@ impl Kernel {
 
         // Repoint the listening fd at the fresh listener; the established
         // handle moves to a brand-new fd.
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
             e.handle = new_listener;
         }
-        let conn_fd = fs.install(FdEntry::Socket(SocketEntry {
-            handle,
-            kind: SockKind::Tcp,
-            state: SockState::Connected,
-            peer: None,
-            pending_error: 0,
-            nonblocking: false,
-        }));
+        let conn_fd = fs.install_flags(
+            FdEntry::Socket(SocketEntry {
+                handle,
+                kind: SockKind::Tcp,
+                state: SockState::Connected,
+                peer: None,
+                pending_error: 0,
+                nonblocking: false,
+            }),
+            flags & SOCK_CLOEXEC_C != 0,
+            0,
+        );
         drop(fs);
 
         // Fill the peer address if the caller asked for it.
@@ -290,18 +300,20 @@ impl Kernel {
         {
             let bytes = socket::serialize_sockaddr_in(&SockAddrIn { ip: v4, port });
             let n = (addr_len as usize).min(16);
-            if let Err(e) = child_mem::write(self.child_pid, addr, &bytes[..n]) {
+            if let Err(e) = child_mem::write(t.mem_pid(), addr, &bytes[..n]) {
                 return Response::ReturnErrno(errno_of(&e));
             }
-            let _ = child_mem::write(self.child_pid, addr_len, &(n as u32).to_le_bytes());
+            let _ = child_mem::write(t.mem_pid(), addr_len, &(n as u32).to_le_bytes());
         }
         trace!("accept(fd={fd}) -> fd {conn_fd}");
         Response::ReturnValue(i64::from(conn_fd))
     }
 
     /// `sendto(sockfd, buf, len, flags, dest, destlen)` — `man 2 sendto`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sys_sendto(
         &self,
+        t: &Task,
         fd: u64,
         buf: u64,
         len: u64,
@@ -310,12 +322,12 @@ impl Kernel {
         destlen: u64,
     ) -> Response {
         let fd = fd as u32 as i32;
-        let data = match child_mem::read(self.child_pid, buf, len) {
+        let data = match child_mem::read(t.mem_pid(), buf, len) {
             Ok(d) => d,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
         let dest = if dest != 0 {
-            match self.read_sockaddr(dest, destlen) {
+            match self.read_sockaddr(t, dest, destlen) {
                 Ok(sa) => Some(sa),
                 Err(e) => return Response::ReturnErrno(e),
             }
@@ -324,7 +336,7 @@ impl Kernel {
         };
         let _ = flags; // MSG_* flags other than DONTWAIT are not modeled yet
 
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         let (handle, kind, peer) = (entry.handle, entry.kind, entry.peer);
         drop(fs);
@@ -333,7 +345,7 @@ impl Kernel {
                 if dest.is_some() {
                     return Response::ReturnErrno(errno::EISCONN);
                 }
-                let deadline = if entry_nonblocking(self, fd) {
+                let deadline = if entry_nonblocking(t, fd) {
                     Some(Instant::now())
                 } else {
                     None
@@ -358,8 +370,10 @@ impl Kernel {
     }
 
     /// `recvfrom(sockfd, buf, len, flags, src, srclen)` — `man 2 recvfrom`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sys_recvfrom(
         &self,
+        t: &Task,
         fd: u64,
         buf: u64,
         len: u64,
@@ -369,7 +383,7 @@ impl Kernel {
     ) -> Response {
         let fd = fd as u32 as i32;
         let dontwait = flags as i32 & MSG_DONTWAIT != 0;
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
         drop(fs);
@@ -380,7 +394,7 @@ impl Kernel {
                 let deadline = if nonblocking { Some(Instant::now()) } else { None };
                 let r = with_net!(self, |ns: &mut NetStack| ns.tcp_recv(handle, len as usize, deadline));
                 match r {
-                    Ok(TcpRecv::Data(data)) => match child_mem::write(self.child_pid, buf, &data) {
+                    Ok(TcpRecv::Data(data)) => match child_mem::write(t.mem_pid(), buf, &data) {
                         Ok(()) => Response::ReturnValue(data.len() as i64),
                         Err(e) => Response::ReturnErrno(errno_of(&e)),
                     },
@@ -393,18 +407,18 @@ impl Kernel {
                 let r = with_net!(self, |ns: &mut NetStack| ns.udp_recv_from(handle, len as usize, deadline));
                 match r {
                     Ok((data, ip, port)) => {
-                        if let Err(e) = child_mem::write(self.child_pid, buf, &data) {
+                        if let Err(e) = child_mem::write(t.mem_pid(), buf, &data) {
                             return Response::ReturnErrno(errno_of(&e));
                         }
                         if src != 0 {
                             let bytes =
                                 socket::serialize_sockaddr_in(&SockAddrIn { ip, port });
                             let n = (srclen as usize).min(16);
-                            if let Err(e) = child_mem::write(self.child_pid, src, &bytes[..n]) {
+                            if let Err(e) = child_mem::write(t.mem_pid(), src, &bytes[..n]) {
                                 return Response::ReturnErrno(errno_of(&e));
                             }
                             let _ = child_mem::write(
-                                self.child_pid,
+                                t.mem_pid(),
                                 srclen,
                                 &(n as u32).to_le_bytes(),
                             );
@@ -419,8 +433,8 @@ impl Kernel {
 
     /// `sendmsg(sockfd, msghdr, flags)` — `man 2 sendmsg`. Iovecs and the
     /// destination are supported; ancillary data is refused (`EOPNOTSUPP`).
-    pub(crate) fn sys_sendmsg(&self, fd: u64, msg: u64, flags: u64) -> Response {
-        let hdr = match child_mem::read(self.child_pid, msg, 56) {
+    pub(crate) fn sys_sendmsg(&self, t: &Task, fd: u64, msg: u64, flags: u64) -> Response {
+        let hdr = match child_mem::read(t.mem_pid(), msg, 56) {
             Ok(h) => h,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -440,25 +454,25 @@ impl Kernel {
         // writing the data to a bounce buffer in the CHILD is NOT needed:
         // we already have the bytes, so we re-implement the small dispatch.
         let mut data = Vec::new();
-        let raw = match child_mem::read(self.child_pid, iov, iovlen.min(1024) * 16) {
+        let raw = match child_mem::read(t.mem_pid(), iov, iovlen.min(1024) * 16) {
             Ok(d) => d,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
         for c in raw.chunks_exact(16) {
             let base = u64::from_le_bytes(c[0..8].try_into().unwrap());
             let l = u64::from_le_bytes(c[8..16].try_into().unwrap());
-            match child_mem::read(self.child_pid, base, l) {
+            match child_mem::read(t.mem_pid(), base, l) {
                 Ok(d) => data.extend_from_slice(&d),
                 Err(e) => return Response::ReturnErrno(errno_of(&e)),
             }
         }
-        self.send_bytes(fd as u32 as i32, data, flags as i32, name, namelen)
+        self.send_bytes(t, fd as u32 as i32, data, flags as i32, name, namelen)
     }
 
     /// `recvmsg(sockfd, msghdr, flags)` — `man 2 recvmsg`. Iovecs are filled
     /// in order; `msg_flags` is set to 0; no ancillary data is produced.
-    pub(crate) fn sys_recvmsg(&self, fd: u64, msg: u64, flags: u64) -> Response {
-        let hdr = match child_mem::read(self.child_pid, msg, 56) {
+    pub(crate) fn sys_recvmsg(&self, t: &Task, fd: u64, msg: u64, flags: u64) -> Response {
+        let hdr = match child_mem::read(t.mem_pid(), msg, 56) {
             Ok(h) => h,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -467,7 +481,7 @@ impl Kernel {
         let iovlen = (u64::from_le_bytes(hdr[24..32].try_into().unwrap())).min(1024) as usize;
 
         // Total capacity across the iovecs.
-        let raw = match child_mem::read(self.child_pid, iov, (iovlen * 16) as u64) {
+        let raw = match child_mem::read(t.mem_pid(), iov, (iovlen * 16) as u64) {
             Ok(d) => d,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -479,7 +493,7 @@ impl Kernel {
         // Receive once (up to capacity) via the recvfrom path, into a bounce
         // region we control: receive into our own Vec via the netstack.
         let fd32 = fd as u32 as i32;
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd32);
         let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
         drop(fs);
@@ -525,7 +539,7 @@ impl Kernel {
             let base = u64::from_le_bytes(c[0..8].try_into().unwrap());
             let l = u64::from_le_bytes(c[8..16].try_into().unwrap()) as usize;
             let n = l.min(data.len() - off);
-            if let Err(e) = child_mem::write(self.child_pid, base, &data[off..off + n]) {
+            if let Err(e) = child_mem::write(t.mem_pid(), base, &data[off..off + n]) {
                 return Response::ReturnErrno(errno_of(&e));
             }
             off += n;
@@ -537,31 +551,31 @@ impl Kernel {
             let bytes = socket::serialize_sockaddr_in(&sa);
             let namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
             let n = namelen.min(16);
-            let _ = child_mem::write(self.child_pid, name, &bytes[..n]);
-            let _ = child_mem::write(self.child_pid, msg + 8, &(n as u32).to_le_bytes());
+            let _ = child_mem::write(t.mem_pid(), name, &bytes[..n]);
+            let _ = child_mem::write(t.mem_pid(), msg + 8, &(n as u32).to_le_bytes());
         }
-        let _ = child_mem::write(self.child_pid, msg + 48, &0i32.to_le_bytes()); // msg_flags
-        let _ = child_mem::write(self.child_pid, msg + 40, &0u64.to_le_bytes()); // msg_controllen
+        let _ = child_mem::write(t.mem_pid(), msg + 48, &0i32.to_le_bytes()); // msg_flags
+        let _ = child_mem::write(t.mem_pid(), msg + 40, &0u64.to_le_bytes()); // msg_controllen
         Response::ReturnValue(off as i64)
     }
 
     /// Shared tail of sendmsg: destination + gathered bytes.
-    fn send_bytes(&self, fd: i32, data: Vec<u8>, flags: i32, name: u64, namelen: u64) -> Response {
+    fn send_bytes(&self, t: &Task, fd: i32, data: Vec<u8>, flags: i32, name: u64, namelen: u64) -> Response {
         let dest = if name != 0 {
-            match self.read_sockaddr(name, namelen) {
+            match self.read_sockaddr(t, name, namelen) {
                 Ok(sa) => Some(sa),
                 Err(e) => return Response::ReturnErrno(e),
             }
         } else {
             None
         };
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         let (handle, kind, peer) = (entry.handle, entry.kind, entry.peer);
         drop(fs);
         match kind {
             SockKind::Tcp => {
-                let deadline = if flags & MSG_DONTWAIT != 0 || entry_nonblocking(self, fd) {
+                let deadline = if flags & MSG_DONTWAIT != 0 || entry_nonblocking(t, fd) {
                     Some(Instant::now())
                 } else {
                     None
@@ -587,9 +601,9 @@ impl Kernel {
 
     /// `shutdown(sockfd, how)` — `man 2 shutdown`. SHUT_WR/SHUT_RDWR send
     /// FIN; SHUT_RD is a local no-op at this stage (documented).
-    pub(crate) fn sys_shutdown(&self, fd: u64, how: u64) -> Response {
+    pub(crate) fn sys_shutdown(&self, t: &Task, fd: u64, how: u64) -> Response {
         let fd = fd as u32 as i32;
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         if entry.kind != SockKind::Tcp {
             return Response::ReturnErrno(errno::ENOTCONN);
@@ -608,9 +622,9 @@ impl Kernel {
     }
 
     /// `getsockname`/`getpeername(sockfd, addr, len)` — `man 2 getsockname`.
-    pub(crate) fn sys_getsockname(&self, fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Response {
+    pub(crate) fn sys_getsockname(&self, t: &Task, fd: u64, addr: u64, len_ptr: u64, peer: bool) -> Response {
         let fd = fd as u32 as i32;
-        let mut fs = self.fs.lock().unwrap();
+        let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
         let (handle, kind, state, stored_peer) = (entry.handle, entry.kind, entry.state, entry.peer);
         drop(fs);
@@ -656,21 +670,22 @@ impl Kernel {
         };
         let bytes = socket::serialize_sockaddr_in(&sa);
         // Read the caller's buffer size, write min(len, 16), store back 16.
-        let cap = match child_mem::read(self.child_pid, len_ptr, 4) {
+        let cap = match child_mem::read(t.mem_pid(), len_ptr, 4) {
             Ok(b) => u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
         let n = cap.min(16);
-        if let Err(e) = child_mem::write(self.child_pid, addr, &bytes[..n]) {
+        if let Err(e) = child_mem::write(t.mem_pid(), addr, &bytes[..n]) {
             return Response::ReturnErrno(errno_of(&e));
         }
-        let _ = child_mem::write(self.child_pid, len_ptr, &16u32.to_le_bytes());
+        let _ = child_mem::write(t.mem_pid(), len_ptr, &16u32.to_le_bytes());
         Response::ReturnValue(0)
     }
 
     /// `setsockopt` — accepted as no-ops (documented above).
     pub(crate) fn sys_setsockopt(
         &self,
+        t: &Task,
         fd: u64,
         _level: u64,
         _optname: u64,
@@ -678,7 +693,7 @@ impl Kernel {
         _optlen: u64,
     ) -> Response {
         let fd = fd as u32 as i32;
-        let fs = self.fs.lock().unwrap();
+        let fs = t.proc_.files.lock().unwrap();
         if !matches!(fs.get(fd), Some(FdEntry::Socket(_))) {
             return Response::ReturnErrno(errno::EBADF);
         }
@@ -690,6 +705,7 @@ impl Kernel {
     /// non-blocking-connect completion channel) and `SO_TYPE`.
     pub(crate) fn sys_getsockopt(
         &self,
+        t: &Task,
         fd: u64,
         level: u64,
         optname: u64,
@@ -705,7 +721,7 @@ impl Kernel {
                 // Snapshot what we need without holding the lock across the
                 // netstack call.
                 let (kind_state, handle) = {
-                    let fs = self.fs.lock().unwrap();
+                    let fs = t.proc_.files.lock().unwrap();
                     match fs.get(fd) {
                         Some(FdEntry::Socket(s)) => (s.state, Some(s.handle)),
                         Some(_) => return Response::ReturnErrno(errno::ENOTSOCK),
@@ -716,7 +732,7 @@ impl Kernel {
                     let handle = handle.unwrap();
                     let status: Result<Option<Result<(), i32>>, i32> =
                         with_net!(self, |ns: &mut NetStack| Ok(ns.tcp_connect_status(handle)));
-                    let mut fs = self.fs.lock().unwrap();
+                    let mut fs = t.proc_.files.lock().unwrap();
                     let entry = socket_entry!(fs, fd);
                     match status {
                         Ok(Some(Ok(()))) => entry.state = SockState::Connected,
@@ -725,7 +741,7 @@ impl Kernel {
                     }
                     entry.pending_error
                 } else {
-                    let mut fs = self.fs.lock().unwrap();
+                    let mut fs = t.proc_.files.lock().unwrap();
                     let entry = socket_entry!(fs, fd);
                     let e = entry.pending_error;
                     entry.pending_error = 0; // SO_ERROR clears on read
@@ -733,7 +749,7 @@ impl Kernel {
                 }
             }
             socket::SO_TYPE => {
-                let fs = self.fs.lock().unwrap();
+                let fs = t.proc_.files.lock().unwrap();
                 match fs.get(fd) {
                     Some(FdEntry::Socket(s)) => match s.kind {
                         SockKind::Tcp => SOCK_STREAM,
@@ -748,35 +764,35 @@ impl Kernel {
                 return Response::ReturnErrno(errno::ENOPROTOOPT);
             }
         };
-        let cap = match child_mem::read(self.child_pid, optlen, 4) {
+        let cap = match child_mem::read(t.mem_pid(), optlen, 4) {
             Ok(b) => u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
         let n = cap.min(4);
-        if let Err(e) = child_mem::write(self.child_pid, optval, &value.to_le_bytes()[..n]) {
+        if let Err(e) = child_mem::write(t.mem_pid(), optval, &value.to_le_bytes()[..n]) {
             return Response::ReturnErrno(errno_of(&e));
         }
-        let _ = child_mem::write(self.child_pid, optlen, &4u32.to_le_bytes());
+        let _ = child_mem::write(t.mem_pid(), optlen, &4u32.to_le_bytes());
         Response::ReturnValue(0)
     }
 
     /// `poll(fds, nfds, timeout_ms)` — `man 2 poll`.
-    pub(crate) fn sys_poll(&self, fds_ptr: u64, nfds: u64, timeout_ms: i32) -> Response {
+    pub(crate) fn sys_poll(&self, t: &Task, fds_ptr: u64, nfds: u64, timeout_ms: i32) -> Response {
         let deadline = if timeout_ms < 0 {
             None
         } else {
             Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
         };
-        self.poll_common(fds_ptr, nfds, deadline)
+        self.poll_common(t, fds_ptr, nfds, deadline)
     }
 
     /// `ppoll(fds, nfds, timeout_ts, sigmask, sigsetsize)` — `man 2 ppoll`.
     /// The signal mask is ignored (documented: signal delivery is Stage 4).
-    pub(crate) fn sys_ppoll(&self, fds_ptr: u64, nfds: u64, ts_ptr: u64, _sigmask: u64) -> Response {
+    pub(crate) fn sys_ppoll(&self, t: &Task, fds_ptr: u64, nfds: u64, ts_ptr: u64, _sigmask: u64) -> Response {
         let deadline = if ts_ptr == 0 {
             None
         } else {
-            match child_mem::read(self.child_pid, ts_ptr, 16) {
+            match child_mem::read(t.mem_pid(), ts_ptr, 16) {
                 Ok(b) => {
                     let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
                     let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
@@ -788,17 +804,17 @@ impl Kernel {
                 Err(e) => return Response::ReturnErrno(errno_of(&e)),
             }
         };
-        self.poll_common(fds_ptr, nfds, deadline)
+        self.poll_common(t, fds_ptr, nfds, deadline)
     }
 
     /// The shared poll implementation: snapshot readiness, and if nothing is
     /// ready, sleep on the union of interesting host fds (netstack packet fd
     /// + stdio) bounded by the deadline, then re-check.
-    fn poll_common(&self, fds_ptr: u64, nfds: u64, deadline: Option<Instant>) -> Response {
+    fn poll_common(&self, t: &Task, fds_ptr: u64, nfds: u64, deadline: Option<Instant>) -> Response {
         if nfds > 1024 {
             return Response::ReturnErrno(errno::EINVAL);
         }
-        let bytes = match child_mem::read(self.child_pid, fds_ptr, nfds * 8) {
+        let bytes = match child_mem::read(t.mem_pid(), fds_ptr, nfds * 8) {
             Ok(b) => b,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -808,76 +824,31 @@ impl Kernel {
             // --- readiness snapshot ---------------------------------------
             let mut host_waits: Vec<libc::pollfd> = Vec::new();
             {
-                let fs = self.fs.lock().unwrap();
+                let fs = t.proc_.files.lock().unwrap();
                 let mut net = self.net.lock().unwrap();
                 for f in &mut fds {
                     f.revents = 0;
                     if f.fd < 0 {
                         continue; // negative fds are ignored per POSIX
                     }
-                    match fs.get(f.fd) {
-                        Some(FdEntry::Stdio { host_fd }) => {
-                            host_waits.push(libc::pollfd {
-                                fd: *host_fd,
-                                events: f.events as libc::c_short,
-                                revents: 0,
-                            });
-                        }
-                        Some(FdEntry::File { .. }) | Some(FdEntry::Dir { .. }) => {
-                            // Regular files and directories are always ready
-                            // (POSIX); only report what was asked for.
-                            f.revents = f.events & (POLLIN | POLLOUT);
-                        }
-                        Some(FdEntry::Socket(s)) => {
-                            let Some(ns) = net.as_mut() else {
-                                f.revents = POLLNVAL;
-                                continue;
-                            };
-                            let handle = s.handle;
-                            match s.kind {
-                                SockKind::Tcp => match s.state {
-                                    SockState::Listening => {
-                                        if ns.tcp_is_established(handle) && f.events & POLLIN != 0 {
-                                            f.revents |= POLLIN;
-                                        }
-                                    }
-                                    SockState::Connecting => {
-                                        match ns.tcp_connect_status(handle) {
-                                            Some(Ok(())) => {
-                                                if f.events & POLLOUT != 0 {
-                                                    f.revents |= POLLOUT;
-                                                }
-                                            }
-                                            Some(Err(_)) => f.revents |= POLLERR,
-                                            None => {}
-                                        }
-                                    }
-                                    _ => {
-                                        let (r, w) = ns.tcp_readiness(handle);
-                                        if r && f.events & POLLIN != 0 {
-                                            f.revents |= POLLIN;
-                                        }
-                                        if w && f.events & POLLOUT != 0 {
-                                            f.revents |= POLLOUT;
-                                        }
-                                        if !r && !w {
-                                            f.revents |= POLLHUP & (f.events | POLLHUP);
-                                        }
-                                    }
-                                },
-                                SockKind::Udp => {
-                                    let (r, w) = ns.udp_readiness(handle);
-                                    if r && f.events & POLLIN != 0 {
-                                        f.revents |= POLLIN;
-                                    }
-                                    if w && f.events & POLLOUT != 0 {
-                                        f.revents |= POLLOUT;
-                                    }
-                                }
-                            }
-                        }
-                        Some(FdEntry::RealFd { .. }) | None => f.revents = POLLNVAL,
+                    if let Some(FdEntry::Stdio { host_fd }) = fs.get(f.fd) {
+                        // Host readiness: folded in after the native poll.
+                        host_waits.push(libc::pollfd {
+                            fd: *host_fd,
+                            events: f.events as libc::c_short,
+                            revents: 0,
+                        });
+                        continue;
                     }
+                    if let Some(FdEntry::SignalFd(state)) = fs.get(f.fd) {
+                        let mask = state.lock().unwrap().mask;
+                        f.revents = fd_readiness(&fs, &mut net, f.fd, f.events as u32) as i16;
+                        if signalfd_mask_ready(t, mask) {
+                            f.revents |= POLLIN;
+                        }
+                        continue;
+                    }
+                    f.revents = fd_readiness(&fs, &mut net, f.fd, f.events as u32) as i16;
                 }
                 if let Some(ns) = net.as_mut() {
                     host_waits.push(libc::pollfd {
@@ -912,7 +883,7 @@ impl Kernel {
                 };
                 if n > 0 {
                     // Fold stdio readiness back into the result set.
-                    let fs = self.fs.lock().unwrap();
+                    let fs = t.proc_.files.lock().unwrap();
                     for f in &mut fds {
                         if let Some(FdEntry::Stdio { host_fd }) = fs.get(f.fd)
                             && let Some(hw) = host_waits.iter().find(|h| h.fd == *host_fd)
@@ -927,7 +898,7 @@ impl Kernel {
             if ready > 0 || deadline.is_some_and(|d| Instant::now() >= d) || timeout_zero(&deadline)
             {
                 let out = socket::serialize_pollfds(&fds);
-                return match child_mem::write(self.child_pid, fds_ptr, &out) {
+                return match child_mem::write(t.mem_pid(), fds_ptr, &out) {
                     Ok(()) => Response::ReturnValue(ready as i64),
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
                 };
@@ -936,11 +907,11 @@ impl Kernel {
     }
 
     /// Read and parse a `sockaddr_in` from the child.
-    fn read_sockaddr(&self, addr: u64, len: u64) -> Result<SockAddrIn, i32> {
+    fn read_sockaddr(&self, t: &Task, addr: u64, len: u64) -> Result<SockAddrIn, i32> {
         if !(16..=128).contains(&len) {
             return Err(errno::EINVAL);
         }
-        let bytes = child_mem::read(self.child_pid, addr, len).map_err(|e| errno_of(&e))?;
+        let bytes = child_mem::read(t.mem_pid(), addr, len).map_err(|e| errno_of(&e))?;
         match socket::parse_sockaddr_in(&bytes) {
             Ok(sa) => Ok(sa),
             Err(socket::SockAddrError::TooShort) => Err(errno::EINVAL),
@@ -975,8 +946,8 @@ impl Kernel {
 
 /// Is this fd's socket non-blocking? (Small helper to avoid holding the fs
 /// lock across netstack calls.)
-fn entry_nonblocking(kernel: &Kernel, fd: i32) -> bool {
-    let fs = kernel.fs.lock().unwrap();
+fn entry_nonblocking(t: &Task, fd: i32) -> bool {
+    let fs = t.proc_.files.lock().unwrap();
     matches!(fs.get(fd), Some(FdEntry::Socket(s)) if s.nonblocking)
 }
 

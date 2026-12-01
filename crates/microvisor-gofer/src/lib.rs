@@ -469,7 +469,7 @@ fn read_frame(sock: RawFd) -> io::Result<Option<(u8, u16, Vec<u8>)>> {
         got += n as usize;
     }
     let size = u32::from_le_bytes(header) as usize;
-    if size < p9::HEADER_LEN + 4 || size > MSIZE as usize {
+    if !(p9::HEADER_LEN..=MSIZE as usize).contains(&size) {
         return Err(io::Error::other(format!("bad 9P frame size {size}")));
     }
     let mut frame = vec![0u8; size];
