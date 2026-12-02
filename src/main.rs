@@ -50,10 +50,12 @@ fn print_usage() {
          \x20                                     --net I=C[,GW]  bridge IFACE; sandbox address CIDR\n\
          \x20                                                     (e.g. --net mv1=10.0.0.2/30,10.0.0.1)\n\
          \x20                                                     requires CAP_NET_RAW (e.g. sudo)\n\
+         \x20                                     --trace-log FILE  write Sentry+Gofer trace lines to FILE\n\
+         \x20                                                     instead of stderr (implies tracing on)\n\
          \x20   microvisor demo-getpid          run the Stage 0 milestone demo\n\
          \n\
          ENVIRONMENT:\n\
-         \x20   RUST_LOG=trace                  log every intercepted syscall"
+         \x20   RUST_LOG=trace                  log every intercepted syscall to stderr"
     );
 }
 
@@ -101,6 +103,7 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
     // Parse the optional flags (order-independent, before the binary).
     let mut root = std::path::PathBuf::from("/");
     let mut net = None;
+    let mut trace_log = None;
     loop {
         match args.first().map(String::as_str) {
             Some("--root") => {
@@ -109,6 +112,14 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
                     return Ok(ExitCode::from(2));
                 };
                 root = std::path::PathBuf::from(dir);
+                args = &args[2..];
+            }
+            Some("--trace-log") => {
+                let Some(path) = args.get(1) else {
+                    print_usage();
+                    return Ok(ExitCode::from(2));
+                };
+                trace_log = Some(std::path::PathBuf::from(path));
                 args = &args[2..];
             }
             Some("--net") => {
@@ -132,6 +143,12 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
         print_usage();
         return Ok(ExitCode::from(2));
     };
+
+    // Install the trace file before spawning: `spawn` forks the Gofer, which
+    // inherits the installed handle and logs there too.
+    if let Some(path) = &trace_log {
+        microvisor_sentry::set_trace_file(path)?;
+    }
 
     // The sandbox inherits our environment: predictable for a learning tool,
     // and harmless because the sandbox cannot exec or affect the host.

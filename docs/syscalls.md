@@ -71,7 +71,7 @@ Legend:
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `clock_gettime`, `clock_getres`, `time`, `gettimeofday` | 228, 229, 201, 96 | ✅ | Virtual clocks: rebased MONOTONIC/BOOTTIME, realtime passthrough, CPU clocks from `/proc/<pid>/stat`; 1ns resolution. |
+| `clock_gettime`, `clock_getres`, `time`, `gettimeofday` | 228, 229, 201, 96 | ✅ | Virtual clocks: separately rebased MONOTONIC/MONOTONIC_RAW/BOOTTIME, realtime passthrough, CPU clocks from `/proc/<pid>/stat`; 1ns reported resolution. |
 | `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Superseded by Stage 12's pending-syscall reactor. Nr 230 uses the kernel's 4-arg ABI (glibc ≥ 2.36). |
 | `getrandom` | 318 | ✅ | Per-sandbox xoshiro256** seeded once at spawn; `GRND_RANDOM` same pool, `GRND_NONBLOCK` no-op (documented). |
 | `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set and `FIONBIO` CONTINUE on identity stdio; pipes/files/TCP answer `FIONREAD`, virtual pipes and sockets support `FIONBIO`, rest `ENOTTY`. |

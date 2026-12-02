@@ -51,20 +51,74 @@ pub mod time;
 pub mod tmpfs;
 pub mod vfs;
 
-/// Trace logging, enabled when `RUST_LOG` contains `trace` or `debug`
-/// (matching the README's `RUST_LOG=microvisor=trace` invocation). Kept
-/// dependency-free on purpose: a `OnceLock<bool>` and `eprintln!` are all a
-/// learning project needs, and the call sites stay visible.
+/// Trace logging. Enabled when `RUST_LOG` contains `trace` or `debug`
+/// (matching the README's `RUST_LOG=microvisor=trace` invocation), or when a
+/// trace file is installed with [`set_trace_file`] (the CLI's `--trace-log`).
+/// Kept dependency-free on purpose: `OnceLock`s and `eprintln!`/`write_all`
+/// are all a learning project needs, and the call sites stay visible.
 #[macro_export]
 macro_rules! trace {
+    // No trailing semicolon: some call sites use `trace!` in expression
+    // position (e.g. `.inspect_err(|err| trace!(...))`), and `trace_write`
+    // returns `()`, which is what those closures must yield.
     ($($arg:tt)*) => {
-        if $crate::trace_enabled() {
-            eprintln!("[microvisor] {}", format_args!($($arg)*));
-        }
+        $crate::trace_write(format_args!($($arg)*))
     };
 }
 
-/// Evaluate once, cache forever: is tracing on?
+/// Optional file destination for trace lines, installed at startup via
+/// `--trace-log`. A `Mutex` serializes the worker pool's concurrent writers;
+/// the file is opened `O_APPEND` so the Gofer process (forked after
+/// installation, writing through its own handle from `microvisor-gofer`)
+/// never overwrites Sentry lines — every write lands at the then-current end
+/// of file, which the kernel guarantees is atomic with respect to the write.
+static TRACE_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> =
+    std::sync::OnceLock::new();
+
+/// Route trace output to `path` (created if missing, truncated if present).
+///
+/// Installing a file turns tracing ON regardless of `RUST_LOG`: lines that
+/// would have gone to stderr go to the file instead, keeping the sandbox's
+/// terminal output clean. Also installs the Gofer's log file — the Gofer is a
+/// separate crate (and, at runtime, a separate process) and the CLI depends
+/// only on the Sentry, so one flag captures both sides of the 9P protocol.
+///
+/// Must be called before `supervisor::spawn`: the Gofer process is forked
+/// there and inherits the installed handle.
+pub fn set_trace_file(path: &std::path::Path) -> std::io::Result<()> {
+    // Truncate once up front so each run starts a fresh log, then hold an
+    // append handle: O_APPEND (not O_TRUNC|O_APPEND on one handle, which
+    // clippy rightly flags as confused) is what makes concurrent
+    // Sentry/Gofer writes land at EOF.
+    std::fs::File::create(path)?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    TRACE_FILE
+        .set(std::sync::Mutex::new(file))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "trace file already installed"))?;
+    microvisor_gofer::set_log_file(path)
+}
+
+/// Emit one trace line: to the installed trace file if there is one,
+/// otherwise to stderr when `RUST_LOG` enables tracing. Called by the
+/// [`trace!`] macro; hidden because the exported macro must reach it from
+/// downstream crates.
+#[doc(hidden)]
+pub fn trace_write(args: std::fmt::Arguments<'_>) {
+    if let Some(sink) = TRACE_FILE.get() {
+        use std::io::Write;
+        // A poisoned mutex still holds the file; keep logging rather than
+        // drop lines because another thread panicked mid-write.
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        // Format first, then one `write_all`: with O_APPEND a single small
+        // write lands atomically at EOF, so concurrent lines never interleave.
+        let line = format!("[microvisor] {args}\n");
+        let _ = guard.write_all(line.as_bytes());
+    } else if trace_enabled() {
+        eprintln!("[microvisor] {args}");
+    }
+}
+
+/// Evaluate once, cache forever: is stderr tracing on?
 pub fn trace_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {

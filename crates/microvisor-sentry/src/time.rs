@@ -20,9 +20,10 @@
 //! **Our approach.** We have no vDSO (the loader provides no
 //! `AT_SYSINFO_EHDR`), so every guest clock read is already a trapped syscall
 //! that we answer from [`Clocks`] — one snapshot of the host clocks taken at
-//! sandbox spawn. CLOCK_REALTIME passes the wall clock through; CLOCK_MONOTONIC
-//! and CLOCK_BOOTTIME are *rebased to sandbox uptime* (monotonic by
-//! construction, and the guest cannot observe the host's boot time); CPU
+//! sandbox spawn. CLOCK_REALTIME passes the wall clock through;
+//! CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, and CLOCK_BOOTTIME are *rebased to
+//! sandbox uptime* using separate host epochs (monotonic by construction,
+//! while RAW retains Linux's no-NTP-adjustment semantics); CPU
 //! clocks are read from `/proc/<pid>/stat`, so they measure the sandboxed
 //! process itself rather than the Sentry. `nanosleep`/`clock_nanosleep` are
 //! virtualized too: the handler records a deadline, then the pending-syscall
@@ -48,6 +49,8 @@ const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
 const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+/// Raw hardware-derived monotonic time, unaffected by NTP frequency slewing.
+const CLOCK_MONOTONIC_RAW: i32 = 4;
 /// Rebased like MONOTONIC; suspend time is not accounted (toy scope).
 const CLOCK_BOOTTIME: i32 = 7;
 /// `CLOCK_REALTIME_ALARM`/`CLOCK_BOOTTIME_ALARM` need `CAP_WAKE_ALARM` on
@@ -121,6 +124,10 @@ pub struct Clocks {
     /// Host CLOCK_MONOTONIC when the sandbox spawned; guest MONOTONIC is
     /// host-monotonic minus this, so the guest sees its own uptime.
     mono_epoch: i128,
+    /// Host CLOCK_MONOTONIC_RAW when the sandbox spawned. RAW must have its
+    /// own epoch because Linux does not apply MONOTONIC's NTP adjustments to
+    /// it; subtracting the MONOTONIC epoch would mix distinct clock domains.
+    raw_epoch: i128,
     /// Host CLOCK_BOOTTIME when the sandbox spawned.
     boot_epoch: i128,
 }
@@ -132,6 +139,9 @@ impl Clocks {
         Self {
             mono_epoch: host_clock(libc::CLOCK_MONOTONIC)
                 .expect("CLOCK_MONOTONIC")
+                .total_ns(),
+            raw_epoch: host_clock(libc::CLOCK_MONOTONIC_RAW)
+                .expect("CLOCK_MONOTONIC_RAW")
                 .total_ns(),
             boot_epoch: host_clock(libc::CLOCK_BOOTTIME)
                 .expect("CLOCK_BOOTTIME")
@@ -152,6 +162,7 @@ impl Clocks {
                 | CLOCK_MONOTONIC
                 | CLOCK_PROCESS_CPUTIME_ID
                 | CLOCK_THREAD_CPUTIME_ID
+                | CLOCK_MONOTONIC_RAW
                 | CLOCK_BOOTTIME
         )
     }
@@ -169,6 +180,9 @@ impl Clocks {
         match clk {
             CLOCK_REALTIME => Ok(host_or_zero(libc::CLOCK_REALTIME)),
             CLOCK_MONOTONIC => Ok(Timespec::from_total_ns(self.uptime_ns())),
+            CLOCK_MONOTONIC_RAW => Ok(Timespec::from_total_ns(
+                host_or_zero(libc::CLOCK_MONOTONIC_RAW).total_ns() - self.raw_epoch,
+            )),
             CLOCK_BOOTTIME => Ok(Timespec::from_total_ns(
                 host_or_zero(libc::CLOCK_BOOTTIME).total_ns() - self.boot_epoch,
             )),

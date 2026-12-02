@@ -25,6 +25,10 @@ path = "src/main.rs"
 name = "syscalls"
 path = "tests/syscalls.rs"
 
+[[test]]
+name = "trace_log"
+path = "tests/trace_log.rs"
+
 [dependencies]
 microvisor-netstack = { path = "crates/microvisor-netstack" }
 microvisor-sentry = { path = "crates/microvisor-sentry" }

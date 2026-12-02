@@ -126,9 +126,33 @@ fn confine(root: &Path) -> io::Result<RawFd> {
     }
 }
 
-/// Trace-style log line, gated like the Sentry's on RUST_LOG.
+/// Optional file destination for gofer log lines, installed by the Sentry's
+/// `set_trace_file` (the CLI's `--trace-log`) before the Gofer process is
+/// forked — the child inherits the handle. Opened `O_APPEND` so lines
+/// interleave safely with the Sentry's own writes to the same file: the
+/// kernel positions every write at the current end of file, so neither side
+/// can overwrite the other's lines.
+static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> =
+    std::sync::OnceLock::new();
+
+/// Route gofer log lines to `path` (append mode; the Sentry's
+/// `set_trace_file` already created/truncated it and calls this in turn).
+pub fn set_log_file(path: &Path) -> io::Result<()> {
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    LOG_FILE
+        .set(std::sync::Mutex::new(file))
+        .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "gofer log file already installed"))
+}
+
+/// Trace-style log line: to the installed log file if there is one,
+/// otherwise to stderr, gated like the Sentry's on RUST_LOG.
 fn log_line(msg: &str) {
-    if std::env::var("RUST_LOG").map(|v| v.contains("trace") || v.contains("debug")).unwrap_or(false) {
+    if let Some(sink) = LOG_FILE.get() {
+        use std::io::Write;
+        let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
+        let line = format!("microvisor-gofer: {msg}\n");
+        let _ = guard.write_all(line.as_bytes());
+    } else if std::env::var("RUST_LOG").map(|v| v.contains("trace") || v.contains("debug")).unwrap_or(false) {
         eprintln!("microvisor-gofer: {msg}");
     }
 }

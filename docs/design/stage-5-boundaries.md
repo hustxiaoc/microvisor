@@ -7,11 +7,13 @@ and the reason. See `security-boundary.md` for the privilege analysis and
 
 ## Time and randomness
 
-- **CLOCK_MONOTONIC/BOOTTIME are rebased to sandbox uptime.** The guest sees
-  its own uptime, not the host's; this is the one clock behavior gVisor also
-  virtualizes. CLOCK_REALTIME passes the wall clock through (gVisor can warp
-  it; we do not). CPU clocks are read from `/proc/<pid>/stat` so they measure
-  the sandboxed task, not the Sentry.
+- **CLOCK_MONOTONIC/MONOTONIC_RAW/BOOTTIME are rebased to sandbox uptime.**
+  Each clock uses its own host epoch, so RAW remains unaffected by the NTP
+  frequency adjustments applied to MONOTONIC. The guest sees its own uptime,
+  not the host's; this is the one clock behavior gVisor also virtualizes.
+  CLOCK_REALTIME passes the wall clock through (gVisor can warp it; we do
+  not). CPU clocks are read from `/proc/<pid>/stat` so they measure the
+  sandboxed task, not the Sentry.
 - **No vDSO.** Every clock read is a trapped syscall. gVisor emulates the
   vDSO for speed; correctness is identical, performance is not the goal.
 - **Stage 12 supersedes the worker-per-sleep implementation.**

@@ -1,7 +1,8 @@
 // Stage 5 fixture: virtual clocks and randomness.
 //
 // Checks the observable contracts of the Sentry-served clocks:
-//  - CLOCK_MONOTONIC is monotonic and rebased to sandbox uptime (small);
+//  - CLOCK_MONOTONIC and CLOCK_MONOTONIC_RAW are monotonic and rebased to
+//    sandbox uptime (small), while RAW remains a distinct Linux clock;
 //  - CLOCK_REALTIME is a plausible wall clock;
 //  - clock_getres reports a positive resolution;
 //  - nanosleep actually waits (measured on the monotonic clock);
@@ -44,6 +45,16 @@ int main(void) {
     if (res.tv_sec == 0 && res.tv_nsec <= 0) return 8;
     if (res.tv_sec < 0) return 8;
     if (clock_getres(CLOCK_REALTIME, NULL) != 0) return 9;
+
+    struct timespec raw_a, raw_b;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &raw_a) != 0) return 23;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &raw_b) != 0) return 24;
+    if (raw_b.tv_sec < raw_a.tv_sec ||
+        (raw_b.tv_sec == raw_a.tv_sec && raw_b.tv_nsec < raw_a.tv_nsec))
+        return 25;
+    if (raw_a.tv_sec < 0 || raw_a.tv_sec > 600) return 26;
+    if (clock_getres(CLOCK_MONOTONIC_RAW, &res) != 0) return 27;
+    if (res.tv_sec == 0 && res.tv_nsec <= 0) return 28;
 
     struct timespec req = {0, 30 * 1000 * 1000}; // 30ms
     if (clock_gettime(CLOCK_MONOTONIC, &a) != 0) return 10;

@@ -327,6 +327,13 @@ The Sentry logs every intercepted syscall at `TRACE` level:
 RUST_LOG=microvisor=trace cargo run -p microvisor-cli -- run /bin/echo hi
 ```
 
+To keep the terminal clean and persist the log, send the trace lines (Sentry
+and Gofer alike) to a file instead — no `RUST_LOG` needed:
+
+```bash
+cargo run -p microvisor-cli -- run --trace-log /tmp/mv.trace /bin/echo hi
+```
+
 Compare against native execution to see exactly which calls are virtualized:
 
 ```bash
