@@ -30,7 +30,8 @@ use microvisor_netstack::{NetStack, TcpRecv};
 use crate::child_mem;
 use crate::fs::{FdEntry, SockKind, SockState, SocketEntry};
 use crate::handlers::Kernel;
-use crate::pollables::{fd_readiness, signalfd_mask_ready};
+use crate::pollables::{PendingPoll, fd_readiness, signalfd_mask_ready};
+use crate::reactor::PendingSyscall;
 use crate::task::Task;
 use crate::seccomp::Response;
 use crate::trace;
@@ -777,7 +778,13 @@ impl Kernel {
     }
 
     /// `poll(fds, nfds, timeout_ms)` — `man 2 poll`.
-    pub(crate) fn sys_poll(&self, t: &Task, fds_ptr: u64, nfds: u64, timeout_ms: i32) -> Response {
+    pub(crate) fn sys_poll(
+        &self,
+        t: std::sync::Arc<Task>,
+        fds_ptr: u64,
+        nfds: u64,
+        timeout_ms: i32,
+    ) -> Result<Response, PendingSyscall> {
         let deadline = if timeout_ms < 0 {
             None
         } else {
@@ -788,7 +795,14 @@ impl Kernel {
 
     /// `ppoll(fds, nfds, timeout_ts, sigmask, sigsetsize)` — `man 2 ppoll`.
     /// The signal mask is ignored (documented: signal delivery is Stage 4).
-    pub(crate) fn sys_ppoll(&self, t: &Task, fds_ptr: u64, nfds: u64, ts_ptr: u64, _sigmask: u64) -> Response {
+    pub(crate) fn sys_ppoll(
+        &self,
+        t: std::sync::Arc<Task>,
+        fds_ptr: u64,
+        nfds: u64,
+        ts_ptr: u64,
+        _sigmask: u64,
+    ) -> Result<Response, PendingSyscall> {
         let deadline = if ts_ptr == 0 {
             None
         } else {
@@ -796,12 +810,12 @@ impl Kernel {
                 Ok(b) => {
                     let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
                     let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
-                    if sec < 0 || nsec < 0 {
-                        return Response::ReturnErrno(errno::EINVAL);
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        return Ok(Response::ReturnErrno(errno::EINVAL));
                     }
                     Some(Instant::now() + Duration::new(sec as u64, nsec as u32))
                 }
-                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+                Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
             }
         };
         self.poll_common(t, fds_ptr, nfds, deadline)
@@ -810,25 +824,106 @@ impl Kernel {
     /// The shared poll implementation: snapshot readiness, and if nothing is
     /// ready, sleep on the union of interesting host fds (netstack packet fd
     /// + stdio) bounded by the deadline, then re-check.
-    fn poll_common(&self, t: &Task, fds_ptr: u64, nfds: u64, deadline: Option<Instant>) -> Response {
+    fn poll_common(
+        &self,
+        t: std::sync::Arc<Task>,
+        fds_ptr: u64,
+        nfds: u64,
+        deadline: Option<Instant>,
+    ) -> Result<Response, PendingSyscall> {
         if nfds > 1024 {
-            return Response::ReturnErrno(errno::EINVAL);
+            return Ok(Response::ReturnErrno(errno::EINVAL));
         }
         let bytes = match child_mem::read(t.mem_pid(), fds_ptr, nfds * 8) {
             Ok(b) => b,
-            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
         };
         let mut fds = socket::parse_pollfds(&bytes);
-        match self.poll_fds(t, &mut fds, deadline) {
-            Ok(ready) => {
+        match self.poll_fds_snapshot(&t, &mut fds) {
+            Ok(ready) if ready > 0 || timeout_zero(&deadline) => {
                 let out = socket::serialize_pollfds(&fds);
-                match child_mem::write(t.mem_pid(), fds_ptr, &out) {
+                Ok(match child_mem::write(t.mem_pid(), fds_ptr, &out) {
                     Ok(()) => Response::ReturnValue(ready as i64),
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
+                })
+            }
+            Ok(_) => Err(PendingSyscall::Poll(PendingPoll {
+                task: t,
+                fds_ptr,
+                fds,
+                deadline,
+            })),
+            Err(response) => Ok(response),
+        }
+    }
+
+    /// Compute one nonblocking readiness snapshot for a pollfd vector.
+    ///
+    /// Host-backed descriptors use a zero-time native `poll(2)`; all virtual
+    /// descriptors use [`fd_readiness`]. This method never sleeps and is
+    /// therefore safe for both a syscall worker's initial check and the
+    /// pending-syscall reactor's repeated checks.
+    pub(crate) fn poll_fds_snapshot(
+        &self,
+        t: &Task,
+        fds: &mut [socket::PollFd],
+    ) -> Result<usize, Response> {
+        let mut host_waits: Vec<libc::pollfd> = Vec::new();
+        {
+            let fs = t.proc_.files.lock().unwrap();
+            let mut net = self.net.lock().unwrap();
+            for f in &mut *fds {
+                f.revents = 0;
+                if f.fd < 0 {
+                    continue;
+                }
+                if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) = fs.get(f.fd) {
+                    host_waits.push(libc::pollfd {
+                        fd: *host_fd,
+                        events: f.events as libc::c_short,
+                        revents: 0,
+                    });
+                    continue;
+                }
+                if let Some(FdEntry::SignalFd(state)) = fs.get(f.fd) {
+                    let mask = state.lock().unwrap().mask;
+                    f.revents = fd_readiness(&fs, &mut net, f.fd, f.events as u32) as i16;
+                    if signalfd_mask_ready(t, mask) {
+                        f.revents |= POLLIN;
+                    }
+                    continue;
+                }
+                f.revents = fd_readiness(&fs, &mut net, f.fd, f.events as u32) as i16;
+            }
+            if let Some(ns) = net.as_mut() {
+                host_waits.push(libc::pollfd {
+                    fd: ns.raw_fd(),
+                    events: POLLIN as libc::c_short,
+                    revents: 0,
+                });
+            }
+        }
+        if !host_waits.is_empty() {
+            // SAFETY: `host_waits` is a valid mutable pollfd array and the
+            // zero timeout prevents this readiness snapshot from blocking.
+            let result =
+                unsafe { libc::poll(host_waits.as_mut_ptr(), host_waits.len() as libc::nfds_t, 0) };
+            if result < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(Response::ReturnErrno(errno_of(&error)));
                 }
             }
-            Err(resp) => resp,
+            let fs = t.proc_.files.lock().unwrap();
+            for f in &mut *fds {
+                if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) = fs.get(f.fd)
+                    && let Some(wait) = host_waits.iter().find(|wait| wait.fd == *host_fd)
+                {
+                    f.revents = wait.revents & (f.events | POLLERR | POLLHUP | POLLNVAL);
+                }
+            }
         }
+        Ok(fds.iter().filter(|fd| fd.revents != 0).count())
     }
 
     /// The readiness loop, operating on an in-Sentry pollfd vector so both

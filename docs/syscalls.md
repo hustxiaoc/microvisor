@@ -14,6 +14,13 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 14 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `poll`, `ppoll` | 7, 271 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; virtual pipes and inherited host fds verified; `ppoll` temporary signal mask ignored. |
+| `epoll_wait`, `epoll_pwait` | 232, 281 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; level, approximate edge, and one-shot bookkeeping retained; `epoll_pwait` temporary signal mask ignored. |
+
 ## Stage 13 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |

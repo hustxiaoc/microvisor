@@ -26,9 +26,108 @@ use crate::fs::{
     SignalFdState, TimerFdState, PIPE_CAPACITY,
 };
 use crate::handlers::{errno_of, Kernel};
+use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
+
+/// Deferred state for `poll(2)` and `ppoll(2)`.
+///
+/// The pollfd array is copied from the guest during dispatch so the reactor
+/// never depends on the caller mutating it while blocked. Completion writes
+/// only the `revents` fields back, matching Linux's syscall contract.
+pub struct PendingPoll {
+    pub(crate) task: Arc<Task>,
+    pub(crate) fds_ptr: u64,
+    pub(crate) fds: Vec<microvisor_abi::socket::PollFd>,
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl PendingPoll {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check fd readiness, timeout, and signal interruption once.
+    ///
+    /// `None` leaves the seccomp notification parked. A returned response is
+    /// signal-wrapped and ready for the reactor to send exactly once.
+    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+        let mut fds = self.fds.clone();
+        match kernel.poll_fds_snapshot(&self.task, &mut fds) {
+            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response)),
+            Ok(ready) if ready > 0 => {
+                let bytes = microvisor_abi::socket::serialize_pollfds(&fds);
+                let response = match child_mem::write(self.task.mem_pid(), self.fds_ptr, &bytes) {
+                    Ok(()) => Response::ReturnValue(ready as i64),
+                    Err(error) => Response::ReturnErrno(errno_of(&error)),
+                };
+                Some(crate::signal::deliver_on_answer(&self.task, response))
+            }
+            Ok(_) if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)),
+            ),
+            Ok(_) if deadline_expired(self.deadline) => {
+                let bytes = microvisor_abi::socket::serialize_pollfds(&fds);
+                let response = match child_mem::write(self.task.mem_pid(), self.fds_ptr, &bytes) {
+                    Ok(()) => Response::ReturnValue(0),
+                    Err(error) => Response::ReturnErrno(errno_of(&error)),
+                };
+                Some(crate::signal::deliver_on_answer(&self.task, response))
+            }
+            Ok(_) => None,
+        }
+    }
+}
+
+/// Deferred state for `epoll_wait(2)` and `epoll_pwait(2)`.
+///
+/// The epoll interest set remains in the process fd table. The continuation
+/// stores only the output buffer, result cap, and deadline needed to repeat
+/// nonblocking readiness snapshots in the reactor.
+pub struct PendingEpollWait {
+    task: Arc<Task>,
+    epfd: i32,
+    events_ptr: u64,
+    maxevents: u64,
+    deadline: Option<Instant>,
+}
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+impl PendingEpollWait {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check epoll readiness, timeout, and signal interruption once.
+    ///
+    /// Readiness wins over a concurrently pending signal, as it does in the
+    /// poll-family path. `None` keeps the notification parked.
+    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+        match epoll_snapshot(
+            kernel,
+            &self.task,
+            self.epfd,
+            self.events_ptr,
+            self.maxevents,
+        ) {
+            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response)),
+            Ok(Some(response)) => Some(crate::signal::deliver_on_answer(&self.task, response)),
+            Ok(None) if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)),
+            ),
+            Ok(None) if deadline_expired(self.deadline) => Some(
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnValue(0)),
+            ),
+            Ok(None) => None,
+        }
+    }
+}
 
 /// How long a blocking read/write on a not-ready Sentry-side fd sleeps
 /// between readiness rechecks.
@@ -1062,183 +1161,145 @@ pub fn sys_epoll_ctl(k: &Kernel, t: &Task, epfd: u64, op: i32, fd: u64, event_pt
 /// interests arm once and sleep until MOD. Error bits are always delivered.
 pub fn sys_epoll_wait(
     k: &Kernel,
-    t: &Task,
+    t: Arc<Task>,
     epfd: u64,
     events_ptr: u64,
     maxevents: u64,
     timeout_ms: i32,
-) -> Response {
+) -> Result<Response, PendingSyscall> {
     let epfd = epfd as u32 as i32;
     if maxevents == 0 || maxevents > 1024 {
-        return Response::ReturnErrno(errno::EINVAL);
+        return Ok(Response::ReturnErrno(errno::EINVAL));
     }
     let deadline = if timeout_ms < 0 {
         None
     } else {
         Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
     };
+    match epoll_snapshot(k, &t, epfd, events_ptr, maxevents) {
+        Err(response) => Ok(response),
+        Ok(Some(response)) => Ok(response),
+        Ok(None) if timeout_ms == 0 => Ok(Response::ReturnValue(0)),
+        Ok(None) => Err(PendingSyscall::EpollWait(PendingEpollWait {
+            task: t,
+            epfd,
+            events_ptr,
+            maxevents,
+            deadline,
+        })),
+    }
+}
 
-    loop {
-        let ready: Vec<EpollEvent> = {
-            let files = t.proc_.files.lock().unwrap();
-            let Some(FdEntry::EpollFd(state)) = files.get(epfd) else {
-                return Response::ReturnErrno(if files.contains(epfd) { errno::EINVAL } else { errno::EBADF });
-            };
-            let mut ep = state.lock().unwrap();
-            let mut net = k.net.lock().unwrap();
-            let mut out = Vec::new();
-            let fds: Vec<i32> = ep.interests.keys().copied().collect();
-            let mut host_ready = Vec::new();
-            let mut host_waits = Vec::new();
-            for &fd in &fds {
-                let Some(interest) = ep.interests.get(&fd) else {
-                    continue;
-                };
-                if !interest.armed {
-                    continue;
-                }
-                if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) = files.get(fd) {
-                    host_ready.push(fd);
-                    host_waits.push(libc::pollfd {
-                        fd: *host_fd,
-                        events: (interest.events & !(EPOLLET | EPOLLONESHOT)) as libc::c_short,
-                        revents: 0,
-                    });
-                }
-            }
-            if !host_waits.is_empty() {
-                // A zero-time native poll is the readiness snapshot for
-                // inherited host descriptors. Waiting here would hold the
-                // process fd table and epoll state locks across a blocking
-                // host call, so the sleep phase below performs that duty.
-                //
-                // SAFETY: `host_waits` owns a valid contiguous pollfd array,
-                // and `poll` may update only its `revents` fields.
-                unsafe {
-                    libc::poll(
-                        host_waits.as_mut_ptr(),
-                        host_waits.len() as libc::nfds_t,
-                        0,
-                    );
-                }
-            }
-            for fd in fds {
-                let Some(interest) = ep.interests.get_mut(&fd) else {
-                    continue;
-                };
-                if !interest.armed {
-                    continue; // ONESHOT spent
-                }
-                let events = interest.events;
-                let mut revents =
-                    fd_readiness(&files, &mut net, fd, events & !(EPOLLET | EPOLLONESHOT));
-                if let Some(index) = host_ready.iter().position(|candidate| *candidate == fd) {
-                    let requested = events as libc::c_short;
-                    revents |= (host_waits[index].revents
-                        & (requested
-                            | POLLERR as libc::c_short
-                            | POLLHUP as libc::c_short
-                            | POLLNVAL as libc::c_short)) as u32;
-                }
-                if let Some(FdEntry::SignalFd(state)) = files.get(fd)
-                    && signalfd_mask_ready(t, state.lock().unwrap().mask)
-                {
-                    revents |= POLLIN;
-                }
-                // EPOLLERR/EPOLLHUP ride along even when not requested.
-                let always = revents & (POLLERR | POLLHUP);
-                let edge = events & EPOLLET != 0;
-                let report = if edge {
-                    revents & !interest.last_ready // transitions only
-                } else {
-                    revents
-                };
-                interest.last_ready = revents;
-                let delivered = report | always;
-                if delivered == 0 {
-                    continue;
-                }
-                if events & EPOLLONESHOT != 0 {
-                    interest.armed = false;
-                }
-                out.push(EpollEvent {
-                    events: delivered,
-                    data: interest.data,
-                });
-                if out.len() as u64 >= maxevents {
-                    break;
-                }
-            }
-            out
+/// Compute one nonblocking `epoll_wait(2)` readiness snapshot.
+///
+/// `Ok(None)` means no interest is ready. The function updates edge-trigger
+/// and one-shot bookkeeping exactly once for this snapshot and never sleeps,
+/// so workers and the pending-syscall reactor can call it safely.
+fn epoll_snapshot(
+    k: &Kernel,
+    t: &Task,
+    epfd: i32,
+    events_ptr: u64,
+    maxevents: u64,
+) -> Result<Option<Response>, Response> {
+    let ready: Vec<EpollEvent> = {
+        let files = t.proc_.files.lock().unwrap();
+        let Some(FdEntry::EpollFd(state)) = files.get(epfd) else {
+            return Err(Response::ReturnErrno(if files.contains(epfd) {
+                errno::EINVAL
+            } else {
+                errno::EBADF
+            }));
         };
-
-        if !ready.is_empty() {
-            let mut bytes = Vec::with_capacity(ready.len() * 12);
-            for e in &ready {
-                bytes.extend_from_slice(&e.to_bytes());
-            }
-            return match child_mem::write(t.mem_pid(), events_ptr, &bytes) {
-                Ok(()) => Response::ReturnValue(ready.len() as i64),
-                Err(e) => Response::ReturnErrno(errno_of(&e)),
+        let mut ep = state.lock().unwrap();
+        let mut net = k.net.lock().unwrap();
+        let mut out = Vec::new();
+        let fds: Vec<i32> = ep.interests.keys().copied().collect();
+        let mut host_ready = Vec::new();
+        let mut host_waits = Vec::new();
+        for &fd in &fds {
+            let Some(interest) = ep.interests.get(&fd) else {
+                continue;
             };
-        }
-
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Response::ReturnValue(0);
-        }
-        let timeout = match deadline {
-            Some(d) => {
-                let now = Instant::now();
-                if now >= d {
-                    0
-                } else {
-                    d.duration_since(now).min(Duration::from_millis(100)).as_millis() as i32
-                }
+            if !interest.armed {
+                continue;
             }
-            None => 100,
-        };
-        // Wait on what can change readiness: registered stdio fds and the
-        // netstack packet fd (mirrors poll_common's host wait set).
-        let mut host_waits: Vec<libc::pollfd> = {
-            let files = t.proc_.files.lock().unwrap();
-            let mut net = k.net.lock().unwrap();
-            let mut waits = Vec::new();
-            if let Some(FdEntry::EpollFd(state)) = files.get(epfd) {
-                let ep = state.lock().unwrap();
-                for (&fd, interest) in &ep.interests {
-                    if interest.armed
-                        && let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) =
-                            files.get(fd)
-                    {
-                        waits.push(libc::pollfd {
-                            fd: *host_fd,
-                            events: (interest.events & !(EPOLLET | EPOLLONESHOT))
-                                as libc::c_short,
-                            revents: 0,
-                        });
-                    }
-                }
-            }
-            if let Some(ns) = net.as_mut() {
-                waits.push(libc::pollfd {
-                    fd: ns.raw_fd(),
-                    events: POLLIN as libc::c_short,
+            if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) = files.get(fd) {
+                host_ready.push(fd);
+                host_waits.push(libc::pollfd {
+                    fd: *host_fd,
+                    events: (interest.events & !(EPOLLET | EPOLLONESHOT)) as libc::c_short,
                     revents: 0,
                 });
             }
-            waits
-        };
-        if !host_waits.is_empty() {
-            // SAFETY: host_waits is a valid pollfd array for the call.
-            let n = unsafe { libc::poll(host_waits.as_mut_ptr(), host_waits.len() as libc::nfds_t, timeout) };
-            if n < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::Interrupted {
-                    return Response::ReturnErrno(errno_of(&e));
-                }
-            }
-        } else {
-            std::thread::sleep(Duration::from_millis(timeout as u64));
         }
+        if !host_waits.is_empty() {
+            // SAFETY: `host_waits` owns a valid contiguous pollfd array, and
+            // the zero timeout makes this a nonblocking readiness snapshot.
+            unsafe {
+                libc::poll(
+                    host_waits.as_mut_ptr(),
+                    host_waits.len() as libc::nfds_t,
+                    0,
+                );
+            }
+        }
+        for fd in fds {
+            let Some(interest) = ep.interests.get_mut(&fd) else {
+                continue;
+            };
+            if !interest.armed {
+                continue;
+            }
+            let events = interest.events;
+            let mut revents =
+                fd_readiness(&files, &mut net, fd, events & !(EPOLLET | EPOLLONESHOT));
+            if let Some(index) = host_ready.iter().position(|candidate| *candidate == fd) {
+                let requested = events as libc::c_short;
+                revents |= (host_waits[index].revents
+                    & (requested
+                        | POLLERR as libc::c_short
+                        | POLLHUP as libc::c_short
+                        | POLLNVAL as libc::c_short)) as u32;
+            }
+            if let Some(FdEntry::SignalFd(state)) = files.get(fd)
+                && signalfd_mask_ready(t, state.lock().unwrap().mask)
+            {
+                revents |= POLLIN;
+            }
+            let always = revents & (POLLERR | POLLHUP);
+            let report = if events & EPOLLET != 0 {
+                revents & !interest.last_ready
+            } else {
+                revents
+            };
+            interest.last_ready = revents;
+            let delivered = report | always;
+            if delivered == 0 {
+                continue;
+            }
+            if events & EPOLLONESHOT != 0 {
+                interest.armed = false;
+            }
+            out.push(EpollEvent {
+                events: delivered,
+                data: interest.data,
+            });
+            if out.len() as u64 >= maxevents {
+                break;
+            }
+        }
+        out
+    };
+    if ready.is_empty() {
+        return Ok(None);
     }
+    let mut bytes = Vec::with_capacity(ready.len() * 12);
+    for event in &ready {
+        bytes.extend_from_slice(&event.to_bytes());
+    }
+    Ok(Some(match child_mem::write(t.mem_pid(), events_ptr, &bytes) {
+        Ok(()) => Response::ReturnValue(ready.len() as i64),
+        Err(error) => Response::ReturnErrno(errno_of(&error)),
+    }))
 }

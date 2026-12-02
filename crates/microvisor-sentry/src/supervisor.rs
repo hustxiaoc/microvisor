@@ -565,7 +565,8 @@ impl Sandbox {
         // Serializes poll+RECV across workers; see the module docs.
         let recv_lock = Arc::new(std::sync::Mutex::new(()));
         let finished = Arc::new(AtomicUsize::new(0));
-        let reactor = crate::reactor::Reactor::start(self.notify.raw());
+        let reactor =
+            crate::reactor::Reactor::start(self.notify.raw(), Arc::clone(&self.kernel));
         let reactor_handle = reactor.handle();
 
         let mut workers = Vec::with_capacity(worker_count);

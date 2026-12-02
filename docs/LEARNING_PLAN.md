@@ -510,7 +510,7 @@ longer exhaust the maximum eight-worker pool; an unrelated trapped
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-13-large-address-spaces.md`](stages/stage-13-large-address-spaces.md).
-> The commit link is added after this stage is committed.
+> ([commit `2d2e5a7`](https://github.com/hustxiaoc/microvisor/commit/2d2e5a7))
 
 Support modern language runtimes whose startup reserves large sparse virtual
 address regions and later enables executable permissions for JIT code.
@@ -535,6 +535,39 @@ and prints `node-v8-ok` under full supervision.
 - `man 2 mmap`, `man 2 mprotect`, `man 2 munmap`
 - V8 virtual memory and pointer compression documentation
 - gVisor: `pkg/sentry/mm/`, `pkg/sentry/platform/`
+
+---
+
+## Stage 14 — I/O Pending-Syscall Reactor
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-14-io-pending-reactor.md`](stages/stage-14-io-pending-reactor.md).
+> The commit link is added after this stage is committed.
+
+Park poll-family readiness waits without occupying syscall workers, extending
+the explicit Stage 12 reactor without introducing an async runtime.
+
+**Concepts learned**
+- Linux file wait queues and gVisor waiter registration.
+- Readiness snapshots versus scheduling the retry.
+- Retaining guest output pointers safely while seccomp blocks the task.
+- Preserving epoll edge-trigger and one-shot state across deferred snapshots.
+
+**Implementation tasks**
+- [x] Add typed `PendingPoll` and `PendingEpollWait` continuations.
+- [x] Split poll and epoll handlers into nonblocking readiness snapshots.
+- [x] Migrate `poll`, `ppoll`, `epoll_wait`, and `epoll_pwait`.
+- [x] Preserve timeout, `EINTR`, pollfd output, edge, and one-shot behavior.
+- [x] Add a mixed poll/epoll worker-starvation and wakeup regression.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — sixteen concurrent virtual-pipe
+readiness waits no longer exhaust the eight-worker pool; an unrelated trapped
+clock syscall completes before the pipes are made readable.
+
+**Study material**
+- `man 2 poll`, `man 2 epoll_wait`, `man 7 epoll`
+- Linux `fs/select.c`, `fs/eventpoll.c`
+- gVisor: `pkg/waiter/`, `pkg/sentry/syscalls/linux/sys_poll.go`
 
 ---
 

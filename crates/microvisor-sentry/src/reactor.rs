@@ -12,9 +12,11 @@
 //! sends a response. This module therefore owns pending notification IDs on
 //! one ordinary OS thread. Workers register typed [`PendingSyscall`] values
 //! and immediately return to the notification pool; the reactor checks
-//! deadlines and virtual signals, then sends the final seccomp response.
+//! deadlines, fd readiness, and virtual signals, then sends the final seccomp
+//! response.
 //! This is not an async runtime: there are no futures, executors, or hidden
-//! blocking pools. The first supported operation is the sleep family.
+//! blocking pools. Stage 12 introduced sleeps; Stage 14 adds `poll(2)` and
+//! `epoll_wait(2)` continuations.
 
 use std::io;
 use std::os::fd::RawFd;
@@ -23,6 +25,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::seccomp;
+use crate::handlers::Kernel;
+use crate::pollables::{PendingEpollWait, PendingPoll};
 use crate::time::PendingSleep;
 use crate::trace;
 
@@ -42,6 +46,10 @@ pub const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(2);
 pub enum PendingSyscall {
     /// A `nanosleep(2)` or `clock_nanosleep(2)` deadline.
     Sleep(PendingSleep),
+    /// A `poll(2)` or `ppoll(2)` readiness wait.
+    Poll(PendingPoll),
+    /// An `epoll_wait(2)` or `epoll_pwait(2)` readiness wait.
+    EpollWait(PendingEpollWait),
 }
 
 impl PendingSyscall {
@@ -49,14 +57,18 @@ impl PendingSyscall {
     pub fn tid(&self) -> i32 {
         match self {
             Self::Sleep(sleep) => sleep.tid(),
+            Self::Poll(poll) => poll.tid(),
+            Self::EpollWait(epoll) => epoll.tid(),
         }
     }
 
     /// Poll one operation and return its final, signal-wrapped response when
     /// its deadline or interruption condition has fired.
-    fn poll(&self) -> Option<seccomp::Response> {
+    fn poll(&self, kernel: &Kernel) -> Option<seccomp::Response> {
         match self {
             Self::Sleep(sleep) => sleep.poll(),
+            Self::Poll(poll) => poll.poll(kernel),
+            Self::EpollWait(epoll) => epoll.poll(kernel),
         }
     }
 }
@@ -124,9 +136,9 @@ pub struct Reactor {
 
 impl Reactor {
     /// Start one reactor for a sandbox's seccomp listener.
-    pub fn start(notify_raw: RawFd) -> Self {
+    pub fn start(notify_raw: RawFd, kernel: std::sync::Arc<Kernel>) -> Self {
         let (sender, receiver) = mpsc::channel();
-        let thread = std::thread::spawn(move || reactor_loop(notify_raw, receiver));
+        let thread = std::thread::spawn(move || reactor_loop(notify_raw, receiver, kernel));
         Self {
             handle: ReactorHandle { sender },
             thread: Some(thread),
@@ -155,7 +167,7 @@ struct Entry {
     syscall: PendingSyscall,
 }
 
-fn reactor_loop(notify_raw: RawFd, receiver: Receiver<Command>) {
+fn reactor_loop(notify_raw: RawFd, receiver: Receiver<Command>, kernel: std::sync::Arc<Kernel>) {
     trace!("pending-syscall reactor started");
     let mut pending: Vec<Entry> = Vec::new();
     loop {
@@ -179,7 +191,7 @@ fn reactor_loop(notify_raw: RawFd, receiver: Receiver<Command>) {
                 pending.swap_remove(index);
                 continue;
             }
-            let Some(response) = entry.syscall.poll() else {
+            let Some(response) = entry.syscall.poll(&kernel) else {
                 index += 1;
                 continue;
             };

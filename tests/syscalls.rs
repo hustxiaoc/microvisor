@@ -794,6 +794,18 @@ fn stage12_pending_sleep_reactor_prevents_worker_starvation() {
     assert!(out.contains("reactor ok"), "unexpected stdout: {out}");
 }
 
+/// Stage 14: more concurrent poll/epoll waits than the worker-pool maximum
+/// must not prevent an unrelated trapped syscall or pipe wakeups.
+#[test]
+fn stage14_io_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("io_pending_reactor") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(native, ("io reactor ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
 /// Stage 5: ioctl per-fd dispatch — the vetted terminal group continues to
 /// a real pty (isatty, TIOCGWINSZ, termios), pipes answer FIONREAD, regular
 /// files answer FIONREAD = size − position, and unknown requests get ENOTTY.

@@ -182,6 +182,34 @@ impl Kernel {
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
+        // Stage 14: readiness waits take one immediate snapshot, then retain
+        // only their continuation state in the reactor. The guest task stays
+        // blocked on its seccomp notification while the syscall worker is
+        // free to dispatch unrelated work.
+        if matches!(nr, SYS_POLL | SYS_PPOLL) {
+            let result = if nr == SYS_POLL {
+                self.sys_poll(std::sync::Arc::clone(&t), a[0], a[1], a[2] as i32)
+            } else {
+                self.sys_ppoll(std::sync::Arc::clone(&t), a[0], a[1], a[2], a[3])
+            };
+            return match result {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if matches!(nr, SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT) {
+            return match pollables::sys_epoll_wait(
+                self,
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                a[3] as i32,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
         let response = match nr {
             // -- Virtualized: I/O -------------------------------------------
             SYS_READ => self.sys_read(&t, a[0], a[1], a[2]),
@@ -320,8 +348,6 @@ impl Kernel {
             SYS_GETPEERNAME => self.sys_getsockname(&t, a[0], a[1], a[2], true),
             SYS_SETSOCKOPT => self.sys_setsockopt(&t, a[0], a[1], a[2], a[3], a[4]),
             SYS_GETSOCKOPT => self.sys_getsockopt(&t, a[0], a[1], a[2], a[3], a[4]),
-            SYS_POLL => self.sys_poll(&t, a[0], a[1], a[2] as i32),
-            SYS_PPOLL => self.sys_ppoll(&t, a[0], a[1], a[2], a[3]),
 
             // -- Virtualized: memory (Stage 1) -------------------------------
             SYS_BRK => self.sys_brk(&t, a[0]),
@@ -383,10 +409,6 @@ impl Kernel {
             SYS_SIGNALFD4 => pollables::sys_signalfd4(&t, a[0], a[1], a[2], a[3] as i32),
             SYS_EPOLL_CREATE1 => pollables::sys_epoll_create1(self, &t, a[0] as i32),
             SYS_EPOLL_CTL => pollables::sys_epoll_ctl(self, &t, a[0], a[1] as i32, a[2], a[3]),
-            SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
-                pollables::sys_epoll_wait(self, &t, a[0], a[1], a[2], a[3] as i32)
-            }
-
             // -- Virtualized: cwd and misc process state ---------------------
             SYS_CHDIR => pollables::sys_chdir(self, &t, a[0]),
             SYS_FCHDIR => pollables::sys_fchdir(self, &t, a[0]),
