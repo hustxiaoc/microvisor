@@ -22,17 +22,23 @@
 //!
 //! ## Known limitations (documented, accepted for Stage 2)
 //!
-//! - The Gofer process itself is not further sandboxed (gVisor runs its
-//!   gofer in a stripped mount namespace created by the privileged `runsc`;
-//!   unprivileged Microvisor cannot chroot). Its attack surface is this file.
+//! - ~~The Gofer process itself is not further sandboxed~~ **Stage 10**: the
+//!   Gofer now restricts itself with Landlock (`crate::landlock`) — the
+//!   kernel enforces rootfs confinement even against a compromised Gofer.
+//!   gVisor strips its gofer's mount namespace via the privileged `runsc`;
+//!   Landlock is the rootless equivalent.
 //! - One outstanding request at a time; the Sentry serializes transactions.
 //! - `Rreaddir`/`Rgetattr` pass host ABI structures through verbatim (see
 //!   `microvisor_abi::p9` for the rationale).
+
+pub mod landlock;
+pub mod sandbox;
 
 use std::collections::HashMap;
 use std::io;
 use std::os::unix::io::RawFd;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use microvisor_abi::p9::{
     self, MSIZE, Qid, RMessage, TMessage, VERSION, decode_t, encode_r,
@@ -71,28 +77,123 @@ struct FidEntry {
     path: String,
 }
 
-/// Serve 9P on `sock` until EOF (the Sentry closed its end / died), confined
-/// to `root`. Runs in the dedicated Gofer process; never returns to the
-/// caller's control flow (the caller `_exit`s afterwards).
-pub fn serve(sock: RawFd, root: &Path) -> io::Result<()> {
-    // Open the root once; every confined operation starts from this fd.
-    let root_fd = {
-        use std::os::unix::ffi::OsStrExt;
+/// Confine the Gofer process to `root`, returning the root fd the 9P layer
+/// resolves against. Tries Landlock first (kernel LSM), then the
+/// user+mount namespace pivot_root; both failing is not fatal — the 9P
+/// `RESOLVE_IN_ROOT` confinement remains the primary layer either way
+/// (documented in `docs/design/security-boundary.md`).
+fn confine(root: &Path) -> io::Result<RawFd> {
+    use std::os::unix::ffi::OsStrExt;
+    // Capture the real ids before any namespace work (see the uid
+    // translation helpers above).
+    REAL_UID.store(unsafe { libc::getuid() }, Ordering::Relaxed);
+    REAL_GID.store(unsafe { libc::getgid() }, Ordering::Relaxed);
+    let open_root = || -> io::Result<RawFd> {
         let c = std::ffi::CString::new(root.as_os_str().as_bytes())
             .map_err(|_| io::Error::other("root path contains NUL"))?;
         // SAFETY: `c` is a valid C string; O_PATH|O_DIRECTORY gives a
         // capability-style handle we can resolve against but not read.
-        let fd = unsafe {
-            libc::open(
-                c.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        fd
+        Ok(fd)
     };
+
+    let plain = open_root()?;
+    match landlock::restrict_to_root(plain) {
+        Ok(true) => {
+            log_line("Landlock active (rootfs-confined by the kernel LSM)");
+            return Ok(plain);
+        }
+        Ok(false) => {}
+        Err(e) => log_line(&format!("Landlock failed ({e}); trying namespace pivot")),
+    }
+    match sandbox::pivot_into(root) {
+        Ok(fd) => {
+            // SAFETY: the plain fd is superseded by the namespace root.
+            unsafe { libc::close(plain) };
+            NAMESPACED.store(true, Ordering::Relaxed);
+            log_line("namespace-confined (user+mount ns, pivot_root)");
+            Ok(fd)
+        }
+        Err(e) => {
+            log_line(&format!(
+                "namespace pivot failed ({e}); relying on 9P confinement only"
+            ));
+            Ok(plain)
+        }
+    }
+}
+
+/// Trace-style log line, gated like the Sentry's on RUST_LOG.
+fn log_line(msg: &str) {
+    if std::env::var("RUST_LOG").map(|v| v.contains("trace") || v.contains("debug")).unwrap_or(false) {
+        eprintln!("microvisor-gofer: {msg}");
+    }
+}
+
+/// The Gofer's real ids, captured before any namespace setup, and whether
+/// the namespace pivot is active. Inside the user namespace only uid 0 is
+/// mapped (to the real uid outside), so chown/stat uids are translated at
+/// the 9P boundary: the guest sees its own files as its own, host-root
+/// files as root — and chown to anything but the real ids is EPERM, exactly
+/// like an unprivileged native process.
+static REAL_UID: AtomicU32 = AtomicU32::new(0);
+static REAL_GID: AtomicU32 = AtomicU32::new(0);
+static NAMESPACED: AtomicBool = AtomicBool::new(false);
+
+/// Translate a chown target uid/gid for the namespace: the real id becomes
+/// 0 (ns root, which IS the real id outside); anything else is EPERM.
+fn chown_target(id: u32, real: u32) -> io::Result<u32> {
+    if !NAMESPACED.load(Ordering::Relaxed) {
+        return Ok(id);
+    }
+    if id == u32::MAX {
+        return Ok(id); // -1: leave unchanged
+    }
+    if id == real {
+        return Ok(0);
+    }
+    Err(io::Error::from_raw_os_error(libc::EPERM))
+}
+
+/// Translate a stat uid/gid for the guest: ns root (0) is the real id,
+/// the overflow uid (65534, unmapped host ids) is root (0).
+fn stat_id(id: u32, real: u32) -> u32 {
+    if !NAMESPACED.load(Ordering::Relaxed) {
+        return id;
+    }
+    match id {
+        0 => real,
+        65534 => 0,
+        other => other,
+    }
+}
+
+/// Rewrite st_uid/st_gid in a raw 144-byte x86_64 `struct stat` for the
+/// guest's view (see [`stat_id`]).
+fn translate_stat(stat: &mut [u8]) {
+    if !NAMESPACED.load(Ordering::Relaxed) || stat.len() < 36 {
+        return;
+    }
+    let uid = u32::from_le_bytes(stat[28..32].try_into().unwrap());
+    let gid = u32::from_le_bytes(stat[32..36].try_into().unwrap());
+    let real_uid = REAL_UID.load(Ordering::Relaxed);
+    let real_gid = REAL_GID.load(Ordering::Relaxed);
+    stat[28..32].copy_from_slice(&stat_id(uid, real_uid).to_le_bytes());
+    stat[32..36].copy_from_slice(&stat_id(gid, real_gid).to_le_bytes());
+}
+
+/// Serve 9P on `sock` until EOF (the Sentry closed its end / died), confined
+/// to `root`. Runs in the dedicated Gofer process; never returns to the
+/// caller's control flow (the caller `_exit`s afterwards).
+pub fn serve(sock: RawFd, root: &Path) -> io::Result<()> {
+    // Stage 10: confine the Gofer itself before serving. Preference order:
+    // 1. Landlock (kernel LSM — cheapest, but not compiled everywhere);
+    // 2. user+mount namespace pivot_root (rootless, widely available);
+    // 3. plain 9P confinement only (logged, documented).
+    let root_fd = confine(root)?;
 
     let mut fids: HashMap<u32, FidEntry> = HashMap::new();
     loop {
@@ -245,17 +346,18 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
                 let f = open_confined(root_fd, &path, flags, 0)?;
                 fstat_of(&f)?
             };
-            // Pass the raw x86_64 struct stat through (see p9 module docs).
+            // Pass the raw x86_64 struct stat through (see p9 module docs),
+            // with uids translated for the namespace (see translate_stat).
             // SAFETY: reading `size_of::<stat>` bytes of a valid stat.
-            let bytes = unsafe {
+            let mut bytes = unsafe {
                 std::slice::from_raw_parts(
                     &stat as *const libc::stat as *const u8,
                     size_of::<libc::stat>(),
                 )
-            };
-            Ok(RMessage::Getattr {
-                stat: bytes.to_vec(),
-            })
+            }
+            .to_vec();
+            translate_stat(&mut bytes);
+            Ok(RMessage::Getattr { stat: bytes })
         }
 
         TMessage::Readdir { fid, offset, count } => {
@@ -376,8 +478,16 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
                 return Err(io::Error::last_os_error());
             }
             if mask & (microvisor_abi::p9::SETATTR_UID | microvisor_abi::p9::SETATTR_GID) != 0 {
-                let uid = if mask & microvisor_abi::p9::SETATTR_UID != 0 { uid } else { u32::MAX };
-                let gid = if mask & microvisor_abi::p9::SETATTR_GID != 0 { gid } else { u32::MAX };
+                let uid = if mask & microvisor_abi::p9::SETATTR_UID != 0 {
+                    chown_target(uid, REAL_UID.load(Ordering::Relaxed))?
+                } else {
+                    u32::MAX
+                };
+                let gid = if mask & microvisor_abi::p9::SETATTR_GID != 0 {
+                    chown_target(gid, REAL_GID.load(Ordering::Relaxed))?
+                } else {
+                    u32::MAX
+                };
                 // uid/gid of -1 (u32::MAX) leave the field unchanged.
                 if unsafe { libc::fchown(fd, uid, gid) } < 0 {
                     return Err(io::Error::last_os_error());
@@ -410,8 +520,16 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
                     }
                 }
                 if mask & (microvisor_abi::p9::SETATTR_UID | microvisor_abi::p9::SETATTR_GID) != 0 {
-                    let uid = if mask & microvisor_abi::p9::SETATTR_UID != 0 { uid } else { u32::MAX };
-                    let gid = if mask & microvisor_abi::p9::SETATTR_GID != 0 { gid } else { u32::MAX };
+                    let uid = if mask & microvisor_abi::p9::SETATTR_UID != 0 {
+                        chown_target(uid, REAL_UID.load(Ordering::Relaxed))?
+                    } else {
+                        u32::MAX
+                    };
+                    let gid = if mask & microvisor_abi::p9::SETATTR_GID != 0 {
+                        chown_target(gid, REAL_GID.load(Ordering::Relaxed))?
+                    } else {
+                        u32::MAX
+                    };
                     // SAFETY: as above; -1 fields leave the ownership unchanged.
                     let ret = unsafe { libc::fchownat(fd_of(&pfd), base.as_ptr(), uid, gid, at_flags) };
                     if ret < 0 {
