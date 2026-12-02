@@ -293,24 +293,37 @@ impl NetStack {
         deadline: Option<StdInstant>,
     ) -> Result<TcpRecv, i32> {
         loop {
-            self.poll_once();
-            let socket = self.sockets.get_mut::<tcp::Socket>(h);
-            if socket.can_recv() {
-                let mut buf = vec![0u8; max.min(65536)];
-                return match socket.recv_slice(&mut buf) {
-                    Ok(n) => {
-                        buf.truncate(n);
-                        Ok(TcpRecv::Data(buf))
-                    }
-                    Err(_) => Err(libc::EIO),
-                };
-            }
-            // No data and none will ever come: the peer's FIN was consumed.
-            if !socket.may_recv() {
-                return Ok(TcpRecv::Eof);
+            if let Some(received) = self.tcp_recv_once(h, max)? {
+                return Ok(received);
             }
             self.wait_io(deadline)?;
         }
+    }
+
+    /// Attempt one nonblocking TCP receive snapshot.
+    ///
+    /// Returns `Ok(None)` while a live connection has no queued bytes,
+    /// `Data` when bytes were consumed, and `Eof` after the peer's FIN. This
+    /// mirrors gVisor's readiness-then-read split and lets the Sentry reactor
+    /// park the guest without retaining a blocking OS thread.
+    pub fn tcp_recv_once(&mut self, h: SocketHandle, max: usize) -> Result<Option<TcpRecv>, i32> {
+        self.poll_once();
+        let socket = self.sockets.get_mut::<tcp::Socket>(h);
+        if socket.can_recv() {
+            let mut buf = vec![0u8; max.min(65536)];
+            return match socket.recv_slice(&mut buf) {
+                Ok(n) => {
+                    buf.truncate(n);
+                    Ok(Some(TcpRecv::Data(buf)))
+                }
+                Err(_) => Err(libc::EIO),
+            };
+        }
+        // No data and none will ever come: the peer's FIN was consumed.
+        if !socket.may_recv() {
+            return Ok(Some(TcpRecv::Eof));
+        }
+        Ok(None)
     }
 
     /// Bytes pending in a TCP socket's receive buffer (FIONREAD).
@@ -439,25 +452,40 @@ impl NetStack {
         deadline: Option<StdInstant>,
     ) -> Result<(Vec<u8>, std::net::Ipv4Addr, u16), i32> {
         loop {
-            self.poll_once();
-            let socket = self.sockets.get_mut::<udp::Socket>(h);
-            match socket.recv() {
-                Ok((data, meta)) => {
-                    let n = data.len().min(max);
-                    let out = data[..n].to_vec();
-                    let src = match meta.endpoint.addr {
-                        // smoltcp's wire types convert to core::net's.
-                        IpAddress::Ipv4(v4) => std::net::Ipv4Addr::from(v4),
-                        #[allow(unreachable_patterns)]
-                        _ => std::net::Ipv4Addr::UNSPECIFIED,
-                    };
-                    return Ok((out, src, meta.endpoint.port));
-                }
-                Err(udp::RecvError::Exhausted) => self.wait_io(deadline)?,
-                // Truncated cannot occur (we always take the whole datagram),
-                // but refuse loudly rather than loop if smoltcp disagrees.
-                Err(udp::RecvError::Truncated) => return Err(libc::EIO),
+            if let Some(received) = self.udp_recv_from_once(h, max)? {
+                return Ok(received);
             }
+            self.wait_io(deadline)?;
+        }
+    }
+
+    /// Attempt one nonblocking UDP receive snapshot.
+    ///
+    /// One queued datagram is consumed and truncated to `max`, matching
+    /// `recvfrom(2)`. `Ok(None)` means the receive queue is currently empty.
+    pub fn udp_recv_from_once(
+        &mut self,
+        h: SocketHandle,
+        max: usize,
+    ) -> Result<Option<(Vec<u8>, std::net::Ipv4Addr, u16)>, i32> {
+        self.poll_once();
+        let socket = self.sockets.get_mut::<udp::Socket>(h);
+        match socket.recv() {
+            Ok((data, meta)) => {
+                let n = data.len().min(max);
+                let out = data[..n].to_vec();
+                let src = match meta.endpoint.addr {
+                    // smoltcp's wire types convert to core::net's.
+                    IpAddress::Ipv4(v4) => std::net::Ipv4Addr::from(v4),
+                    #[allow(unreachable_patterns)]
+                    _ => std::net::Ipv4Addr::UNSPECIFIED,
+                };
+                Ok(Some((out, src, meta.endpoint.port)))
+            }
+            Err(udp::RecvError::Exhausted) => Ok(None),
+            // Truncated cannot occur (we always take the whole datagram),
+            // but refuse loudly rather than hide a netstack inconsistency.
+            Err(udp::RecvError::Truncated) => Err(libc::EIO),
         }
     }
 

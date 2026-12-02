@@ -15,8 +15,8 @@
 //! deadlines, fd readiness, and virtual signals, then sends the final seccomp
 //! response.
 //! This is not an async runtime: there are no futures, executors, or hidden
-//! blocking pools. Stage 12 introduced sleeps; Stage 14 adds `poll(2)` and
-//! `epoll_wait(2)` continuations.
+//! blocking pools. Stage 12 introduced sleeps; Stage 14 adds readiness waits
+//! and blocking `accept(2)` continuations.
 
 use std::io;
 use std::os::fd::RawFd;
@@ -27,7 +27,7 @@ use std::time::Duration;
 use crate::seccomp;
 use crate::handlers::Kernel;
 use crate::pollables::{PendingEpollWait, PendingPoll};
-use crate::sock::PendingSelect;
+use crate::sock::{PendingAccept, PendingConnect, PendingRecv, PendingSelect};
 use crate::time::PendingSleep;
 use crate::trace;
 
@@ -53,6 +53,12 @@ pub enum PendingSyscall {
     EpollWait(PendingEpollWait),
     /// A `select(2)` or `pselect6(2)` readiness wait.
     Select(PendingSelect),
+    /// A blocking `accept(2)` or `accept4(2)` wait.
+    Accept(PendingAccept),
+    /// A blocking TCP `connect(2)` handshake.
+    Connect(PendingConnect),
+    /// A blocking socket `read(2)`, `recvfrom(2)`, or `recvmsg(2)`.
+    Recv(PendingRecv),
 }
 
 impl PendingSyscall {
@@ -63,6 +69,9 @@ impl PendingSyscall {
             Self::Poll(poll) => poll.tid(),
             Self::EpollWait(epoll) => epoll.tid(),
             Self::Select(select) => select.tid(),
+            Self::Accept(accept) => accept.tid(),
+            Self::Connect(connect) => connect.tid(),
+            Self::Recv(recv) => recv.tid(),
         }
     }
 
@@ -74,6 +83,9 @@ impl PendingSyscall {
             Self::Poll(poll) => poll.poll(kernel),
             Self::EpollWait(epoll) => epoll.poll(kernel),
             Self::Select(select) => select.poll(kernel),
+            Self::Accept(accept) => accept.poll(kernel),
+            Self::Connect(connect) => connect.poll(kernel),
+            Self::Recv(recv) => recv.poll(kernel),
         }
     }
 }

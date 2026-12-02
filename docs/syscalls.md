@@ -21,6 +21,9 @@ Legend:
 | `poll`, `ppoll` | 7, 271 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; virtual pipes and inherited host fds verified; `ppoll` temporary signal mask ignored. |
 | `epoll_wait`, `epoll_pwait` | 232, 281 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; level, approximate edge, and one-shot bookkeeping retained; `epoll_pwait` temporary signal mask ignored. |
 | `select`, `pselect6` | 23, 270 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; destructive read/write/except fd-set outputs preserved; except-set/OOB data unsupported; `pselect6` temporary signal mask ignored. |
+| `accept`, `accept4` | 43, 288 | ✅ | Blocking waits use a pending-reactor continuation; nonblocking listeners return immediate `EAGAIN`; accepted-fd flags and optional peer-address output are preserved. |
+| `connect` | 42 | ✅ | Blocking TCP handshakes use a pending-reactor continuation with signal interruption and a 20-second cap; nonblocking sockets return immediate `EINPROGRESS`. UDP connect remains local bookkeeping. |
+| socket `read`, `recvfrom`, `recvmsg` | 0, 45, 47 | 🟡 | Blocking TCP/UDP receives use a pending-reactor continuation; TCP EOF, UDP source addresses, copied `recvmsg` iovecs, `O_NONBLOCK`, and `MSG_DONTWAIT` are preserved; ancillary data remains unsupported. |
 
 ## Stage 13 coverage (additions)
 
@@ -128,12 +131,12 @@ Legend:
 | `socket` | 41 | ✅ | AF_INET only (`EAFNOSUPPORT` otherwise); `SOCK_STREAM`/`SOCK_DGRAM`; `SOCK_NONBLOCK` honored. |
 | `bind` | 49 | ✅ | TCP records the port (bound at listen); UDP binds immediately (port 0 → ephemeral). |
 | `listen` | 50 | 🟡 | Backlog ignored: smoltcp queues one pending connection per listener. |
-| `connect` | 42 | ✅ | Blocking (20s cap) or `EINPROGRESS` on non-blocking sockets; completion via `poll` + `SO_ERROR`. |
-| `accept` | 43 | ✅ | The established smoltcp socket moves to the new fd; a fresh listener replaces it. Blocking or `EAGAIN`. |
+| `connect` | 42 | ✅ | Blocking TCP handshakes use the Stage 14 reactor with a 20-second cap; nonblocking sockets return `EINPROGRESS` and complete via `poll` + `SO_ERROR`; UDP connect is local bookkeeping. |
+| `accept`, `accept4` | 43, 288 | ✅ | The established smoltcp socket moves to the new fd and a fresh listener atomically replaces it; blocking waits use the Stage 14 reactor, while nonblocking requests return `EAGAIN`. |
 | `sendto`, `send`, `write`-on-socket | 44 | ✅ | TCP partial sends; UDP auto-binds ephemeral; `EISCONN` on TCP+dest. |
-| `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | TCP EOF → 0; UDP reports source; `MSG_DONTWAIT` → `EAGAIN`. |
+| `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | Blocking waits use the Stage 14 reactor; TCP EOF → 0; UDP reports source; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
 | `sendmsg` | 46 | 🟡 | Iovecs + address; ancillary data refused (`EOPNOTSUPP`). Fully virtualized since the handoff moved to `pidfd_getfd`. |
-| `recvmsg` | 47 | 🟡 | Iovec scatter, UDP source in `msg_name`, `msg_flags`=0; no ancillary data. |
+| `recvmsg` | 47 | 🟡 | Blocking waits use the Stage 14 reactor with copied iovecs; UDP source in `msg_name`, `msg_flags`=0; no ancillary data. |
 | `shutdown` | 48 | 🟡 | SHUT_WR/SHUT_RDWR send FIN; SHUT_RD is a local no-op. |
 | `getsockname`, `getpeername` | 51, 52 | ✅ | From smoltcp endpoints; `ENOTCONN` when unconnected. |
 | `setsockopt` | 54 | 🟡 | Accepted as no-ops (documented). |

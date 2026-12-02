@@ -656,19 +656,36 @@ impl TapGuard {
     /// Create and configure a persistent tap. Returns `None` (test skips)
     /// when sudo/iproute2 are unavailable for the one-time setup.
     fn setup(tag: &str, subnet: &str) -> Option<Self> {
+        Self::setup_with_address(tag, Some(subnet))
+    }
+
+    /// Shared TAP creation path with optional host-side address assignment.
+    fn setup_with_address(tag: &str, subnet: Option<&str>) -> Option<Self> {
         if !run_ok("sudo", &["-n", "true"]) || !run_ok("ip", &["-V"]) {
             eprintln!("SKIP: tap tests need passwordless sudo for one-time setup");
             return None;
         }
         let name = format!("mt{:x}{tag}", std::process::id() & 0xffff);
         let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
-        let ok = run_ok(
+        let mut ok = run_ok(
             "sudo",
             &["-n", "ip", "tuntap", "add", "dev", &name, "mode", "tap", "user", &user],
-        ) && run_ok(
-            "sudo",
-            &["-n", "ip", "addr", "add", &format!("{subnet}.1/30"), "dev", &name],
         ) && run_ok("sudo", &["-n", "ip", "link", "set", &name, "up"]);
+        if let Some(subnet) = subnet {
+            ok = ok
+                && run_ok(
+                    "sudo",
+                    &[
+                        "-n",
+                        "ip",
+                        "addr",
+                        "add",
+                        &format!("{subnet}.1/30"),
+                        "dev",
+                        &name,
+                    ],
+                );
+        }
         if !ok {
             eprintln!("SKIP: tap setup failed");
             let _ = run_ok("sudo", &["-n", "ip", "link", "del", &name]);
@@ -681,6 +698,50 @@ impl TapGuard {
 impl Drop for TapGuard {
     fn drop(&mut self) {
         let _ = run_ok("sudo", &["-n", "ip", "link", "del", &self.name]);
+    }
+}
+
+/// Temporary firewall rule used to hold guest SYN packets until a test has
+/// proved an unrelated syscall can run. Drop removes the exact rule.
+struct IptablesGuard {
+    args: Vec<String>,
+    active: bool,
+}
+
+impl IptablesGuard {
+    /// Insert one INPUT rule and return a guard that deletes it.
+    fn insert(args: &[String]) -> Option<Self> {
+        let mut insert = vec!["-n".to_string(), "iptables".to_string(), "-I".to_string()];
+        insert.extend(args.iter().cloned());
+        let insert_refs: Vec<&str> = insert.iter().map(String::as_str).collect();
+        if !run_ok("sudo", &insert_refs) {
+            return None;
+        }
+        Some(Self {
+            args: args.to_vec(),
+            active: true,
+        })
+    }
+
+    /// Delete the rule now so held packets may flow.
+    fn remove(&mut self) -> bool {
+        if !self.active {
+            return true;
+        }
+        let mut delete = vec!["-n".to_string(), "iptables".to_string(), "-D".to_string()];
+        delete.extend(self.args.iter().cloned());
+        let delete_refs: Vec<&str> = delete.iter().map(String::as_str).collect();
+        let removed = run_ok("sudo", &delete_refs);
+        if removed {
+            self.active = false;
+        }
+        removed
+    }
+}
+
+impl Drop for IptablesGuard {
+    fn drop(&mut self) {
+        let _ = self.remove();
     }
 }
 
@@ -804,6 +865,372 @@ fn stage14_io_pending_reactor_prevents_worker_starvation() {
     let native = run_natively(&binary);
     assert_eq!(native, ("io reactor ok\n".into(), 0));
     assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 14: more concurrent blocking accepts than the worker-pool maximum
+/// must not prevent an unrelated trapped syscall from completing.
+fn run_accept_reactor_fixture(
+    mut command: Command,
+    connect_ip: &str,
+    base_port: u16,
+) -> (String, String, std::process::ExitStatus) {
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn accept reactor fixture");
+    let stdout = child.stdout.take().expect("capture fixture stdout");
+    let (line_sender, line_receiver) = std::sync::mpsc::channel();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    output.push_str(&line);
+                    let _ = line_sender.send(line);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok::<_, io::Error>(output)
+    });
+    let stderr = child.stderr.take().expect("capture fixture stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        BufReader::new(stderr).read_to_string(&mut output)?;
+        Ok::<_, io::Error>(output)
+    });
+
+    let marker = line_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking accepts exhausted syscall workers");
+    assert_eq!(marker, "accept reactor ready\n");
+    let mut clients = Vec::new();
+    for port in base_port..base_port + 16 {
+        let client = std::net::TcpStream::connect_timeout(
+            &format!("{connect_ip}:{port}").parse().unwrap(),
+            Duration::from_secs(3),
+        )
+        .unwrap_or_else(|error| panic!("connect to accept listener {port}: {error}"));
+        // Keep every connection established until all accept continuations
+        // complete; dropping here could deliver FIN before the next 2 ms
+        // reactor snapshot observes smoltcp's established state.
+        clients.push(client);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("wait for accept reactor fixture") {
+            Some(status) => break status,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("accept reactor fixture timed out");
+            }
+        }
+    };
+    let output = stdout_reader.join().unwrap().unwrap();
+    let errors = stderr_reader.join().unwrap().unwrap();
+    drop(clients);
+    (output, errors, status)
+}
+
+#[test]
+fn stage14_accept_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("accept_pending_reactor") else {
+        return;
+    };
+    // Allocate a per-test-process block so a prior failed run cannot leave a
+    // live listener on the next invocation's ports.
+    let port_offset = (std::process::id() % 500) as u16 * 32;
+    let native_base = 30000 + port_offset;
+    let sandbox_base = native_base + 16;
+
+    let mut native_command = Command::new(&binary);
+    native_command.args(["127.0.0.1", &native_base.to_string()]);
+    let native = run_accept_reactor_fixture(native_command, "127.0.0.1", native_base);
+    assert!(native.2.success(), "native accept fixture failed:\n{}", native.1);
+    assert_eq!(native.0, "accept reactor ready\naccept reactor ok\n");
+
+    let Some(tap) = TapGuard::setup("a", "10.214.0") else {
+        return;
+    };
+    let spec = format!("tap:{}=10.214.0.2/30", tap.name);
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    sandbox_command
+        .args(["run", "--net", &spec])
+        .arg(binary)
+        .args(["10.214.0.2", &sandbox_base.to_string()]);
+    let sandbox = run_accept_reactor_fixture(sandbox_command, "10.214.0.2", sandbox_base);
+    assert!(
+        sandbox.2.success(),
+        "sandbox accept fixture failed:\n{}",
+        sandbox.1
+    );
+    assert_eq!(sandbox.0, native.0);
+}
+
+/// Run the connect fixture and return as soon as its progress marker arrives.
+///
+/// The caller owns the child after the marker so it can collect final output
+/// while the firewall continues to hold connector threads in `connect(2)`.
+fn spawn_connect_reactor_fixture(
+    mut command: Command,
+) -> (
+    std::process::Child,
+    std::thread::JoinHandle<io::Result<String>>,
+    std::thread::JoinHandle<io::Result<String>>,
+) {
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn connect reactor fixture");
+    let stdout = child.stdout.take().expect("capture connect fixture stdout");
+    let (line_sender, line_receiver) = std::sync::mpsc::channel();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    output.push_str(&line);
+                    let _ = line_sender.send(line);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(output)
+    });
+    let stderr = child.stderr.take().expect("capture connect fixture stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        BufReader::new(stderr).read_to_string(&mut output)?;
+        Ok(output)
+    });
+    let marker = line_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking connects exhausted syscall workers");
+    assert_eq!(marker, "connect reactor ready\n");
+    (child, stdout_reader, stderr_reader)
+}
+
+/// Collect a connect fixture after the harness has made all peers reachable.
+fn finish_connect_reactor_fixture(
+    child: std::process::Child,
+    stdout_reader: std::thread::JoinHandle<io::Result<String>>,
+    stderr_reader: std::thread::JoinHandle<io::Result<String>>,
+) -> (String, String, std::process::ExitStatus) {
+    let status = child
+        .wait_with_output()
+        .expect("wait for connect reactor fixture")
+        .status;
+    let output = stdout_reader.join().unwrap().unwrap();
+    let errors = stderr_reader.join().unwrap().unwrap();
+    (output, errors, status)
+}
+
+/// Stage 14: more blocking TCP connects than the worker-pool maximum must
+/// not prevent an unrelated trapped syscall from completing.
+#[test]
+fn stage14_connect_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("connect_pending_reactor") else {
+        return;
+    };
+    let port_offset = (std::process::id() % 400) as u16 * 32;
+    let native_base = 35000 + port_offset;
+    let sandbox_base = native_base + 16;
+
+    let native_port_range = format!("{native_base}:{}", native_base + 15);
+    let native_firewall_args = vec![
+        "INPUT".to_string(),
+        "-i".to_string(),
+        "lo".to_string(),
+        "-p".to_string(),
+        "tcp".to_string(),
+        "--dport".to_string(),
+        native_port_range,
+        "-j".to_string(),
+        "DROP".to_string(),
+    ];
+    let Some(_native_firewall) = IptablesGuard::insert(&native_firewall_args) else {
+        eprintln!("SKIP: connect reactor test needs an iptables INPUT rule");
+        return;
+    };
+    let mut native_command = Command::new(&binary);
+    native_command.args(["127.0.0.1", &native_base.to_string()]);
+    let native_process = spawn_connect_reactor_fixture(native_command);
+    let native = finish_connect_reactor_fixture(
+        native_process.0,
+        native_process.1,
+        native_process.2,
+    );
+    assert!(native.2.success(), "native connect fixture failed:\n{}", native.1);
+    assert_eq!(native.0, "connect reactor ready\nconnect reactor ok\n");
+
+    let Some(tap) = TapGuard::setup("c", "10.215.0") else {
+        return;
+    };
+    let port_range = format!("{sandbox_base}:{}", sandbox_base + 15);
+    let firewall_args = vec![
+        "INPUT".to_string(),
+        "-i".to_string(),
+        tap.name.clone(),
+        "-p".to_string(),
+        "tcp".to_string(),
+        "--dport".to_string(),
+        port_range,
+        "-j".to_string(),
+        "DROP".to_string(),
+    ];
+    let Some(mut firewall) = IptablesGuard::insert(&firewall_args) else {
+        eprintln!("SKIP: connect reactor test needs an iptables INPUT rule");
+        return;
+    };
+    let spec = format!("tap:{}=10.215.0.2/30", tap.name);
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    sandbox_command
+        .args(["run", "--net", &spec])
+        .arg(binary)
+        .args(["10.215.0.1", &sandbox_base.to_string()]);
+    let sandbox_process = spawn_connect_reactor_fixture(sandbox_command);
+    let sandbox = finish_connect_reactor_fixture(
+        sandbox_process.0,
+        sandbox_process.1,
+        sandbox_process.2,
+    );
+    assert!(firewall.remove(), "remove temporary SYN-drop rule");
+    assert!(
+        sandbox.2.success(),
+        "sandbox connect fixture failed with {:?}:\nstdout:\n{}\nstderr:\n{}",
+        sandbox.2,
+        sandbox.0,
+        sandbox.1,
+    );
+    assert_eq!(sandbox.0, native.0);
+}
+
+/// Run one receive-reactor fixture against a host listener. The server holds
+/// all payloads until the fixture proves its main thread can run while every
+/// receiver is blocked.
+fn run_recv_reactor_fixture(
+    mut command: Command,
+    bind_ip: &str,
+    port: u16,
+) -> (String, String, std::process::ExitStatus) {
+    let listener =
+        std::net::TcpListener::bind(format!("{bind_ip}:{port}")).expect("bind recv server");
+    let (release_sender, release_receiver) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || -> io::Result<()> {
+        let mut connections = Vec::new();
+        for _ in 0..16 {
+            let (connection, _) = listener.accept()?;
+            connections.push(connection);
+        }
+        release_receiver
+            .recv()
+            .map_err(|_| io::Error::other("receive fixture release channel closed"))?;
+        for mut connection in connections {
+            connection.write_all(b"x")?;
+        }
+        Ok(())
+    });
+
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn receive reactor fixture");
+    let stdout = child.stdout.take().expect("capture receive fixture stdout");
+    let (line_sender, line_receiver) = std::sync::mpsc::channel();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    output.push_str(&line);
+                    let _ = line_sender.send(line);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok::<_, io::Error>(output)
+    });
+    let stderr = child.stderr.take().expect("capture receive fixture stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        BufReader::new(stderr).read_to_string(&mut output)?;
+        Ok::<_, io::Error>(output)
+    });
+
+    let marker = line_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking receives exhausted syscall workers");
+    assert_eq!(marker, "recv reactor ready\n");
+    release_sender.send(()).expect("release receive server");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        match child.try_wait().expect("wait for receive reactor fixture") {
+            Some(status) => break status,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("receive reactor fixture timed out");
+            }
+        }
+    };
+    server.join().unwrap().unwrap();
+    let output = stdout_reader.join().unwrap().unwrap();
+    let errors = stderr_reader.join().unwrap().unwrap();
+    (output, errors, status)
+}
+
+/// Stage 14: more blocking socket receives than the worker-pool maximum must
+/// not prevent unrelated syscalls, and all must resume when data arrives.
+#[test]
+fn stage14_recv_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("recv_pending_reactor") else {
+        return;
+    };
+    let port_offset = (std::process::id() % 1000) as u16;
+    let native_port = 46000 + port_offset;
+    let sandbox_port = 47000 + port_offset;
+
+    let mut native_command = Command::new(&binary);
+    native_command.args(["127.0.0.1", &native_port.to_string()]);
+    let native = run_recv_reactor_fixture(native_command, "127.0.0.1", native_port);
+    assert!(native.2.success(), "native receive fixture failed:\n{}", native.1);
+    assert_eq!(native.0, "recv reactor ready\nrecv reactor ok\n");
+
+    let Some(tap) = TapGuard::setup("r", "10.216.0") else {
+        return;
+    };
+    let spec = format!("tap:{}=10.216.0.2/30", tap.name);
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    sandbox_command
+        .args(["run", "--net", &spec])
+        .arg(binary)
+        .args(["10.216.0.1", &sandbox_port.to_string()]);
+    let sandbox = run_recv_reactor_fixture(sandbox_command, "10.216.0.1", sandbox_port);
+    assert!(
+        sandbox.2.success(),
+        "sandbox receive fixture failed with {:?}:\nstdout:\n{}\nstderr:\n{}",
+        sandbox.2,
+        sandbox.0,
+        sandbox.1,
+    );
+    assert_eq!(sandbox.0, native.0);
 }
 
 /// Stage 5: ioctl per-fd dispatch — the vetted terminal group continues to

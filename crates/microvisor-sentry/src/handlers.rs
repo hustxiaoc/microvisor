@@ -227,6 +227,69 @@ impl Kernel {
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
+        if matches!(nr, SYS_ACCEPT | SYS_ACCEPT4) {
+            let flags = if nr == SYS_ACCEPT4 { a[3] as i32 } else { 0 };
+            return match self.sys_accept(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                flags,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_CONNECT {
+            return match self.sys_connect(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_RECVFROM {
+            return match self.sys_recvfrom(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_RECVMSG {
+            return match self.sys_recvmsg(std::sync::Arc::clone(&t), a[0], a[1], a[2]) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READ
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::Socket(_))
+            )
+        {
+            return match self.sys_recvfrom(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                0,
+                0,
+                0,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
         let response = match nr {
             // -- Virtualized: I/O -------------------------------------------
             SYS_READ => self.sys_read(&t, a[0], a[1], a[2]),
@@ -339,13 +402,8 @@ impl Kernel {
             SYS_SOCKET => self.sys_socket(&t, a[0], a[1], a[2]),
             SYS_BIND => self.sys_bind(&t, a[0], a[1], a[2]),
             SYS_LISTEN => self.sys_listen(&t, a[0], a[1]),
-            SYS_CONNECT => self.sys_connect(&t, a[0], a[1], a[2]),
-            SYS_ACCEPT => self.sys_accept(&t, a[0], a[1], a[2], 0),
-            SYS_ACCEPT4 => self.sys_accept(&t, a[0], a[1], a[2], a[3] as i32),
             SYS_SENDTO => self.sys_sendto(&t, a[0], a[1], a[2], a[3], a[4], a[5]),
-            SYS_RECVFROM => self.sys_recvfrom(&t, a[0], a[1], a[2], a[3], a[4], a[5]),
             SYS_SENDMSG => self.sys_sendmsg(&t, a[0], a[1], a[2]),
-            SYS_RECVMSG => self.sys_recvmsg(&t, a[0], a[1], a[2]),
             SYS_SHUTDOWN => self.sys_shutdown(&t, a[0], a[1]),
             SYS_GETSOCKNAME => self.sys_getsockname(&t, a[0], a[1], a[2], false),
             SYS_GETPEERNAME => self.sys_getsockname(&t, a[0], a[1], a[2], true),
@@ -638,9 +696,9 @@ impl Kernel {
             }
             Some(FdEntry::Dir { .. }) => Response::ReturnErrno(errno::EISDIR),
             Some(FdEntry::Socket(_)) => {
-                // read(2) on a socket is recv(2) without flags or address.
-                drop(fs);
-                self.sys_recvfrom(t, fd as u64, buf, count, 0, 0, 0)
+                // Socket reads take the immediate-or-pending path before
+                // reaching this ordinary synchronous dispatcher.
+                unreachable!("socket read dispatched before sys_read")
             }
             // Stage 4 pollables and the Stage 5 virtual devices.
             Some(FdEntry::PipeRead { .. })

@@ -6,7 +6,9 @@
 //! non-blocking flags, `SO_ERROR`), while the stack below owns *protocol
 //! semantics* (handshakes, retransmission, buffers). Each handler therefore
 //! has two halves: validate/translate at the fd layer, then drive the
-//! netstack — possibly blocking inside the drive loop for blocking sockets.
+//! netstack. Stage 14 moves blocking accept, connect, and receive waits into
+//! the pending-syscall reactor so TCP handshakes and empty receive queues no
+//! longer occupy syscall workers.
 //!
 //! Documented simplifications:
 //! - `listen(backlog)` ignores the backlog: smoltcp queues one pending
@@ -44,6 +46,8 @@ const MSG_DONTWAIT: i32 = 0x40;
 const SOCK_NONBLOCK_C: i32 = 0o4000;
 /// `SOCK_CLOEXEC`, likewise.
 const SOCK_CLOEXEC_C: i32 = 0o2000000;
+/// The only flags accepted by Linux `accept4(2)`.
+const ACCEPT4_ALLOWED_FLAGS: i32 = SOCK_NONBLOCK_C | SOCK_CLOEXEC_C;
 /// Default cap for one blocking connect (Linux would retry for ~2 minutes;
 /// a sandbox tool should fail faster).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -61,6 +65,204 @@ pub struct PendingSelect {
     sets: SelectSets,
     nbytes: usize,
     deadline: Option<Instant>,
+}
+
+/// Deferred state for a blocking `accept(2)` or `accept4(2)`.
+///
+/// The listener and its smoltcp handle remain in the process fd table. The
+/// continuation retains only the arguments needed to retry one nonblocking
+/// accept snapshot and to write the optional peer address on completion.
+pub struct PendingAccept {
+    task: std::sync::Arc<Task>,
+    fd: i32,
+    addr: u64,
+    addr_len: u64,
+    flags: i32,
+}
+
+/// Deferred state for a blocking TCP `connect(2)`.
+///
+/// The initial syscall starts the smoltcp handshake exactly once. The
+/// continuation retains the original fd and socket handle so every reactor
+/// pass can reject a closed or replaced descriptor before touching netstack
+/// state.
+pub struct PendingConnect {
+    task: std::sync::Arc<Task>,
+    fd: i32,
+    handle: microvisor_netstack::SocketHandle,
+    deadline: Instant,
+}
+
+/// Deferred state for a blocking socket receive operation.
+///
+/// The continuation owns a copied output plan rather than borrowing guest
+/// metadata. `recvmsg(2)` iovecs are imported before suspension, while data
+/// buffers and address outputs remain guest pointers written only when the
+/// receive completes.
+pub struct PendingRecv {
+    task: std::sync::Arc<Task>,
+    fd: i32,
+    handle: microvisor_netstack::SocketHandle,
+    kind: SockKind,
+    output: RecvOutput,
+}
+
+impl PendingRecv {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check data, EOF, fd invalidation, and virtual signal interruption.
+    ///
+    /// Data or EOF wins over a simultaneously pending signal, matching the
+    /// other Stage 14 readiness continuations. A signal returns `EINTR`
+    /// without consuming data when the receive queue is still empty.
+    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+        match kernel.recv_snapshot(
+            &self.task,
+            self.fd,
+            self.handle,
+            self.kind,
+            &self.output,
+        ) {
+            RecvSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            RecvSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            RecvSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Guest-memory output shape retained by a pending receive.
+enum RecvOutput {
+    /// One contiguous data buffer and optional `recvfrom` source output.
+    Flat {
+        buf: u64,
+        len: usize,
+        src: u64,
+        src_len: u64,
+    },
+    /// A copied `recvmsg` scatter list and its original message header.
+    Message {
+        msg: u64,
+        iovecs: Vec<(u64, usize)>,
+        capacity: usize,
+        name: u64,
+        name_len: usize,
+    },
+}
+
+impl RecvOutput {
+    /// Maximum number of payload bytes this request can accept.
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Flat { len, .. } => *len,
+            Self::Message { capacity, .. } => *capacity,
+        }
+    }
+}
+
+/// Result of one nonblocking receive snapshot.
+enum RecvSnapshot {
+    /// Data, EOF, an error, or fd invalidation completed the syscall.
+    Complete(Response),
+    /// The validated socket remains live but has no receive event.
+    Pending,
+}
+
+impl PendingConnect {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check handshake completion, virtual signals, and the Stage 3 timeout.
+    ///
+    /// A completed handshake or peer error wins over a simultaneously
+    /// pending signal. Signals beat the timeout and leave the handshake in
+    /// progress, matching Linux's interruptible blocking-connect model.
+    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+        match kernel.connect_snapshot(&self.task, self.fd, self.handle, false) {
+            ConnectSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            ConnectSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            ConnectSnapshot::Pending if Instant::now() >= self.deadline => {
+                match kernel.connect_snapshot(&self.task, self.fd, self.handle, true) {
+                    ConnectSnapshot::Complete(response) => Some(
+                        crate::signal::deliver_on_answer(&self.task, response),
+                    ),
+                    ConnectSnapshot::Pending => unreachable!("expired connect must complete"),
+                }
+            }
+            ConnectSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Result of one nonblocking connect-progress snapshot.
+enum ConnectSnapshot {
+    /// The handshake succeeded, failed, timed out, or its fd was invalidated.
+    Complete(Response),
+    /// The same socket is still completing its TCP handshake.
+    Pending,
+}
+
+impl PendingAccept {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check listener readiness, signal interruption, and fd invalidation.
+    ///
+    /// A completed handshake wins over a simultaneously pending signal, like
+    /// the other Stage 14 readiness continuations. `None` leaves the seccomp
+    /// notification parked without retaining a syscall worker.
+    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+        match kernel.accept_snapshot(
+            &self.task,
+            self.fd,
+            self.addr,
+            self.addr_len,
+            self.flags,
+        ) {
+            AcceptSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            AcceptSnapshot::WouldBlock if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            AcceptSnapshot::WouldBlock => None,
+        }
+    }
+}
+
+/// Result of one nonblocking accept attempt.
+enum AcceptSnapshot {
+    /// The syscall completed, including validation errors and successful fd
+    /// installation.
+    Complete(Response),
+    /// The listener is valid but no handshake has completed yet.
+    WouldBlock,
 }
 
 impl PendingSelect {
@@ -232,56 +434,124 @@ impl Kernel {
     }
 
     /// `connect(sockfd, addr, len)` — `man 2 connect`.
-    pub(crate) fn sys_connect(&self, t: &Task, fd: u64, addr: u64, len: u64) -> Response {
+    pub(crate) fn sys_connect(
+        &self,
+        t: std::sync::Arc<Task>,
+        fd: u64,
+        addr: u64,
+        len: u64,
+    ) -> Result<Response, PendingSyscall> {
         let fd = fd as u32 as i32;
-        let sa = match self.read_sockaddr(t, addr, len) {
+        let sa = match self.read_sockaddr(&t, addr, len) {
             Ok(sa) => sa,
-            Err(e) => return Response::ReturnErrno(e),
+            Err(e) => return Ok(Response::ReturnErrno(e)),
         };
         let mut fs = t.proc_.files.lock().unwrap();
-        let entry = socket_entry!(fs, fd);
+        let entry = match fs.get_mut(fd) {
+            Some(FdEntry::Socket(entry)) => entry,
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
         let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
         match kind {
             SockKind::Udp => {
                 // UDP connect is local bookkeeping: record the default peer.
                 entry.peer = Some(sa);
                 entry.state = SockState::Connected;
-                Response::ReturnValue(0)
+                Ok(Response::ReturnValue(0))
             }
             SockKind::Tcp => {
+                match entry.state {
+                    SockState::Connecting => {
+                        return Ok(Response::ReturnErrno(libc::EALREADY));
+                    }
+                    SockState::Connected => {
+                        return Ok(Response::ReturnErrno(errno::EISCONN));
+                    }
+                    SockState::Listening => {
+                        return Ok(Response::ReturnErrno(errno::EISCONN));
+                    }
+                    SockState::Fresh | SockState::Bound(_) => {}
+                }
+                let mut net = self.net.lock().unwrap();
+                let Some(ns) = net.as_mut() else {
+                    return Ok(Response::ReturnErrno(errno::EAFNOSUPPORT));
+                };
+                if let Err(error) = ns.tcp_connect_start(handle, sa.ip, sa.port) {
+                    return Ok(Response::ReturnErrno(error));
+                }
+                entry.state = SockState::Connecting;
+                trace!("connect(fd={fd}, {sa:?}) -> handshake started");
+                drop(net);
                 drop(fs);
                 if nonblocking {
-                    let r = with_net!(self, |ns: &mut NetStack| ns.tcp_connect_start(handle, sa.ip, sa.port));
-                    return match r {
-                        Ok(()) => {
-                            let mut fs = t.proc_.files.lock().unwrap();
-                            if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
-                                e.state = SockState::Connecting;
-                            }
-                            Response::ReturnErrno(errno::EINPROGRESS)
-                        }
-                        Err(e) => Response::ReturnErrno(e),
-                    };
-                }
-                let deadline = Some(Instant::now() + CONNECT_TIMEOUT);
-                let r = with_net!(self, |ns: &mut NetStack| {
-                    ns.tcp_connect(handle, sa.ip, sa.port, deadline)
-                });
-                match r {
-                    Ok(()) => {
-                        let mut fs = t.proc_.files.lock().unwrap();
-                        if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
-                            e.state = SockState::Connected;
-                        }
-                        trace!("connect(fd={fd}, {sa:?}) -> ok");
-                        Response::ReturnValue(0)
-                    }
-                    Err(e) => {
-                        trace!("connect(fd={fd}, {sa:?}) -> errno {e}");
-                        Response::ReturnErrno(e)
-                    }
+                    Ok(Response::ReturnErrno(errno::EINPROGRESS))
+                } else {
+                    Err(PendingSyscall::Connect(PendingConnect {
+                        task: t,
+                        fd,
+                        handle,
+                        deadline: Instant::now() + CONNECT_TIMEOUT,
+                    }))
                 }
             }
+        }
+    }
+
+    /// Observe one TCP handshake without sleeping or restarting it.
+    ///
+    /// The fd table remains locked while the netstack is inspected, matching
+    /// the repository's `files → net` order and preventing close/dup2 from
+    /// destroying or replacing the handle between validation and polling.
+    fn connect_snapshot(
+        &self,
+        t: &Task,
+        fd: i32,
+        expected_handle: microvisor_netstack::SocketHandle,
+        timed_out: bool,
+    ) -> ConnectSnapshot {
+        let mut fs = t.proc_.files.lock().unwrap();
+        let entry = match fs.get_mut(fd) {
+            Some(FdEntry::Socket(entry))
+                if entry.kind == SockKind::Tcp
+                    && entry.state == SockState::Connecting
+                    && entry.handle == expected_handle =>
+            {
+                entry
+            }
+            Some(FdEntry::Socket(_)) => {
+                return ConnectSnapshot::Complete(Response::ReturnErrno(errno::EINVAL));
+            }
+            Some(_) => {
+                return ConnectSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK));
+            }
+            None => return ConnectSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+        };
+        let mut net = self.net.lock().unwrap();
+        let Some(ns) = net.as_mut() else {
+            return ConnectSnapshot::Complete(Response::ReturnErrno(errno::EAFNOSUPPORT));
+        };
+        match ns.tcp_connect_status(expected_handle) {
+            Some(Ok(())) => {
+                entry.state = SockState::Connected;
+                trace!("connect(fd={fd}) -> established");
+                ConnectSnapshot::Complete(Response::ReturnValue(0))
+            }
+            Some(Err(error)) => {
+                entry.state = SockState::Fresh;
+                trace!("connect(fd={fd}) -> errno {error}");
+                ConnectSnapshot::Complete(Response::ReturnErrno(error))
+            }
+            None if timed_out => {
+                // The old blocking loop stopped driving at 20 seconds. Abort
+                // explicitly so no hidden handshake survives after the guest
+                // observes ETIMEDOUT, and permit a later reconnect attempt.
+                ns.tcp_abort(expected_handle);
+                entry.state = SockState::Fresh;
+                trace!("connect(fd={fd}) -> ETIMEDOUT");
+                ConnectSnapshot::Complete(Response::ReturnErrno(errno::ETIMEDOUT))
+            }
+            None => ConnectSnapshot::Pending,
         }
     }
 
@@ -290,43 +560,138 @@ impl Kernel {
     /// smoltcp's listening socket *becomes* the connection, so accepting
     /// means: hand the established socket to the new fd, and install a fresh
     /// listener on the same port for the next client.
-    pub(crate) fn sys_accept(&self, t: &Task, fd: u64, addr: u64, addr_len: u64, flags: i32) -> Response {
-        let fd = fd as u32 as i32;
-        let mut fs = t.proc_.files.lock().unwrap();
-        let entry = socket_entry!(fs, fd);
-        if entry.kind != SockKind::Tcp || entry.state != SockState::Listening {
-            return Response::ReturnErrno(errno::EINVAL);
+    pub(crate) fn sys_accept(
+        &self,
+        t: std::sync::Arc<Task>,
+        fd: u64,
+        addr: u64,
+        addr_len: u64,
+        flags: i32,
+    ) -> Result<Response, PendingSyscall> {
+        if flags & !ACCEPT4_ALLOWED_FLAGS != 0 {
+            return Ok(Response::ReturnErrno(errno::EINVAL));
         }
-        let (handle, nonblocking) = (entry.handle, entry.nonblocking || flags & SOCK_NONBLOCK_C != 0);
-        drop(fs);
-
-        let deadline = if nonblocking {
-            Some(Instant::now()) // poll once, then EAGAIN
-        } else {
-            None
+        let fd = fd as u32 as i32;
+        let nonblocking = {
+            let fs = t.proc_.files.lock().unwrap();
+            match fs.get(fd) {
+                Some(FdEntry::Socket(entry))
+                    if entry.kind == SockKind::Tcp
+                        && entry.state == SockState::Listening =>
+                {
+                    // accept4's SOCK_NONBLOCK applies only to the returned
+                    // open file description; it does not turn this wait into
+                    // a nonblocking accept operation.
+                    entry.nonblocking
+                }
+                Some(FdEntry::Socket(_)) => return Ok(Response::ReturnErrno(errno::EINVAL)),
+                Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+                None => return Ok(Response::ReturnErrno(errno::EBADF)),
+            }
         };
-        let r = with_net!(self, |ns: &mut NetStack| ns.tcp_accept_wait(handle, deadline));
-        if let Err(e) = r {
-            return Response::ReturnErrno(if nonblocking { errno::EAGAIN } else { e });
+        match self.accept_snapshot(&t, fd, addr, addr_len, flags) {
+            AcceptSnapshot::Complete(response) => Ok(response),
+            AcceptSnapshot::WouldBlock if nonblocking => {
+                Ok(Response::ReturnErrno(errno::EAGAIN))
+            }
+            AcceptSnapshot::WouldBlock => Err(PendingSyscall::Accept(PendingAccept {
+                task: t,
+                fd,
+                addr,
+                addr_len,
+                flags,
+            })),
+        }
+    }
+
+    /// Attempt one nonblocking accept snapshot and finalize it if ready.
+    ///
+    /// The fd table is revalidated on every reactor pass because another
+    /// guest thread may close or replace the listener while this notification
+    /// is pending.
+    fn accept_snapshot(
+        &self,
+        t: &Task,
+        fd: i32,
+        addr: u64,
+        addr_len: u64,
+        flags: i32,
+    ) -> AcceptSnapshot {
+        // Keep the fd table locked through the netstack handoff. Otherwise a
+        // concurrent close/dup2 could replace this slot after the readiness
+        // snapshot, causing us to consume a connection from an unreferenced
+        // listener and overwrite an unrelated replacement descriptor.
+        let mut fs = t.proc_.files.lock().unwrap();
+        let handle = match fs.get(fd) {
+            Some(FdEntry::Socket(entry))
+                if entry.kind == SockKind::Tcp && entry.state == SockState::Listening =>
+            {
+                entry.handle
+            }
+            Some(FdEntry::Socket(_)) => {
+                return AcceptSnapshot::Complete(Response::ReturnErrno(errno::EINVAL));
+            }
+            Some(_) => {
+                return AcceptSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK));
+            }
+            None => return AcceptSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+        };
+        let mut net = self.net.lock().unwrap();
+        let Some(ns) = net.as_mut() else {
+            return AcceptSnapshot::Complete(Response::ReturnErrno(errno::EAFNOSUPPORT));
+        };
+        if !ns.tcp_is_established(handle) {
+            return AcceptSnapshot::WouldBlock;
         }
 
         // The listener is now the connection. Swap in a fresh listener.
-        let mut net = self.net.lock().unwrap();
-        let ns = net.as_mut().unwrap(); // with_net! above established Some
         let (local, remote) = ns.tcp_endpoints(handle);
         let local_port = local.map(|(_, p)| p).unwrap_or(0);
         let new_listener = ns.tcp_open();
         if let Err(e) = ns.tcp_listen(new_listener, local_port) {
-            return Response::ReturnErrno(e);
+            ns.remove(new_listener);
+            return AcceptSnapshot::Complete(Response::ReturnErrno(e));
         }
-        drop(net);
 
         // Repoint the listening fd at the fresh listener; the established
         // handle moves to a brand-new fd.
-        let mut fs = t.proc_.files.lock().unwrap();
-        if let Some(FdEntry::Socket(e)) = fs.get_mut(fd) {
-            e.handle = new_listener;
+        let Some(FdEntry::Socket(listener)) = fs.get_mut(fd) else {
+            unreachable!("listener fd stayed locked during accept handoff");
+        };
+        listener.handle = new_listener;
+
+        // Linux treats addrlen as a socklen_t pointer, not as the capacity
+        // itself. Complete both guest-memory writes before publishing the new
+        // fd; if either faults, abort the consumed connection while leaving
+        // the replacement listener usable.
+        if addr != 0
+            && let Some((std::net::IpAddr::V4(v4), port)) = remote
+        {
+            let capacity = match child_mem::read(t.mem_pid(), addr_len, 4) {
+                Ok(bytes) => u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize,
+                Err(error) => {
+                    ns.tcp_abort(handle);
+                    ns.remove(handle);
+                    return AcceptSnapshot::Complete(Response::ReturnErrno(errno_of(&error)));
+                }
+            };
+            let bytes = socket::serialize_sockaddr_in(&SockAddrIn { ip: v4, port });
+            let copied = capacity.min(bytes.len());
+            if let Err(error) = child_mem::write(t.mem_pid(), addr, &bytes[..copied]) {
+                ns.tcp_abort(handle);
+                ns.remove(handle);
+                return AcceptSnapshot::Complete(Response::ReturnErrno(errno_of(&error)));
+            }
+            if let Err(error) =
+                child_mem::write(t.mem_pid(), addr_len, &(bytes.len() as u32).to_le_bytes())
+            {
+                ns.tcp_abort(handle);
+                ns.remove(handle);
+                return AcceptSnapshot::Complete(Response::ReturnErrno(errno_of(&error)));
+            }
         }
+        drop(net);
+
         let conn_fd = fs.install_flags(
             FdEntry::Socket(SocketEntry {
                 handle,
@@ -334,26 +699,17 @@ impl Kernel {
                 state: SockState::Connected,
                 peer: None,
                 pending_error: 0,
-                nonblocking: false,
+                // Linux accept does not inherit O_NONBLOCK from the listener;
+                // only accept4(SOCK_NONBLOCK) sets it on the new description.
+                nonblocking: flags & SOCK_NONBLOCK_C != 0,
             }),
             flags & SOCK_CLOEXEC_C != 0,
             0,
         );
         drop(fs);
 
-        // Fill the peer address if the caller asked for it.
-        if addr != 0
-            && let Some((std::net::IpAddr::V4(v4), port)) = remote
-        {
-            let bytes = socket::serialize_sockaddr_in(&SockAddrIn { ip: v4, port });
-            let n = (addr_len as usize).min(16);
-            if let Err(e) = child_mem::write(t.mem_pid(), addr, &bytes[..n]) {
-                return Response::ReturnErrno(errno_of(&e));
-            }
-            let _ = child_mem::write(t.mem_pid(), addr_len, &(n as u32).to_le_bytes());
-        }
         trace!("accept(fd={fd}) -> fd {conn_fd}");
-        Response::ReturnValue(i64::from(conn_fd))
+        AcceptSnapshot::Complete(Response::ReturnValue(i64::from(conn_fd)))
     }
 
     /// `sendto(sockfd, buf, len, flags, dest, destlen)` — `man 2 sendto`.
@@ -420,61 +776,46 @@ impl Kernel {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sys_recvfrom(
         &self,
-        t: &Task,
+        t: std::sync::Arc<Task>,
         fd: u64,
         buf: u64,
         len: u64,
         flags: u64,
         src: u64,
         srclen: u64,
-    ) -> Response {
+    ) -> Result<Response, PendingSyscall> {
         let fd = fd as u32 as i32;
         let dontwait = flags as i32 & MSG_DONTWAIT != 0;
-        let mut fs = t.proc_.files.lock().unwrap();
-        let entry = socket_entry!(fs, fd);
-        let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
-        drop(fs);
+        let (handle, kind, nonblocking) = {
+            let fs = t.proc_.files.lock().unwrap();
+            match fs.get(fd) {
+                Some(FdEntry::Socket(entry)) => {
+                    (entry.handle, entry.kind, entry.nonblocking)
+                }
+                Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+                None => return Ok(Response::ReturnErrno(errno::EBADF)),
+            }
+        };
         let nonblocking = nonblocking || dontwait;
-
-        match kind {
-            SockKind::Tcp => {
-                let deadline = if nonblocking { Some(Instant::now()) } else { None };
-                let r = with_net!(self, |ns: &mut NetStack| ns.tcp_recv(handle, len as usize, deadline));
-                match r {
-                    Ok(TcpRecv::Data(data)) => match child_mem::write(t.mem_pid(), buf, &data) {
-                        Ok(()) => Response::ReturnValue(data.len() as i64),
-                        Err(e) => Response::ReturnErrno(errno_of(&e)),
-                    },
-                    Ok(TcpRecv::Eof) => Response::ReturnValue(0),
-                    Err(e) => Response::ReturnErrno(if e == libc::ETIMEDOUT { errno::EAGAIN } else { e }),
-                }
-            }
-            SockKind::Udp => {
-                let deadline = if nonblocking { Some(Instant::now()) } else { None };
-                let r = with_net!(self, |ns: &mut NetStack| ns.udp_recv_from(handle, len as usize, deadline));
-                match r {
-                    Ok((data, ip, port)) => {
-                        if let Err(e) = child_mem::write(t.mem_pid(), buf, &data) {
-                            return Response::ReturnErrno(errno_of(&e));
-                        }
-                        if src != 0 {
-                            let bytes =
-                                socket::serialize_sockaddr_in(&SockAddrIn { ip, port });
-                            let n = (srclen as usize).min(16);
-                            if let Err(e) = child_mem::write(t.mem_pid(), src, &bytes[..n]) {
-                                return Response::ReturnErrno(errno_of(&e));
-                            }
-                            let _ = child_mem::write(
-                                t.mem_pid(),
-                                srclen,
-                                &(n as u32).to_le_bytes(),
-                            );
-                        }
-                        Response::ReturnValue(data.len() as i64)
-                    }
-                    Err(e) => Response::ReturnErrno(if e == libc::ETIMEDOUT { errno::EAGAIN } else { e }),
-                }
-            }
+        let output = RecvOutput::Flat {
+            buf,
+            len: len.min(16 * 1024 * 1024) as usize,
+            src,
+            src_len: srclen,
+        };
+        if output.capacity() == 0 && kind == SockKind::Tcp {
+            return Ok(Response::ReturnValue(0));
+        }
+        match self.recv_snapshot(&t, fd, handle, kind, &output) {
+            RecvSnapshot::Complete(response) => Ok(response),
+            RecvSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+            RecvSnapshot::Pending => Err(PendingSyscall::Recv(PendingRecv {
+                task: t,
+                fd,
+                handle,
+                kind,
+                output,
+            })),
         }
     }
 
@@ -518,92 +859,135 @@ impl Kernel {
 
     /// `recvmsg(sockfd, msghdr, flags)` — `man 2 recvmsg`. Iovecs are filled
     /// in order; `msg_flags` is set to 0; no ancillary data is produced.
-    pub(crate) fn sys_recvmsg(&self, t: &Task, fd: u64, msg: u64, flags: u64) -> Response {
+    pub(crate) fn sys_recvmsg(
+        &self,
+        t: std::sync::Arc<Task>,
+        fd: u64,
+        msg: u64,
+        flags: u64,
+    ) -> Result<Response, PendingSyscall> {
         let hdr = match child_mem::read(t.mem_pid(), msg, 56) {
             Ok(h) => h,
-            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
         };
         let name = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let name_len = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
         let iov = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
-        let iovlen = (u64::from_le_bytes(hdr[24..32].try_into().unwrap())).min(1024) as usize;
+        let iovlen_raw = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+        if iovlen_raw > 1024 {
+            return Ok(Response::ReturnErrno(errno::EINVAL));
+        }
+        let iovlen = iovlen_raw as usize;
 
-        // Total capacity across the iovecs.
         let raw = match child_mem::read(t.mem_pid(), iov, (iovlen * 16) as u64) {
             Ok(d) => d,
-            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
         };
-        let mut cap = 0u64;
+        let mut capacity = 0usize;
+        let mut iovecs = Vec::with_capacity(iovlen);
         for c in raw.chunks_exact(16) {
-            cap += u64::from_le_bytes(c[8..16].try_into().unwrap());
-        }
-
-        // Receive once (up to capacity) via the recvfrom path, into a bounce
-        // region we control: receive into our own Vec via the netstack.
-        let fd32 = fd as u32 as i32;
-        let mut fs = t.proc_.files.lock().unwrap();
-        let entry = socket_entry!(fs, fd32);
-        let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
-        drop(fs);
-        let dontwait = flags as i32 & MSG_DONTWAIT != 0 || nonblocking;
-        let deadline = if dontwait { Some(Instant::now()) } else { None };
-
-        let (data, from): (Vec<u8>, Option<SockAddrIn>) = match kind {
-            SockKind::Tcp => {
-                let r = with_net!(self, |ns: &mut NetStack| ns.tcp_recv(handle, cap as usize, deadline));
-                match r {
-                    Ok(TcpRecv::Data(d)) => (d, None),
-                    Ok(TcpRecv::Eof) => (Vec::new(), None),
-                    Err(e) => {
-                        return Response::ReturnErrno(if e == libc::ETIMEDOUT {
-                            errno::EAGAIN
-                        } else {
-                            e
-                        })
-                    }
-                }
-            }
-            SockKind::Udp => {
-                let r = with_net!(self, |ns: &mut NetStack| ns.udp_recv_from(handle, cap as usize, deadline));
-                match r {
-                    Ok((d, ip, port)) => (d, Some(SockAddrIn { ip, port })),
-                    Err(e) => {
-                        return Response::ReturnErrno(if e == libc::ETIMEDOUT {
-                            errno::EAGAIN
-                        } else {
-                            e
-                        })
-                    }
-                }
-            }
-        };
-
-        // Scatter into the iovecs.
-        let mut off = 0usize;
-        for c in raw.chunks_exact(16) {
-            if off >= data.len() {
-                break;
-            }
             let base = u64::from_le_bytes(c[0..8].try_into().unwrap());
-            let l = u64::from_le_bytes(c[8..16].try_into().unwrap()) as usize;
-            let n = l.min(data.len() - off);
-            if let Err(e) = child_mem::write(t.mem_pid(), base, &data[off..off + n]) {
-                return Response::ReturnErrno(errno_of(&e));
+            let len = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let Ok(len) = usize::try_from(len) else {
+                return Ok(Response::ReturnErrno(errno::EINVAL));
+            };
+            capacity = match capacity.checked_add(len) {
+                Some(total) => total.min(16 * 1024 * 1024),
+                None => return Ok(Response::ReturnErrno(errno::EINVAL)),
+            };
+            iovecs.push((base, len));
+        }
+
+        let fd32 = fd as u32 as i32;
+        let (handle, kind, nonblocking) = {
+            let fs = t.proc_.files.lock().unwrap();
+            match fs.get(fd32) {
+                Some(FdEntry::Socket(entry)) => {
+                    (entry.handle, entry.kind, entry.nonblocking)
+                }
+                Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+                None => return Ok(Response::ReturnErrno(errno::EBADF)),
             }
-            off += n;
+        };
+        let output = RecvOutput::Message {
+            msg,
+            iovecs,
+            capacity,
+            name,
+            name_len,
+        };
+        if output.capacity() == 0 && kind == SockKind::Tcp {
+            return Ok(Response::ReturnValue(0));
         }
-        // Update msg_name (UDP source), msg_flags = 0, msg_controllen = 0.
-        if name != 0
-            && let Some(sa) = from
-        {
-            let bytes = socket::serialize_sockaddr_in(&sa);
-            let namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
-            let n = namelen.min(16);
-            let _ = child_mem::write(t.mem_pid(), name, &bytes[..n]);
-            let _ = child_mem::write(t.mem_pid(), msg + 8, &(n as u32).to_le_bytes());
+        match self.recv_snapshot(&t, fd32, handle, kind, &output) {
+            RecvSnapshot::Complete(response) => Ok(response),
+            RecvSnapshot::Pending
+                if nonblocking || flags as i32 & MSG_DONTWAIT != 0 =>
+            {
+                Ok(Response::ReturnErrno(errno::EAGAIN))
+            }
+            RecvSnapshot::Pending => Err(PendingSyscall::Recv(PendingRecv {
+                task: t,
+                fd: fd32,
+                handle,
+                kind,
+                output,
+            })),
         }
-        let _ = child_mem::write(t.mem_pid(), msg + 48, &0i32.to_le_bytes()); // msg_flags
-        let _ = child_mem::write(t.mem_pid(), msg + 40, &0u64.to_le_bytes()); // msg_controllen
-        Response::ReturnValue(off as i64)
+    }
+
+    /// Attempt one socket receive and complete its retained guest output plan.
+    ///
+    /// The fd table remains locked through the netstack snapshot so a
+    /// concurrent close or dup2 cannot invalidate the smoltcp handle between
+    /// validation and data consumption.
+    fn recv_snapshot(
+        &self,
+        t: &Task,
+        fd: i32,
+        expected_handle: microvisor_netstack::SocketHandle,
+        expected_kind: SockKind,
+        output: &RecvOutput,
+    ) -> RecvSnapshot {
+        let fs = t.proc_.files.lock().unwrap();
+        match fs.get(fd) {
+            Some(FdEntry::Socket(entry))
+                if entry.handle == expected_handle && entry.kind == expected_kind => {}
+            Some(FdEntry::Socket(_)) => {
+                return RecvSnapshot::Complete(Response::ReturnErrno(errno::EINVAL));
+            }
+            Some(_) => return RecvSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return RecvSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+        }
+        let mut net = self.net.lock().unwrap();
+        let Some(ns) = net.as_mut() else {
+            return RecvSnapshot::Complete(Response::ReturnErrno(errno::EAFNOSUPPORT));
+        };
+        let received = match expected_kind {
+            SockKind::Tcp => match ns.tcp_recv_once(expected_handle, output.capacity()) {
+                Ok(Some(TcpRecv::Data(data))) => Some((data, None)),
+                Ok(Some(TcpRecv::Eof)) => Some((Vec::new(), None)),
+                Ok(None) => None,
+                Err(error) => {
+                    return RecvSnapshot::Complete(Response::ReturnErrno(error));
+                }
+            },
+            SockKind::Udp => match ns.udp_recv_from_once(expected_handle, output.capacity()) {
+                Ok(Some((data, ip, port))) => {
+                    Some((data, Some(SockAddrIn { ip, port })))
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    return RecvSnapshot::Complete(Response::ReturnErrno(error));
+                }
+            },
+        };
+        let Some((data, source)) = received else {
+            return RecvSnapshot::Pending;
+        };
+        drop(net);
+        drop(fs);
+        RecvSnapshot::Complete(complete_recv_output(t, output, &data, source))
     }
 
     /// Shared tail of sendmsg: destination + gathered bytes.
@@ -1088,6 +1472,93 @@ impl Kernel {
 fn entry_nonblocking(t: &Task, fd: i32) -> bool {
     let fs = t.proc_.files.lock().unwrap();
     matches!(fs.get(fd), Some(FdEntry::Socket(s)) if s.nonblocking)
+}
+
+/// Write a completed receive into its retained guest output shape.
+///
+/// `recvfrom(2)` and `recvmsg(2)` report the full source-address size even
+/// when the caller supplied a shorter buffer. Payload bytes have already
+/// been consumed from smoltcp, matching Linux's behavior when a later user
+/// memory copy faults.
+fn complete_recv_output(
+    t: &Task,
+    output: &RecvOutput,
+    data: &[u8],
+    source: Option<SockAddrIn>,
+) -> Response {
+    match output {
+        RecvOutput::Flat {
+            buf,
+            src,
+            src_len,
+            ..
+        } => {
+            if let Err(error) = child_mem::write(t.mem_pid(), *buf, data) {
+                return Response::ReturnErrno(errno_of(&error));
+            }
+            if *src != 0
+                && let Some(source) = source
+            {
+                let capacity = match child_mem::read(t.mem_pid(), *src_len, 4) {
+                    Ok(bytes) => u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize,
+                    Err(error) => return Response::ReturnErrno(errno_of(&error)),
+                };
+                let bytes = socket::serialize_sockaddr_in(&source);
+                let copied = capacity.min(bytes.len());
+                if let Err(error) = child_mem::write(t.mem_pid(), *src, &bytes[..copied]) {
+                    return Response::ReturnErrno(errno_of(&error));
+                }
+                if let Err(error) =
+                    child_mem::write(t.mem_pid(), *src_len, &(bytes.len() as u32).to_le_bytes())
+                {
+                    return Response::ReturnErrno(errno_of(&error));
+                }
+            }
+            Response::ReturnValue(data.len() as i64)
+        }
+        RecvOutput::Message {
+            msg,
+            iovecs,
+            name,
+            name_len,
+            ..
+        } => {
+            let mut offset = 0usize;
+            for (base, len) in iovecs {
+                if offset >= data.len() {
+                    break;
+                }
+                let copied = (*len).min(data.len() - offset);
+                if let Err(error) =
+                    child_mem::write(t.mem_pid(), *base, &data[offset..offset + copied])
+                {
+                    return Response::ReturnErrno(errno_of(&error));
+                }
+                offset += copied;
+            }
+            if *name != 0
+                && let Some(source) = source
+            {
+                let bytes = socket::serialize_sockaddr_in(&source);
+                let copied = (*name_len).min(bytes.len());
+                if let Err(error) = child_mem::write(t.mem_pid(), *name, &bytes[..copied]) {
+                    return Response::ReturnErrno(errno_of(&error));
+                }
+                if let Err(error) =
+                    child_mem::write(t.mem_pid(), *msg + 8, &(bytes.len() as u32).to_le_bytes())
+                {
+                    return Response::ReturnErrno(errno_of(&error));
+                }
+            }
+            if let Err(error) = child_mem::write(t.mem_pid(), *msg + 48, &0i32.to_le_bytes()) {
+                return Response::ReturnErrno(errno_of(&error));
+            }
+            if let Err(error) = child_mem::write(t.mem_pid(), *msg + 40, &0u64.to_le_bytes()) {
+                return Response::ReturnErrno(errno_of(&error));
+            }
+            Response::ReturnValue(offset as i64)
+        }
+    }
 }
 
 /// True when the caller passed timeout 0 (poll must not sleep).

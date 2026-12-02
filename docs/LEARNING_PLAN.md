@@ -544,8 +544,9 @@ and prints `node-v8-ok` under full supervision.
 > [`docs/stages/stage-14-io-pending-reactor.md`](stages/stage-14-io-pending-reactor.md).
 > The commit link is added after this stage is committed.
 
-Park poll-family readiness waits without occupying syscall workers, extending
-the explicit Stage 12 reactor without introducing an async runtime.
+Park poll-family readiness waits and blocking TCP handshakes without
+occupying syscall workers, extending the explicit Stage 12 reactor without
+introducing an async runtime.
 
 **Concepts learned**
 - Linux file wait queues and gVisor waiter registration.
@@ -561,14 +562,22 @@ the explicit Stage 12 reactor without introducing an async runtime.
 - [x] Preserve timeout, `EINTR`, pollfd output, edge, and one-shot behavior.
 - [x] Preserve destructive select fd-set output and descriptor-count behavior.
 - [x] Add a mixed poll/epoll/select worker-starvation and wakeup regression.
+- [x] Add `PendingAccept` and migrate blocking `accept` and `accept4`.
+- [x] Add a sixteen-listener accept worker-starvation regression.
+- [x] Add `PendingConnect` and migrate blocking TCP `connect`.
+- [x] Add a sixteen-connector worker-starvation regression.
+- [x] Add `PendingRecv` and migrate socket-backed `read`, `recvfrom`, and
+      `recvmsg`.
+- [x] Add a mixed sixteen-receiver starvation and wakeup regression.
 
 **Milestone:** ✅ **PASSED** (2026-12-02) — sixteen concurrent virtual-pipe
-readiness waits across all implemented readiness APIs no longer exhaust the
-eight-worker pool; an unrelated trapped clock syscall completes before the
-pipes are made readable.
+readiness waits, blocking accepts, blocking connects, or blocking socket
+receives no longer exhaust the eight-worker pool; an unrelated trapped clock
+syscall completes while those operations remain pending.
 
 **Study material**
-- `man 2 poll`, `man 2 epoll_wait`, `man 2 select`, `man 7 epoll`
+- `man 2 poll`, `man 2 epoll_wait`, `man 2 select`, `man 2 accept`,
+  `man 2 connect`, `man 2 recvfrom`, `man 2 recvmsg`, `man 7 epoll`
 - Linux `fs/select.c`, `fs/eventpoll.c`
 - gVisor: `pkg/waiter/`, `pkg/sentry/syscalls/linux/sys_poll.go`
 
