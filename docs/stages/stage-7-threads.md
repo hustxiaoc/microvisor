@@ -11,7 +11,7 @@ stalls.
 clone + virtual snapshots) and
 [Stage 6 dynamic loading](stage-6-dynamic-loading.md) (which landed the
 `futex` CONTINUE). This stage's commit:
-[`COMMIT_HASH`](https://github.com/hustxiaoc/microvisor/commit/COMMIT_HASH).
+[`102039f`](https://github.com/hustxiaoc/microvisor/commit/102039f).
 See the [learning plan](../LEARNING_PLAN.md#stage-7--threads-and-futexes).
 
 ## Concepts learned
