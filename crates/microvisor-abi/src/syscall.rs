@@ -104,12 +104,25 @@ pub const SYS_SET_ROBUST_LIST: i32 = 273;
 /// `rseq(area, len, flags, sig)` — restartable-sequences registration; glibc
 /// ≥ 2.35 performs it during startup.
 pub const SYS_RSEQ: i32 = 334;
-/// `getrandom(buf, len, flags)` — used by some libcs at startup; CONTINUES to
-/// the real kernel in Stage 1 (time/randomness virtualization is Stage 5).
+/// `getrandom(buf, len, flags)` — Stage 5: served from the Sentry's
+/// per-sandbox PRNG (seeded once from the host at spawn), never forwarded
+/// to the host pool per call.
 pub const SYS_GETRANDOM: i32 = 318;
-/// `clock_gettime(clk, ts)` — reached only when no vDSO is present (our
-/// loader provides none), so it must be answered.
+/// `clock_gettime(clk, ts)` — Stage 5: answered from the virtual clocks
+/// (rebased MONOTONIC/BOOTTIME, /proc-based CPU clocks, realtime passthrough).
 pub const SYS_CLOCK_GETTIME: i32 = 228;
+/// `clock_getres(clk, res)` — Stage 5: 1ns on every served clock.
+pub const SYS_CLOCK_GETRES: i32 = 229;
+/// `time(tloc)` — Stage 5: realtime seconds through the virtual clocks.
+pub const SYS_TIME: i32 = 201;
+/// `gettimeofday(tv, tz)` — Stage 5: realtime microseconds, tz ignored.
+pub const SYS_GETTIMEOFDAY: i32 = 96;
+/// `nanosleep(req, rem)` — Stage 5: Sentry-side sliced sleep, interruptible
+/// by caught signals (EINTR + rem), replacing the Stage 4 CONTINUE.
+pub const SYS_NANOSLEEP: i32 = 230;
+/// `clock_nanosleep(clk, flags, req, rem)` — Stage 5: like `nanosleep`,
+/// plus TIMER_ABSTIME against REALTIME/MONOTONIC.
+pub const SYS_CLOCK_NANOSLEEP: i32 = 243;
 /// `ppoll(fds, nfds, timeout_ts, sigmask, sigsetsize)` — what glibc's
 /// `poll(3)` actually invokes.
 pub const SYS_PPOLL: i32 = 271;
@@ -222,15 +235,149 @@ pub const SYS_WAITID: i32 = 247;
 // time virtualization; sleeping is thread-local so CONTINUE is exact).
 // ---------------------------------------------------------------------------
 
-/// `nanosleep(req, rem)` — pass-through.
-pub const SYS_NANOSLEEP: i32 = 230;
-/// `clock_nanosleep(clk, flags, req, rem)` — pass-through.
-pub const SYS_CLOCK_NANOSLEEP: i32 = 243;
 /// `sched_yield()` — pass-through.
 pub const SYS_SCHED_YIELD: i32 = 24;
-/// `gettimeofday(tv, tz)` — pass-through.
-pub const SYS_GETTIMEOFDAY: i32 = 96;
 /// `times(buf)` — pass-through.
 pub const SYS_TIMES: i32 = 100;
 /// `getrusage(who, buf)` — pass-through.
 pub const SYS_GETRUSAGE: i32 = 98;
+// (`nanosleep` 230 / `clock_nanosleep` 243 moved to the Stage 5 virtual
+// group: sleeps are Sentry-side so caught signals can interrupt them.)
+
+// ---------------------------------------------------------------------------
+// Stage 5: mutating file surface + statx (numbers per asm/unistd_64.h)
+// ---------------------------------------------------------------------------
+
+/// `fsync(fd)` — Stage 5: Gofer fid sync; stdio/pre-jump CONTINUE.
+pub const SYS_FSYNC: i32 = 74;
+/// `fdatasync(fd)` — Stage 5: like `fsync`, data-only.
+pub const SYS_FDATASYNC: i32 = 75;
+/// `truncate(path, len)` — Stage 5: path-based size setattr via the Gofer.
+pub const SYS_TRUNCATE: i32 = 76;
+/// `ftruncate(fd, len)` — Stage 5: fid-based size setattr.
+pub const SYS_FTRUNCATE: i32 = 77;
+/// `rename(old, new)` — legacy form of `renameat`.
+pub const SYS_RENAME: i32 = 82;
+/// `symlink(target, path)` — legacy form of `symlinkat`.
+pub const SYS_SYMLINK: i32 = 88;
+/// `chmod(path, mode)` — legacy form of `fchmodat2`; never applies the umask.
+pub const SYS_CHMOD: i32 = 90;
+/// `fchmod(fd, mode)` — fid-based mode setattr.
+pub const SYS_FCHMOD: i32 = 91;
+/// `chown(path, uid, gid)` — `fchownat` without NOFOLLOW.
+pub const SYS_CHOWN: i32 = 92;
+/// `fchown(fd, uid, gid)` — fid-based uid/gid setattr.
+pub const SYS_FCHOWN: i32 = 93;
+/// `lchown(path, uid, gid)` — `fchownat` + `AT_SYMLINK_NOFOLLOW`.
+pub const SYS_LCHOWN: i32 = 94;
+/// `fchownat(dirfd, path, uid, gid, flags)`.
+pub const SYS_FCHOWNAT: i32 = 260;
+/// `renameat(olddirfd, old, newdirfd, new)`.
+pub const SYS_RENAMEAT: i32 = 264;
+/// `symlinkat(target, dirfd, path)`.
+pub const SYS_SYMLINKAT: i32 = 266;
+/// `fchmodat(dirfd, path, mode)` — flags are ignored (documented), like the
+/// Gofer's own faccessat2 handling; glibc ≥ 2.40 uses `fchmodat2`.
+pub const SYS_FCHMODAT: i32 = 268;
+/// `renameat2(..., flags)` — RENAME_NOREPLACE/EXCHANGE/WHITEOUT pass through.
+pub const SYS_RENAMEAT2: i32 = 316;
+/// `statx(dirfd, path, flags, mask, struct statx *)` — BASIC_STATS subset.
+pub const SYS_STATX: i32 = 332;
+/// `fchmodat2(dirfd, path, mode, flags)` — glibc ≥ 2.40's chmod entry.
+pub const SYS_FCHMODAT2: i32 = 452;
+/// `syncfs(fd)` — Stage 5: answered as a global flush (sync(2)).
+pub const SYS_SYNCFS: i32 = 306;
+
+// ---------------------------------------------------------------------------
+// Stage 5: legacy path forms, process-misc, and the top-200 sweep
+// ---------------------------------------------------------------------------
+
+/// `readv(fd, iov, iovcnt)` — Stage 5: per-iovec reads with the kernel's
+/// short-read stop rule.
+pub const SYS_READV: i32 = 19;
+/// `pread64(fd, buf, count, pos)` — positioned read (9P is positioned
+/// natively, so the Sentry skips the cursor).
+pub const SYS_PREAD64: i32 = 17;
+/// `pwrite64(fd, buf, count, pos)` — positioned write.
+pub const SYS_PWRITE64: i32 = 18;
+/// `select(nfds, rfds, wfds, efds, timeout)` — Stage 5: translated onto the
+/// poll readiness core.
+pub const SYS_SELECT: i32 = 23;
+/// `pselect6(...)` — like `select`, timespec timeout; sigmask ignored (the
+/// ppoll caveat).
+pub const SYS_PSELECT6: i32 = 270;
+/// `mremap(old, old_len, new_len, flags, new_addr)` — Stage 5: arena
+/// shrink/grow/move.
+pub const SYS_MREMAP: i32 = 25;
+/// `msync(addr, len, flags)` — Stage 5: no-op success (arena pages are
+/// anonymous; there is nothing to flush).
+pub const SYS_MSYNC: i32 = 26;
+/// `madvise(addr, len, advice)` — Stage 5: no-op success (documented).
+pub const SYS_MADVISE: i32 = 28;
+/// `fadvise64(fd, off, len, advice)` — Stage 5: no-op success (documented).
+pub const SYS_FADVISE64: i32 = 221;
+/// `flock(fd, op)` — Stage 5: no-op success, consistent with the stubbed
+/// fcntl advisory locks (documented divergence).
+pub const SYS_FLOCK: i32 = 73;
+/// `mkdir(path, mode)` — legacy form of `mkdirat`.
+pub const SYS_MKDIR: i32 = 83;
+/// `rmdir(path)` — `unlinkat` with `AT_REMOVEDIR`.
+pub const SYS_RMDIR: i32 = 84;
+/// `link(old, new)` — legacy form of `linkat` (hard links via the Gofer).
+pub const SYS_LINK: i32 = 86;
+/// `unlink(path)` — legacy form of `unlinkat`.
+pub const SYS_UNLINK: i32 = 87;
+/// `linkat(olddirfd, old, newdirfd, new, flags)`.
+pub const SYS_LINKAT: i32 = 265;
+/// `setuid(uid)` / `setgid(gid)` — accepted only for the real uid/gid
+/// (the sandbox shares the Sentry's credentials); anything else is EPERM.
+pub const SYS_SETUID: i32 = 105;
+pub const SYS_SETGID: i32 = 106;
+/// `setreuid(ruid, euid)` / `setregid(rgid, egid)`.
+pub const SYS_SETREUID: i32 = 113;
+pub const SYS_SETREGID: i32 = 114;
+/// `setresuid(r, e, s)` / `setresgid(r, e, s)`.
+pub const SYS_SETRESUID: i32 = 117;
+pub const SYS_SETRESGID: i32 = 119;
+/// `getgroups(size, list)` — CONTINUE (real supplementary groups).
+pub const SYS_GETGROUPS: i32 = 115;
+/// `setgroups(size, list)` — CONTINUE (the unprivileged host answers EPERM,
+/// which is exactly right).
+pub const SYS_SETGROUPS: i32 = 116;
+/// `sysinfo(info)` — Stage 5: virtual (sandbox uptime, host-derived memory).
+pub const SYS_SYSINFO: i32 = 99;
+/// `getrlimit(res, old)` / `setrlimit(res, new)` — the per-process virtual
+/// rlimit table (`prlimit64` is the same table with an explicit pid).
+pub const SYS_GETRLIMIT: i32 = 97;
+pub const SYS_SETRLIMIT: i32 = 160;
+/// `prctl(option, ...)` — Stage 5: name, dumpable, seccomp-mode, no_new_privs.
+pub const SYS_PRCTL: i32 = 157;
+/// `sched_setparam` / `sched_getparam` — Stage 5: SCHED_OTHER stubs.
+pub const SYS_SCHED_SETPARAM: i32 = 142;
+pub const SYS_SCHED_GETPARAM: i32 = 143;
+/// `sched_setscheduler` / `sched_getscheduler` — Stage 5: SCHED_OTHER stubs.
+pub const SYS_SCHED_SETSCHEDULER: i32 = 144;
+pub const SYS_SCHED_GETSCHEDULER: i32 = 145;
+/// `capget(hdr, data)` / `capset(hdr, data)` — Stage 5: report/accept an
+/// all-zero capability set (the sandbox holds no capabilities).
+pub const SYS_CAPGET: i32 = 125;
+pub const SYS_CAPSET: i32 = 126;
+/// `getpriority(which, who)` / `setpriority(...)` — Stage 5: 0 / no-op.
+pub const SYS_GETPRIORITY: i32 = 140;
+pub const SYS_SETPRIORITY: i32 = 141;
+/// `sched_setaffinity(pid, size, mask)` / `sched_getaffinity(...)` —
+/// Stage 5: report all online CPUs; setting is a validated no-op.
+pub const SYS_SCHED_SETAFFINITY: i32 = 203;
+pub const SYS_SCHED_GETAFFINITY: i32 = 204;
+/// `getcpu(cpu, node, cache)` — Stage 5: always CPU 0, node 0.
+pub const SYS_GETCPU: i32 = 309;
+/// `memfd_create(name, flags)` — Stage 5: an anonymous writable MemFile.
+pub const SYS_MEMFD_CREATE: i32 = 319;
+/// `mount(...)` / `umount2(...)` — refused EPERM, the native answer for an
+/// unprivileged caller (gVisor virtualizes tmpfs; we do not — documented).
+pub const SYS_MOUNT: i32 = 165;
+pub const SYS_UMOUNT2: i32 = 166;
+/// `unshare(flags)` / `setns(fd, nstype)` — refused ENOSYS by design
+/// (namespaces are the one thing a user-space kernel cannot fake cheaply).
+pub const SYS_UNSHARE: i32 = 272;
+pub const SYS_SETNS: i32 = 308;

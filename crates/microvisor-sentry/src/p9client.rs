@@ -28,11 +28,29 @@ pub struct P9Client {
     open: bool,
 }
 
+/// The field set of a path-based setattr request (see
+/// [`microvisor_abi::p9::TMessage::SetattrPath`]): which attributes to
+/// change and their values. Grouped so the client method stays readable.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PathSetattr {
+    /// `AT_SYMLINK_NOFOLLOW` semantics for the final component.
+    pub nofollow: bool,
+    /// `SETATTR_*` selector bits.
+    pub mask: u32,
+    /// New mode (when `SETATTR_MODE` is set).
+    pub mode: u32,
+    /// New uid (when `SETATTR_UID` is set).
+    pub uid: u32,
+    /// New gid (when `SETATTR_GID` is set).
+    pub gid: u32,
+    /// New size (when `SETATTR_SIZE` is set).
+    pub size: u64,
+}
+
 /// One open file description for a Gofer-backed openat(2). Fork and dup
 /// share both its positioned-I/O cursor and the lifetime of its 9P fid.
 #[derive(Debug)]
-pub struct OpenFile {
-    pub(crate) fid: u32,
+pub struct OpenFile {    pub(crate) fid: u32,
     pub(crate) offset: Mutex<u64>,
     client: Weak<Mutex<P9Client>>,
 }
@@ -167,6 +185,10 @@ impl P9Client {
 
     /// `Tgetattr` by path.
     pub fn getattr_path(&mut self, path: &str, nofollow: bool) -> io::Result<Vec<u8>> {
+        // Wire wart: an empty path means "stat by fid" in this dialect, so
+        // the root (root-relative "") travels as "." — the Gofer's
+        // open_confined maps "." to the root itself.
+        let path = if path.is_empty() { "." } else { path };
         match self.transact(&TMessage::Getattr {
             fid: u32::MAX,
             path: path.into(),
@@ -223,6 +245,77 @@ impl P9Client {
         })? {
             RMessage::Unlinkat => Ok(()),
             other => Err(io::Error::other(format!("bad unlinkat reply: {other:?}"))),
+        }
+    }
+
+    /// `Tsymlink`: create `path` pointing at `target`.
+    pub fn symlink(&mut self, target: &str, path: &str) -> io::Result<()> {
+        match self.transact(&TMessage::Symlink {
+            target: target.into(),
+            path: path.into(),
+        })? {
+            RMessage::Symlink => Ok(()),
+            other => Err(io::Error::other(format!("bad symlink reply: {other:?}"))),
+        }
+    }
+
+    /// `Tsetattr`: mutate the fields selected by `mask` on an open fid.
+    pub fn setattr(
+        &mut self,
+        fid: u32,
+        mask: u32,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        size: u64,
+    ) -> io::Result<()> {
+        match self.transact(&TMessage::Setattr { fid, mask, mode, uid, gid, size })? {
+            RMessage::Setattr => Ok(()),
+            other => Err(io::Error::other(format!("bad setattr reply: {other:?}"))),
+        }
+    }
+
+    /// `TsetattrPath`: path-based chmod/chown/truncate, confined in the Gofer.
+    pub fn setattr_path(&mut self, path: &str, a: &PathSetattr) -> io::Result<()> {
+        match self.transact(&TMessage::SetattrPath {
+            path: path.into(),
+            nofollow: u8::from(a.nofollow),
+            mask: a.mask,
+            mode: a.mode,
+            uid: a.uid,
+            gid: a.gid,
+            size: a.size,
+        })? {
+            RMessage::SetattrPath => Ok(()),
+            other => Err(io::Error::other(format!("bad setattr-path reply: {other:?}"))),
+        }
+    }
+
+    /// `Tfsync` on an open fid (`datasync` selects fdatasync).
+    pub fn fsync(&mut self, fid: u32, datasync: bool) -> io::Result<()> {
+        match self.transact(&TMessage::Fsync { fid, datasync: u8::from(datasync) })? {
+            RMessage::Fsync => Ok(()),
+            other => Err(io::Error::other(format!("bad fsync reply: {other:?}"))),
+        }
+    }
+
+    /// `Trename`: `renameat2(2)` between two root-relative paths.
+    pub fn rename(&mut self, old: &str, new: &str, flags: u32) -> io::Result<()> {
+        match self.transact(&TMessage::Rename {
+            old: old.into(),
+            new: new.into(),
+            flags,
+        })? {
+            RMessage::Rename => Ok(()),
+            other => Err(io::Error::other(format!("bad rename reply: {other:?}"))),
+        }
+    }
+
+    /// `Tlink`: hard link `old` to `new`, both root-relative.
+    pub fn link(&mut self, old: &str, new: &str) -> io::Result<()> {
+        match self.transact(&TMessage::Link { old: old.into(), new: new.into() })? {
+            RMessage::Link => Ok(()),
+            other => Err(io::Error::other(format!("bad link reply: {other:?}"))),
         }
     }
 

@@ -1,0 +1,120 @@
+# Stage 5 Design Boundaries
+
+Deliberate divergences from native Linux and from gVisor introduced by the
+Stage 5 consolidation work. Each entry names the mechanism, the divergence,
+and the reason. See `security-boundary.md` for the privilege analysis and
+`docs/syscalls.md` for the per-syscall matrix.
+
+## Time and randomness
+
+- **CLOCK_MONOTONIC/BOOTTIME are rebased to sandbox uptime.** The guest sees
+  its own uptime, not the host's; this is the one clock behavior gVisor also
+  virtualizes. CLOCK_REALTIME passes the wall clock through (gVisor can warp
+  it; we do not). CPU clocks are read from `/proc/<pid>/stat` so they measure
+  the sandboxed task, not the Sentry.
+- **No vDSO.** Every clock read is a trapped syscall. gVisor emulates the
+  vDSO for speed; correctness is identical, performance is not the goal.
+- **Sleeps occupy a Sentry worker.** `nanosleep`/`clock_nanosleep` are served
+  by a sliced host sleep polling the virtual pending-signal set (2 ms
+  granularity), so caught signals interrupt with `EINTR` + `rem`. A plain
+  CONTINUE could not do that (no notification is in flight mid-sleep), at
+  the cost of one worker per sleeper — the same trade `rt_sigsuspend` makes.
+  The 4-arg `nanosleep` ABI (nr 230 = `clock_nanosleep` in the kernel, used
+  by glibc ≥ 2.36) shares the engine.
+- **getrandom is a per-sandbox xoshiro256\*\*.** Seeded once from the host at
+  spawn; `GRND_RANDOM` draws from the same pool (Linux keeps a separate one),
+  `GRND_NONBLOCK` is a no-op (the generator is always seeded), and the PRNG
+  is not a CSPRNG — acceptable only because this is not a security boundary.
+
+## ioctls and the terminal
+
+- **No devpts.** gVisor implements terminals in the Sentry; we CONTINUE a
+  vetted terminal ioctl set (`TCGETS`, `TCSETS[W/F]`, `TIOCGWINSZ`,
+  `TIOCSWINSZ`, `TIOCGPGRP`, `TIOCSPGRP`, `TIOCGSID`, `TIOCEXCL`, `TIOCNXCL`,
+  `FIONREAD`) on stdio/pre-jump fds to the real kernel. A pty is honestly a
+  pty (isatty, window size, raw mode all work); a pipe answers `ENOTTY`
+  natively. Divergences: guest termios mutations are host-visible (the
+  supervisor saves/restores the tty around interactive runs; a SIGKILLed
+  supervisor cannot restore), terminal state is host-wide rather than
+  per-session, and `SIGWINCH` is not synthesized on `TIOCSWINSZ`.
+- **Unknown ioctls are `ENOTTY` everywhere**, never forwarded. Per-kind
+  support: pipes answer `FIONREAD` with the buffered count; regular files
+  answer `size − position`; TCP sockets answer `FIONREAD` from the smoltcp
+  receive queue; `FIONBIO` mutates the slot's nonblocking flag;
+  `FIOASYNC` is a no-op.
+
+## File surface
+
+- **Mutations go through 9P extensions**, not a VFS: `Tsetattr` (fid-based
+  mode/uid/gid/size), `TsetattrPath` (parent-confined `fchmodat`/`fchownat`/
+  `truncate`), `Trename` (`renameat2` flags pass through), `Tsymlink`,
+  `Tlink`, `Tfsync`. Path-based mode changes cannot use `O_PATH` + `fchmod`
+  (EBADF before kernel 6.6) and `fchmodat2` does not exist before 6.6, so
+  the Gofer opens the parent confined and applies by name — the same
+  confinement pattern as Stage 2's `mkdir`/`unlink`.
+- **`statx` reports `STATX_BASIC_STATS` only** — no birth time, no
+  attributes (several real filesystems do the same).
+- **Advisory locking is a stub.** `flock` and the `fcntl` lock commands
+  succeed without locking (carried over from Stage 4, now explicit).
+- **`chmod` never applies the umask** (matching Linux); `mkdir`/`open` with
+  `O_CREAT` do.
+- **Hard links and renames stay inside the root** (both parents confined);
+  `linkat`'s `AT_SYMLINK_FOLLOW` is not honored.
+- **Root-path edge cases**: `mkdir("/")` is `EEXIST` (busybox `mkdir -p`
+  walks from `/`); path-based `stat` of `/` travels as `.` on the wire
+  because empty-path-means-by-fid in our 9P dialect.
+
+## Process introspection and policy
+
+- **rlimits are a stored fiction**: get/set round-trip per process, defaults
+  match common shell values (NOFILE 1024, STACK 8 MiB), nothing is enforced
+  (gVisor enforces NOFILE; policing every fd install is future work).
+- **Credential syscalls accept only the real ids.** The sandbox shares the
+  Sentry's uid/gid; `set*id` to anything else is `EPERM` — the same answer
+  an unprivileged native process gets. `getgroups`/`setgroups` CONTINUE (the
+  real kernel's answer is the honest one).
+- **Scheduling is cosmetic**: `sched_getaffinity` reports all online CPUs,
+  setters are validated no-ops, policy is always `SCHED_OTHER`,
+  `getpriority` returns 0 (encoded as 20 on the wire, per the syscall ABI),
+  `getcpu` is always CPU 0.
+- **Capabilities are all zero**; `capset` of anything nonzero is `EPERM`,
+  `PR_CAPBSET_DROP` is `EPERM` (no CAP_SETPCAP), `PR_CAPBSET_READ` is 1.
+- **`uname` is virtual** (`microvisor`/`sandbox`/`5.15.microvisor`);
+  `sysinfo` reports sandbox uptime with host-derived memory totals.
+- **mount/umount2 → EPERM** (the native unprivileged answer; gVisor
+  virtualizes tmpfs, we deliberately do not). **unshare/setns → ENOSYS**
+  (namespaces cannot be faked cheaply).
+
+## Signals and waiting
+
+- **SIGCHLD is synthesized from `/proc` zombie polling.** Children are real
+  kernel children, so the kernel posts real SIGCHLD — but the parent's
+  disposition is virtual, so the real signal is ignored. The virtual
+  `rt_sigsuspend` loop polls `/proc/<tid>/task/<tid>/children` for a zombie
+  and posts a virtual SIGCHLD, which is exactly the moment Linux delivers
+  it (exit status ready). Covers every death cause without exit-path
+  bookkeeping; the poll interval (5 ms) bounds the wakeup latency.
+- **`sigsuspend` restores the old mask at delivery time**, not at wake time
+  (POSIX: the handler runs with the temporary mask). The restore rides the
+  delivery path (`SignalState::suspend_restore`); a sigsuspend whose waker
+  is a default-action signal applies the same rule.
+- **Blocking `poll`/`select` are signal-interruptible** (`EINTR`), matching
+  Linux; previously they slept through virtual signals.
+
+## Misc
+
+- **`/dev/null` and `/dev/zero` are virtual device nodes** in the Sentry
+  (reads EOF/zeros, writes vanish); no host device is touched. Other `/dev`
+  paths resolve through the Gofer like any file.
+- **`memfd_create` is an anonymous in-Sentry file** (a writable MemFile):
+  read/write/`ftruncate` work, dup/fork share content; `MFD_HUGETLB` and
+  seals are refused (`F_ADD_SEALS` → `EINVAL`), matching a memfd without
+  `MFD_ALLOW_SEALING` closely enough for glibc's probes.
+- **`mremap` is arena-only**: shrink frees the tail, grow takes the adjacent
+  free range when possible, `MREMAP_MAYMOVE` relocates via a child-memory
+  copy; `MREMAP_FIXED` is refused.
+- **`select`/`pselect6` share the pollfd readiness core**; the except set is
+  never reported (no OOB data exists), and `pselect6`'s sigmask is ignored
+  (the `ppoll` caveat).
+- **`syncfs` is a global `sync(2)`** — honest enough for a single-root
+  sandbox.

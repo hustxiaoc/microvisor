@@ -28,9 +28,12 @@
 pub mod child_mem;
 pub mod exec;
 pub mod fs;
+pub mod fsops;
 pub mod handlers;
+pub mod ioctl;
 pub mod loader;
 pub mod mem;
+pub mod misc;
 pub mod p9client;
 pub mod pollables;
 pub mod process;
@@ -40,6 +43,7 @@ pub mod signal;
 pub mod sock;
 pub mod supervisor;
 pub mod task;
+pub mod time;
 
 /// Trace logging, enabled when `RUST_LOG` contains `trace` or `debug`
 /// (matching the README's `RUST_LOG=microvisor=trace` invocation). Kept

@@ -12,6 +12,42 @@ Legend:
   thread-local; each entry names the stage that will virtualize it)
 - 🟡 **partial** — implemented for a subset of cases; the rest is refused
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
+- ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
+
+## Stage 5 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `clock_gettime`, `clock_getres`, `time`, `gettimeofday` | 228, 229, 201, 96 | ✅ | Virtual clocks: rebased MONOTONIC/BOOTTIME, realtime passthrough, CPU clocks from `/proc/<pid>/stat`; 1ns resolution. |
+| `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Sentry-side sliced sleep; caught signals interrupt with `EINTR` + `rem`. Nr 230 uses the kernel's 4-arg ABI (glibc ≥ 2.36). Occupies a worker per sleeper. |
+| `getrandom` | 318 | ✅ | Per-sandbox xoshiro256** seeded once at spawn; `GRND_RANDOM` same pool, `GRND_NONBLOCK` no-op (documented). |
+| `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set CONTINUEs on stdio (isatty, termios, winsize, pgrp), pipes/files/TCP answer `FIONREAD`, `FIONBIO` works, rest `ENOTTY`. |
+| `chmod`, `fchmod`, `fchmodat`, `fchmodat2` | 90, 91, 268, 452 | ✅ | Path form via confined parent + `fchmodat`; fid form via 9P `Tsetattr`. No umask (correct). |
+| `chown`, `lchown`, `fchown`, `fchownat` | 92–94, 260 | ✅ | Same two paths; `-1` fields unchanged. |
+| `truncate`, `ftruncate` | 76, 77 | ✅ | Path form opens writable in the Gofer; fid form via `Tsetattr`; memfd resizes in-Sentry. |
+| `rename`, `renameat`, `renameat2` | 82, 264, 316 | ✅ | Both parents confined; RENAME_* flags pass through. |
+| `symlink`, `symlinkat`, `link`, `linkat` | 88, 266, 86, 265 | ✅ | Target stored verbatim; hard links confined; `AT_SYMLINK_FOLLOW` refused. |
+| `fsync`, `fdatasync`, `syncfs` | 74, 75, 306 | ✅ | Fid sync via `Tfsync`; `syncfs` is a global `sync(2)`. |
+| `statx` | 332 | 🟡 | `STATX_BASIC_STATS` only (no btime/attributes); `AT_EMPTY_PATH` works. |
+| `readv`, `pread64`, `pwrite64` | 19, 17, 18 | ✅ | Per-iovec reads with the kernel's short-read stop rule; positioned I/O is native to 9P. |
+| `select`, `pselect6` | 23, 270 | 🟡 | Shares the pollfd readiness core; except-set never reported; sigmask ignored. |
+| `mremap` | 25 | 🟡 | Arena only: shrink in place, grow into adjacent free range, `MREMAP_MAYMOVE` relocates; no `MREMAP_FIXED`. |
+| `memfd_create` | 319 | 🟡 | Anonymous writable MemFile; no hugetlb, no seals. |
+| `uname` | 63 | ✅ | Virtual utsname (`microvisor`/`sandbox`/`5.15.microvisor`). |
+| `sysinfo` | 99 | ✅ | Sandbox uptime, host-derived memory, live task count. |
+| `prlimit64`, `getrlimit`, `setrlimit` | 302, 97, 160 | 🟡 | Per-process stored table with sane defaults; **not enforced** (documented). |
+| `prctl` | 157 | 🟡 | Name get/set, dumpable, seccomp-mode=2, no_new_privs, capbset; rest `EINVAL`. |
+| `sched_getaffinity`, `sched_setaffinity` | 204, 203 | 🟡 | Reports all online CPUs; setter is a validated no-op. |
+| `sched_get/setparam`, `sched_get/setscheduler` | 143, 142, 145, 144 | 🟡 | `SCHED_OTHER` stubs; nonzero priority `EINVAL`. |
+| `capget`, `capset` | 125, 126 | 🟡 | All-zero capability set; nonzero `capset` → `EPERM`. |
+| `getcpu`, `getpriority`, `setpriority` | 309, 140, 141 | ✅ | CPU 0/node 0; priority 0 (wire-encoded +20); setter validated no-op. |
+| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid` | 105, 106, 113, 114, 117, 119 | 🟡 | Only the real ids accepted (no user namespace); anything else `EPERM`. |
+| `getgroups`, `setgroups` | 115, 116 | 🔁 | Real groups; `setgroups` EPERM from the unprivileged host is the honest answer. |
+| `flock`, `fadvise64`, `madvise`, `msync` | 73, 221, 28, 26 | 🟡 | Documented no-ops (advisory locking stays stubbed). |
+| `mount`, `umount2` | 165, 166 | ⛔ | `EPERM` — the native unprivileged answer; no tmpfs virtualization. |
+| `unshare`, `setns` | 272, 308 | ⛔ | `ENOSYS` by design (namespaces). |
+| `/dev/null`, `/dev/zero` | via `openat` | ✅ | Virtual device nodes in the Sentry; no host device touched. |
+| `mkdir`, `rmdir`, `unlink` (legacy nrs) | 83, 84, 87 | ✅ | Aliases of the `*at` handlers; `mkdir("/")` is `EEXIST`. |
 
 ## Stage 4 coverage (additions)
 
@@ -105,14 +141,26 @@ Legend:
   arrives with the real VFS.
 - **The Gofer process is not itself sandboxed** (no chroot/namespaces —
   unprivileged Microvisor can't). Its attack surface is one file; gVisor
-  strips its gofer's mount namespace via the privileged `runsc`.
+  strips its gofer's mount namespace via the privileged `runsc`. See
+  [`design/security-boundary.md`](design/security-boundary.md).
 - **x32 ABI leak** (from Stage 0, still open): x32 syscalls fall through to
   USER_NOTIF and are refused as unknown numbers — fail closed, but should
   become an explicit arch check.
 - **TOCTOU on child memory**: `process_vm_readv` copies race with a
-  (future) multi-threaded child. Safe today (single-threaded, blocked);
-  Stage 4 must revisit.
+  multi-threaded child. Safe while children are single-threaded and blocked;
+  Stage 4 made children real, so the race is real — handlers that
+  validate-then-use a buffer are exposed. gVisor answers with
+  `HostMemory` copying rules.
 - **Arenas never shrink**: `munmap` in the arena updates only the free
   list; pages stay mapped. Toy scope, documented in `sentry::mem`.
 - **Grandchild lifetime**: catchable CLI signals trigger process-group cleanup.
   `SIGKILL` of the supervisor does not guarantee descendant cleanup.
+- **rlimits are a stored fiction** (Stage 5): get/set round-trips work;
+  nothing enforces them.
+- **Terminal state is host-wide** (Stage 5): guest termios changes touch the
+  CLI's terminal; the supervisor restores it only on the clean exit path.
+- **The sandbox PRNG is not a CSPRNG** (Stage 5): xoshiro256** is fine for a
+  learning sandbox and unacceptable for anything else.
+- **SIGCHLD wakeup latency** (Stage 5): the virtual sigsuspend discovers
+  child death by polling `/proc` every 5 ms, so `wait` can lag a child exit
+  by up to one interval.

@@ -313,6 +313,12 @@ impl NetStack {
         }
     }
 
+    /// Bytes pending in a TCP socket's receive buffer (FIONREAD).
+    pub fn tcp_recv_queue(&mut self, h: SocketHandle) -> usize {
+        self.poll_once();
+        self.sockets.get_mut::<tcp::Socket>(h).recv_queue()
+    }
+
     /// Orderly close (FIN).
     pub fn tcp_close(&mut self, h: SocketHandle) {
         self.sockets.get_mut::<tcp::Socket>(h).close();

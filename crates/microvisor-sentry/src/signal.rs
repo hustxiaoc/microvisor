@@ -395,13 +395,32 @@ pub fn sys_rt_sigsuspend(k: &Kernel, t: &Task, mask_ptr: u64, sigsetsize: u64) -
     // Wait until a pending signal becomes deliverable under the new mask,
     // then deliver through the normal answer path (EINTR + trampoline).
     loop {
+        // A child of this process dying is a SIGCHLD the Sentry must
+        // synthesize: the child is a REAL kernel child, so the kernel posts
+        // a real SIGCHLD — but the parent's SIGCHLD disposition is virtual
+        // (we never installed a real handler), so the real signal is
+        // ignored and would never wake this loop. Poll the kernel's own
+        // zombie list instead: a child in state Z has an exit status ready
+        // for the parent's wait4, which is exactly the moment Linux delivers
+        // SIGCHLD. This covers every death cause (exit, kill, fault) with
+        // no exit-path bookkeeping.
+        if has_zombie_child(t.real_tid) {
+            let mut signals = t.proc_.signals.lock().unwrap();
+            if signals.handler_of(SIGCHLD) > SIG_DFL {
+                signals.pending = sigaddset(signals.pending, SIGCHLD);
+            }
+        }
         let deliverable = {
             let signals = t.proc_.signals.lock().unwrap();
             signals.pending & !signals.mask
         };
         if deliverable != 0 {
+            // POSIX sigsuspend: the old mask is restored only AFTER the
+            // waking handler runs. Leave the temporary (new) mask in place
+            // so deliver_on_answer sees the signal as deliverable, and defer
+            // the restore to delivery time (see SignalState::suspend_restore).
             let mut signals = t.proc_.signals.lock().unwrap();
-            signals.mask = old_mask;
+            signals.suspend_restore = Some(old_mask);
             drop(signals);
             // deliver_on_answer runs after we return, sees the pending
             // signal, and answers EINTR with the trampoline staged.
@@ -411,9 +430,35 @@ pub fn sys_rt_sigsuspend(k: &Kernel, t: &Task, mask_ptr: u64, sigsetsize: u64) -
     }
 }
 
+/// Does `tid` have a child in zombie state? Reads the kernel's
+/// `/proc/<tid>/task/<tid>/children` list (CONFIG_PROC_CHILDREN, standard
+/// on desktop/server kernels) and checks each child's state field. Any
+/// error (task gone, children file absent) means "no".
+fn has_zombie_child(tid: i32) -> bool {
+    let Ok(children) = std::fs::read_to_string(format!("/proc/{tid}/task/{tid}/children")) else {
+        return false;
+    };
+    children.split_whitespace().any(|pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit(')').next().map(str::to_owned))
+            .and_then(|tail| tail.split_whitespace().next().map(str::to_owned))
+            .is_some_and(|state| state == "Z")
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Delivery on the answer path
 // ---------------------------------------------------------------------------
+
+/// Does the task have a signal that would deliver right now (pending and
+/// unblocked)? Shared by the nanosleep engine (`crate::time`), which must
+/// notice interrupts while no notification is in flight, and by
+/// `deliver_on_answer` below.
+pub fn deliverable_pending(t: &Task) -> bool {
+    let signals = t.proc_.signals.lock().unwrap();
+    signals.pending & !signals.mask != 0
+}
 
 /// Wrap the computed answer: if the task has a deliverable pending signal,
 /// stage it and raise the reserved SIGUSR2. Preserve completed emulated
@@ -433,6 +478,16 @@ pub fn deliver_on_answer(t: &Task, response: Response) -> Response {
         let signo = deliverable.trailing_zeros() as i32 + 1;
         (signo, signals.actions[signo as usize - 1])
     };
+    // A sigsuspend that woke for this delivery gets its old mask back now
+    // (POSIX: the restore happens after the handler runs — and the handler
+    // runs entirely inside the staged frame, so "at delivery" is the only
+    // hook we get).
+    {
+        let mut signals = t.proc_.signals.lock().unwrap();
+        if let Some(old) = signals.suspend_restore.take() {
+            signals.mask = old;
+        }
+    }
     if action.handler <= SIG_IGN {
         let mut signals = t.proc_.signals.lock().unwrap();
         signals.pending = sigdelset(signals.pending, signo);

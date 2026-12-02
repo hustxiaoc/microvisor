@@ -214,11 +214,14 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 | `echo`, `true`, `false` (static builds) | 1 | 🟡 works for static binaries |
 | `cat`, `ls`, `head` | 2 | ✅ passing (cat, ls) |
 | Path confinement (`..`, symlink escapes) | 2 | ✅ tested |
-| Shell scripts (`sh -c`) | 2 | ⬜ planned (needs Stage 4 processes) |
+| Shell scripts (`sh -c`) | 4 | ✅ passing (minish pipeline) |
 | TCP client (HTTP GET) | 3 | ✅ passing |
 | UDP client (echo) | 3 | ✅ passing |
-| Multi-process programs | 4 | ⬜ planned |
-| `epoll`-based servers | 4 | ⬜ planned |
+| Multi-process programs | 4 | ✅ passing (fork/exec/wait, signals) |
+| `epoll`-based servers | 4 | ✅ passing (2 concurrent connections) |
+| `busybox sh` smoke suite | 5 | ✅ passing (file ops, pipes, signals, job control, `nc`) |
+| Terminal programs (isatty, winsize, raw mode) | 5 | ✅ passing (via pty) |
+| `statx`, `select`, `mremap`, `memfd` | 5 | ✅ passing |
 
 Legend: ⬜ planned · 🟡 in progress · ✅ passing
 

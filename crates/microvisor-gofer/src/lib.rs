@@ -346,6 +346,148 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
             }
             Ok(RMessage::Unlinkat)
         }
+
+        TMessage::Symlink { target, path } => {
+            let (parent, base) = split_parent(&path);
+            let pfd = open_parent(root_fd, parent)?;
+            let ctarget = std::ffi::CString::new(target)
+                .map_err(|_| io::Error::other("symlink target contains NUL"))?;
+            // SAFETY: pfd is a confined directory handle; base has no slashes;
+            // ctarget is a valid C string. The target is stored verbatim.
+            let ret = unsafe { libc::symlinkat(ctarget.as_ptr(), fd_of(&pfd), base.as_ptr()) };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Symlink)
+        }
+
+        TMessage::Setattr { fid, mask, mode, uid, gid, size } => {
+            let entry = fid_entry(fids, fid)?;
+            let fd = fd_of(&entry.file);
+            // Each selected field maps to one host syscall on the pinned fd.
+            // These are the real-fd forms: the Sentry's fid-based callers
+            // (fchmod/fchown/ftruncate on an I/O fd) always hold a real fd —
+            // O_PATH-pinned mode changes are impossible before kernel 6.6,
+            // so path-based callers use `SetattrPath` instead.
+            // SAFETY: fd is a live handle owned by the fid table.
+            if mask & microvisor_abi::p9::SETATTR_MODE != 0
+                && unsafe { libc::fchmod(fd, mode as libc::mode_t) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if mask & (microvisor_abi::p9::SETATTR_UID | microvisor_abi::p9::SETATTR_GID) != 0 {
+                let uid = if mask & microvisor_abi::p9::SETATTR_UID != 0 { uid } else { u32::MAX };
+                let gid = if mask & microvisor_abi::p9::SETATTR_GID != 0 { gid } else { u32::MAX };
+                // uid/gid of -1 (u32::MAX) leave the field unchanged.
+                if unsafe { libc::fchown(fd, uid, gid) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if mask & microvisor_abi::p9::SETATTR_SIZE != 0
+                && unsafe { libc::ftruncate(fd, size as libc::off_t) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Setattr)
+        }
+
+        TMessage::SetattrPath { path, nofollow, mask, mode, uid, gid, size } => {
+            let nl = nofollow != 0;
+            // Mode/ownership: open the parent confined and apply the change
+            // by name. `nofollow` selects AT_SYMLINK_NOFOLLOW (lchmod on a
+            // symlink fails EOPNOTSUPP, exactly like Linux's lchmod).
+            if mask & microvisor_abi::p9::SETATTR_MODE != 0
+                || mask & (microvisor_abi::p9::SETATTR_UID | microvisor_abi::p9::SETATTR_GID) != 0
+            {
+                let (parent, base) = split_parent(&path);
+                let pfd = open_parent(root_fd, parent)?;
+                let at_flags = if nl { microvisor_abi::AT_SYMLINK_NOFOLLOW } else { 0 } as i32;
+                // SAFETY: pfd is a confined directory handle; base has no slashes.
+                if mask & microvisor_abi::p9::SETATTR_MODE != 0 {
+                    let ret = unsafe { libc::fchmodat(fd_of(&pfd), base.as_ptr(), mode as libc::mode_t, at_flags) };
+                    if ret < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if mask & (microvisor_abi::p9::SETATTR_UID | microvisor_abi::p9::SETATTR_GID) != 0 {
+                    let uid = if mask & microvisor_abi::p9::SETATTR_UID != 0 { uid } else { u32::MAX };
+                    let gid = if mask & microvisor_abi::p9::SETATTR_GID != 0 { gid } else { u32::MAX };
+                    // SAFETY: as above; -1 fields leave the ownership unchanged.
+                    let ret = unsafe { libc::fchownat(fd_of(&pfd), base.as_ptr(), uid, gid, at_flags) };
+                    if ret < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+            }
+            // Size: ftruncate needs a writable handle to the object itself
+            // (open follows the final symlink — truncate semantics).
+            if mask & microvisor_abi::p9::SETATTR_SIZE != 0 {
+                let f = open_confined(root_fd, &path, libc::O_WRONLY as u64, 0)?;
+                // SAFETY: the open is O_WRONLY, so ftruncate is well-defined.
+                if unsafe { libc::ftruncate(fd_of(&f), size as libc::off_t) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(RMessage::SetattrPath)
+        }
+
+        TMessage::Fsync { fid, datasync } => {
+            let entry = fid_entry(fids, fid)?;
+            let fd = fd_of(&entry.file);
+            // SAFETY: fd is a live handle owned by the fid table.
+            let ret = if datasync != 0 {
+                unsafe { libc::fdatasync(fd) }
+            } else {
+                unsafe { libc::fsync(fd) }
+            };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Fsync)
+        }
+
+        TMessage::Rename { old, new, flags } => {
+            let (oparent, obase) = split_parent(&old);
+            let (nparent, nbase) = split_parent(&new);
+            let opfd = open_parent(root_fd, oparent)?;
+            let npfd = open_parent(root_fd, nparent)?;
+            // renameat2 applies the same flag semantics as the guest asked
+            // (RENAME_NOREPLACE/EXCHANGE/...); unsupported flags surface as
+            // EINVAL from the host, exactly like a native sandbox run.
+            // SAFETY: both parent handles are confined; bases have no slashes.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    fd_of(&opfd),
+                    obase.as_ptr(),
+                    fd_of(&npfd),
+                    nbase.as_ptr(),
+                    flags as i32,
+                )
+            };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Rename)
+        }
+
+        TMessage::Link { old, new } => {
+            let (oparent, obase) = split_parent(&old);
+            let (nparent, nbase) = split_parent(&new);
+            let opfd = open_parent(root_fd, oparent)?;
+            let npfd = open_parent(root_fd, nparent)?;
+            // SAFETY: both parent handles are confined; bases have no
+            // slashes. linkat never follows the existing path's final
+            // symlink unless AT_SYMLINK_FOLLOW is passed — we pass 0,
+            // matching linkat(2) defaults.
+            let ret = unsafe {
+                libc::linkat(fd_of(&opfd), obase.as_ptr(), fd_of(&npfd), nbase.as_ptr(), 0)
+            };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(RMessage::Link)
+        }
     }
 }
 

@@ -345,6 +345,7 @@ pub fn spawn(
         real_tid: child,
         real_tgid: child,
         proc_,
+        comm: std::sync::Mutex::new(crate::task::default_comm()),
     });
 
     trace!(
@@ -449,6 +450,22 @@ impl Sandbox {
         unsafe {
             libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         }
+        // The guest may CONTINUE terminal ioctls to our stdio (see
+        // crate::ioctl). When stdin is a real tty, save its termios now and
+        // restore after the run, so an interactive guest that leaves the
+        // terminal in raw mode does not break the user's shell. The fatal-
+        // signal path cannot restore (async-signal safety) — documented in
+        // the ioctl module and the Stage 5 design notes.
+        let saved_termios = {
+            let mut t = std::mem::MaybeUninit::<libc::termios>::uninit();
+            // SAFETY: tcgetattr fails (no tty) without touching `t`.
+            if unsafe { libc::tcgetattr(0, t.as_mut_ptr()) } == 0 {
+                // SAFETY: success means the kernel initialized `t`.
+                Some(unsafe { t.assume_init() })
+            } else {
+                None
+            }
+        };
         // Die with our boots on: when a wrapper (e.g. `timeout`, CI) kills
         // us, the sandbox children would otherwise leak — a filtered task
         // blocked in a notification stays blocked forever once the
@@ -556,6 +573,13 @@ impl Sandbox {
         // SAFETY: blocking reap of our own gofer child.
         unsafe {
             libc::waitpid(self.gofer_pid, &mut gstatus, 0);
+        }
+        // Give the user their terminal back (interactive runs only; see the
+        // save at the top of `run`).
+        if let Some(t) = saved_termios {
+            // SAFETY: `t` is the termios snapshot we took; TCSANOW restores
+            // it immediately.
+            unsafe { libc::tcsetattr(0, libc::TCSANOW, &t) };
         }
         let stop_signal = STOP_SIGNAL.load(Ordering::Relaxed);
         Ok(if stop_signal != 0 {

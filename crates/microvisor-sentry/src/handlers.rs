@@ -40,6 +40,9 @@ use microvisor_netstack::NetStack;
 use crate::child_mem;
 use crate::exec;
 use crate::fs::FdEntry;
+use crate::fsops;
+use crate::ioctl;
+use crate::misc;
 use crate::p9client::P9Client;
 use crate::pollables;
 use crate::process;
@@ -47,6 +50,7 @@ use crate::procfs;
 use crate::seccomp::{Notification, Response};
 use crate::signal;
 use crate::task::{Task, TaskTable};
+use crate::time;
 use crate::trace;
 
 /// The Stage 4 kernel: everything needed to answer one notification for any
@@ -62,6 +66,10 @@ pub struct Kernel {
     pub(crate) gofer: std::sync::Arc<Mutex<P9Client>>,
     /// The network stack, if the sandbox was started with `--net`.
     pub(crate) net: Mutex<Option<NetStack>>,
+    /// The sandbox's virtual clocks, anchored at spawn (Stage 5).
+    pub(crate) clocks: crate::time::Clocks,
+    /// The sandbox's PRNG, seeded once from the host at spawn (Stage 5).
+    pub(crate) rng: Mutex<crate::time::Rng>,
 }
 
 impl Kernel {
@@ -74,6 +82,8 @@ impl Kernel {
             tasks: Mutex::new(tasks),
             gofer: std::sync::Arc::new(Mutex::new(gofer)),
             net: Mutex::new(net),
+            clocks: crate::time::Clocks::snapshot(),
+            rng: Mutex::new(crate::time::Rng::seeded_from_host()),
         }
     }
 
@@ -143,6 +153,95 @@ impl Kernel {
             SYS_FACCESSAT2 => self.sys_faccessat(&t, a[0], a[1], a[2]), // flags ignored (documented)
             SYS_MKDIRAT => self.sys_mkdirat(&t, a[0], a[1], a[2]),
             SYS_UNLINKAT => self.sys_unlinkat(&t, a[0], a[1], a[2]),
+
+            // -- Virtualized: mutating file ops (Stage 5, crate::fsops) ------
+            SYS_CHMOD => fsops::sys_fchmodat(self, &t, microvisor_abi::AT_FDCWD as u64, a[0], a[1], 0),
+            SYS_FCHMODAT => fsops::sys_fchmodat(self, &t, a[0], a[1], a[2], a[3] as u32),
+            SYS_FCHMODAT2 => fsops::sys_fchmodat(self, &t, a[0], a[1], a[2], a[3] as u32),
+            SYS_FCHMOD => fsops::sys_fchmod(self, &t, a[0], a[1]),
+            SYS_CHOWN => fsops::sys_fchownat(self, &t, microvisor_abi::AT_FDCWD as u64, a[0], a[1], a[2], 0),
+            SYS_LCHOWN => fsops::sys_fchownat(
+                self,
+                &t,
+                microvisor_abi::AT_FDCWD as u64,
+                a[0],
+                a[1],
+                a[2],
+                0x100, // AT_SYMLINK_NOFOLLOW
+            ),
+            SYS_FCHOWN => fsops::sys_fchown(self, &t, a[0], a[1], a[2]),
+            SYS_FCHOWNAT => fsops::sys_fchownat(self, &t, a[0], a[1], a[2], a[3], a[4] as u32),
+            SYS_TRUNCATE => fsops::sys_truncate(self, &t, a[0], a[1]),
+            SYS_FTRUNCATE => fsops::sys_ftruncate(self, &t, a[0], a[1]),
+            SYS_RENAME => fsops::sys_renameat2(
+                self,
+                &t,
+                microvisor_abi::AT_FDCWD as u64,
+                a[0],
+                microvisor_abi::AT_FDCWD as u64,
+                a[1],
+                0,
+            ),
+            SYS_RENAMEAT => fsops::sys_renameat2(self, &t, a[0], a[1], a[2], a[3], 0),
+            SYS_RENAMEAT2 => fsops::sys_renameat2(self, &t, a[0], a[1], a[2], a[3], a[4]),
+            SYS_SYMLINK => fsops::sys_symlinkat(self, &t, a[0], microvisor_abi::AT_FDCWD as u64, a[1]),
+            SYS_SYMLINKAT => fsops::sys_symlinkat(self, &t, a[0], a[1], a[2]),
+            SYS_LINK => fsops::sys_linkat(self, &t, microvisor_abi::AT_FDCWD as u64, a[0], microvisor_abi::AT_FDCWD as u64, a[1], 0),
+            SYS_LINKAT => fsops::sys_linkat(self, &t, a[0], a[1], a[2], a[3], a[4]),
+            SYS_FSYNC => fsops::sys_fsync(self, &t, a[0], false),
+            SYS_FDATASYNC => fsops::sys_fsync(self, &t, a[0], true),
+            SYS_SYNCFS => fsops::sys_syncfs(self),
+            SYS_STATX => fsops::sys_statx(self, &t, a[0], a[1], a[2], a[3], a[4]),
+
+            // -- Stage 5: vectored/positioned I/O, select, memfd, mremap ----
+            SYS_READV => self.sys_readv(&t, a[0], a[1], a[2]),
+            SYS_PREAD64 => self.sys_pread64(&t, a[0], a[1], a[2], a[3]),
+            SYS_PWRITE64 => self.sys_pwrite64(&t, a[0], a[1], a[2], a[3]),
+            SYS_SELECT => self.sys_select(
+                &t,
+                a[0],
+                crate::sock::SelectSets { readfds: a[1], writefds: a[2], exceptfds: a[3] },
+                a[4],
+                false,
+            ),
+            SYS_PSELECT6 => self.sys_select(
+                &t,
+                a[0],
+                crate::sock::SelectSets { readfds: a[1], writefds: a[2], exceptfds: a[3] },
+                a[4],
+                true,
+            ),
+            SYS_MEMFD_CREATE => pollables::sys_memfd_create(self, &t, a[0], a[1] as i32),
+            SYS_MREMAP => self.sys_mremap(&t, a[0], a[1], a[2], a[3], a[4]),
+
+            // -- Stage 5: process introspection & policy (crate::misc) ------
+            SYS_UNAME => misc::sys_uname(&t, a[0]),
+            SYS_SYSINFO => misc::sys_sysinfo(self, &t, a[0]),
+            SYS_PRLIMIT64 => misc::sys_prlimit64(self, &t, a[0], a[1], a[2], a[3]),
+            SYS_GETRLIMIT => misc::sys_getrlimit(&t, a[0], a[1]),
+            SYS_SETRLIMIT => misc::sys_setrlimit(&t, a[0], a[1]),
+            SYS_PRCTL => misc::sys_prctl(&t, a[0], a[1]),
+            SYS_SCHED_GETAFFINITY => misc::sys_sched_getaffinity(&t, a[0], a[1], a[2]),
+            SYS_SCHED_SETAFFINITY => misc::sys_sched_setaffinity(&t, a[0], a[1], a[2]),
+            SYS_SCHED_GETPARAM => misc::sys_sched_getparam(&t, a[0], a[1]),
+            SYS_SCHED_SETPARAM => misc::sys_sched_setparam(&t, a[0], a[1]),
+            SYS_SCHED_GETSCHEDULER => misc::sys_sched_getscheduler(),
+            SYS_SCHED_SETSCHEDULER => misc::sys_sched_setscheduler(),
+            SYS_CAPGET => misc::sys_capget(&t, a[0], a[1]),
+            SYS_CAPSET => misc::sys_capset(&t, a[0], a[1]),
+            SYS_GETCPU => misc::sys_getcpu(&t, a[0], a[1]),
+            SYS_GETPRIORITY => misc::sys_getpriority(),
+            SYS_SETPRIORITY => misc::sys_setpriority(a[2]),
+            SYS_SETUID => misc::sys_setuid(a[0]),
+            SYS_SETGID => misc::sys_setgid(a[0]),
+            SYS_SETREUID => misc::sys_setreuid(a[0], a[1]),
+            SYS_SETREGID => misc::sys_setregid(a[0], a[1]),
+            SYS_SETRESUID => misc::sys_setresuid(a[0], a[1], a[2]),
+            SYS_SETRESGID => misc::sys_setresgid(a[0], a[1], a[2]),
+            // Legacy path forms busybox's static applets still use.
+            SYS_MKDIR => self.sys_mkdirat(&t, microvisor_abi::AT_FDCWD as u64, a[0], a[1]),
+            SYS_RMDIR => self.sys_unlinkat(&t, microvisor_abi::AT_FDCWD as u64, a[0], 0x200),
+            SYS_UNLINK => self.sys_unlinkat(&t, microvisor_abi::AT_FDCWD as u64, a[0], 0),
 
             // -- Virtualized: sockets (Stage 3, implemented in crate::sock) --
             SYS_SOCKET => self.sys_socket(&t, a[0], a[1], a[2]),
@@ -217,7 +316,20 @@ impl Kernel {
             SYS_FCHDIR => pollables::sys_fchdir(self, &t, a[0]),
             SYS_GETCWD => pollables::sys_getcwd(self, &t, a[0], a[1]),
             SYS_UMASK => pollables::sys_umask(&t, a[0]),
-            SYS_IOCTL => pollables::sys_ioctl(&t, a[0], a[1], a[2]),
+            SYS_IOCTL => ioctl::sys_ioctl(self, &t, a[0], a[1], a[2]),
+
+            // -- Virtualized: time and randomness (Stage 5, crate::time) -----
+            SYS_CLOCK_GETTIME => time::sys_clock_gettime(self, &t, a[0], a[1]),
+            SYS_CLOCK_GETRES => time::sys_clock_getres(&t, a[0], a[1]),
+            SYS_TIME => time::sys_time(self, &t, a[0]),
+            SYS_GETTIMEOFDAY => time::sys_gettimeofday(self, &t, a[0], a[1]),
+            SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
+                // Same four-arg engine: on x86_64 nr 230 (nanosleep) IS the
+                // clock_nanosleep entry in the kernel, and modern glibc
+                // issues it with the full (clk, flags, req, rem) layout.
+                time::sys_clock_nanosleep(self, &t, a[0], a[1], a[2], a[3])
+            }
+            SYS_GETRANDOM => time::sys_getrandom(self, &t, a[0], a[1], a[2]),
 
             // -- CONTINUE: must execute in the sandboxed thread --------------
             SYS_ARCH_PRCTL
@@ -256,16 +368,32 @@ impl Kernel {
             | SYS_GETEUID
             | SYS_GETGID
             | SYS_GETEGID
-            | SYS_UNAME
-            | SYS_GETRANDOM
-            | SYS_CLOCK_GETTIME
-            | SYS_PRLIMIT64
-            | SYS_NANOSLEEP
-            | SYS_CLOCK_NANOSLEEP
+            | SYS_GETGROUPS
+            | SYS_SETGROUPS
             | SYS_SCHED_YIELD
-            | SYS_GETTIMEOFDAY
             | SYS_TIMES
             | SYS_GETRUSAGE => Response::Continue,
+
+            // -- Stage 5 stubs and by-design refusals -------------------------
+            // Advisory locking is stubbed like the fcntl locks (documented):
+            // the call succeeds and nothing is locked.
+            SYS_FLOCK => {
+                trace!("flock -> no-op success (documented stub)");
+                Response::ReturnValue(0)
+            }
+            // Memory/file advice: no-ops. msync has nothing to flush (arena
+            // pages are anonymous), madvise/fadvise are hints we ignore.
+            SYS_MSYNC | SYS_MADVISE | SYS_FADVISE64 => Response::ReturnValue(0),
+            // mount/umount2: EPERM, the native answer for an unprivileged
+            // caller (gVisor virtualizes tmpfs; we deliberately do not).
+            SYS_MOUNT | SYS_UMOUNT2 => Response::ReturnErrno(errno::EPERM),
+            // Namespaces are the one thing a user-space kernel cannot fake:
+            // ENOSYS by design (clone3's namespace flags are refused the
+            // same way).
+            SYS_UNSHARE | SYS_SETNS => {
+                trace!("namespace syscall nr={} -> ENOSYS by design", notif.data.nr);
+                Response::ReturnErrno(errno::ENOSYS)
+            }
 
             // -- Everything else: refuse loudly ------------------------------
             other => {
@@ -346,12 +474,13 @@ impl Kernel {
                 drop(fs);
                 self.sys_recvfrom(t, fd as u64, buf, count, 0, 0, 0)
             }
-            // Stage 4 pollables.
+            // Stage 4 pollables and the Stage 5 virtual devices.
             Some(FdEntry::PipeRead { .. })
             | Some(FdEntry::EventFd(_))
             | Some(FdEntry::TimerFd(_))
             | Some(FdEntry::SignalFd(_))
-            | Some(FdEntry::MemFile(_)) => {
+            | Some(FdEntry::MemFile(_))
+            | Some(FdEntry::NullDev { .. }) => {
                 drop(fs);
                 pollables::read_fd(self, t, fd, buf, count)
             }
@@ -396,7 +525,10 @@ impl Kernel {
                 drop(data); // re-read inside the sendto path
                 self.sys_sendto(t, fd as u64, buf, count, 0, 0, 0)
             }
-            Some(FdEntry::PipeWrite { .. }) | Some(FdEntry::EventFd(_)) => {
+            Some(FdEntry::PipeWrite { .. })
+            | Some(FdEntry::EventFd(_))
+            | Some(FdEntry::MemFile(_))
+            | Some(FdEntry::NullDev { .. }) => {
                 drop(fs);
                 pollables::write_fd(self, t, fd, &data)
             }
@@ -455,6 +587,166 @@ impl Kernel {
             }
             _ => Response::ReturnErrno(errno::EBADF),
         }
+    }
+
+    /// `readv(fd, iov, iovcnt)` — `man 2 readv`. Each iovec is read through
+    /// the same machinery as a single `read` (Gofer positioned read for
+    /// files, `pollables::read_fd` for the rest); the kernel's short-read
+    /// stop rule applies — the first iovec that comes back short (or any
+    /// error after progress) ends the call.
+    fn sys_readv(&self, t: &Task, fd: u64, iov_ptr: u64, iovcnt: u64) -> Response {
+        let fd = fd as u32 as i32;
+        if iovcnt == 0 || iovcnt > 1024 {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        let raw = match child_mem::read(t.mem_pid(), iov_ptr, iovcnt * 16) {
+            Ok(d) => d,
+            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        };
+        let mut total = 0i64;
+        for i in 0..iovcnt as usize {
+            let base = u64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            if len == 0 {
+                continue;
+            }
+            let resp = self.read_one(t, fd, base, len);
+            match resp {
+                Response::ReturnValue(n) => {
+                    total += n;
+                    if (n as u64) < len {
+                        break; // short read: stop like the kernel does
+                    }
+                }
+                err => {
+                    if total == 0 {
+                        return err;
+                    }
+                    break; // error after progress: report what we have
+                }
+            }
+        }
+        Response::ReturnValue(total)
+    }
+
+    /// One iovec's worth of read: the Gofer positioned read for files,
+    /// `pollables::read_fd` for every other fd kind.
+    fn read_one(&self, t: &Task, fd: i32, buf: u64, len: u64) -> Response {
+        let is_file = matches!(t.proc_.files.lock().unwrap().get(fd), Some(FdEntry::File { .. }));
+        if !is_file {
+            return pollables::read_fd(self, t, fd, buf, len);
+        }
+        let fs = t.proc_.files.lock().unwrap();
+        let Some(FdEntry::File { file }) = fs.get(fd) else {
+            unreachable!("kind checked above");
+        };
+        let mut offset = file.offset.lock().unwrap();
+        let data = match self.gofer.lock().unwrap().read(file.fid, *offset, len.min(u32::MAX as u64) as u32) {
+            Ok(d) => d,
+            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        };
+        *offset += data.len() as u64;
+        match child_mem::write(t.mem_pid(), buf, &data) {
+            Ok(()) => Response::ReturnValue(data.len() as i64),
+            Err(e) => Response::ReturnErrno(errno_of(&e)),
+        }
+    }
+
+    /// `pread64(fd, buf, count, pos)` — positioned read; the 9P protocol is
+    /// positioned natively, so this is `read` without the cursor.
+    fn sys_pread64(&self, t: &Task, fd: u64, buf: u64, count: u64, pos: u64) -> Response {
+        let fd = fd as u32 as i32;
+        let fs = t.proc_.files.lock().unwrap();
+        match fs.get(fd) {
+            Some(FdEntry::File { file }) => {
+                let data = match self.gofer.lock().unwrap().read(file.fid, pos, count.min(u32::MAX as u64) as u32) {
+                    Ok(d) => d,
+                    Err(e) => return Response::ReturnErrno(errno_of(&e)),
+                };
+                match child_mem::write(t.mem_pid(), buf, &data) {
+                    Ok(()) => Response::ReturnValue(data.len() as i64),
+                    Err(e) => Response::ReturnErrno(errno_of(&e)),
+                }
+            }
+            Some(FdEntry::Dir { .. }) => Response::ReturnErrno(errno::EISDIR),
+            Some(_) => Response::ReturnErrno(errno::ESPIPE),
+            None => Response::ReturnErrno(errno::EBADF),
+        }
+    }
+
+    /// `pwrite64(fd, buf, count, pos)` — positioned write (9P `Twrite`).
+    fn sys_pwrite64(&self, t: &Task, fd: u64, buf: u64, count: u64, pos: u64) -> Response {
+        let fd = fd as u32 as i32;
+        let data = match child_mem::read(t.mem_pid(), buf, count.min(16 * 1024 * 1024)) {
+            Ok(d) => d,
+            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        };
+        let fs = t.proc_.files.lock().unwrap();
+        match fs.get(fd) {
+            Some(FdEntry::File { file }) => {
+                match self.gofer.lock().unwrap().write(file.fid, pos, &data) {
+                    Ok(n) => Response::ReturnValue(n as i64),
+                    Err(e) => Response::ReturnErrno(errno_of(&e)),
+                }
+            }
+            Some(FdEntry::Dir { .. }) => Response::ReturnErrno(errno::EISDIR),
+            Some(_) => Response::ReturnErrno(errno::ESPIPE),
+            None => Response::ReturnErrno(errno::EBADF),
+        }
+    }
+
+    /// `mremap(old, old_len, new_len, flags[, new_addr])` — `man 2 mremap`.
+    ///
+    /// Arena mappings only (the toy mm owns nothing else): shrink frees the
+    /// tail in place, grow first tries the adjacent free range, and
+    /// `MREMAP_MAYMOVE` relocates the contents via `process_vm_*` copy.
+    /// `MREMAP_FIXED` is refused (toy scope).
+    fn sys_mremap(&self, t: &Task, old: u64, old_len: u64, new_len: u64, flags: u64, _new_addr: u64) -> Response {
+        const MREMAP_MAYMOVE: u64 = 1;
+        if flags & !MREMAP_MAYMOVE != 0 || !old.is_multiple_of(4096) {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        let old_len = microvisor_abi::page_ceil(old_len);
+        let new_len = microvisor_abi::page_ceil(new_len);
+        if old_len == 0 || new_len == 0 {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        let old_range = crate::mem::Range { start: old, len: old_len };
+        let mut mem = t.proc_.mem.lock().unwrap();
+        if !mem.mmap_arena.contains(&old_range) || !mem.mmap_arena.is_allocated(&old_range) {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        if new_len <= old_len {
+            if new_len < old_len {
+                mem.mmap_arena.free(crate::mem::Range {
+                    start: old + new_len,
+                    len: old_len - new_len,
+                });
+            }
+            return Response::ReturnValue(old as i64);
+        }
+        // Grow: try the adjacent tail first (in-place, no copy).
+        let tail = crate::mem::Range { start: old_range.end(), len: new_len - old_len };
+        if mem.mmap_arena.alloc_at(tail) {
+            return Response::ReturnValue(old as i64);
+        }
+        if flags & MREMAP_MAYMOVE == 0 {
+            return Response::ReturnErrno(errno::ENOMEM);
+        }
+        let Some(new_start) = mem.mmap_arena.alloc(new_len) else {
+            return Response::ReturnErrno(errno::ENOMEM);
+        };
+        drop(mem);
+        // Copy the old contents to the new range, then free the old one.
+        let copied = child_mem::read(t.mem_pid(), old, old_len)
+            .and_then(|data| child_mem::write(t.mem_pid(), new_start, &data));
+        let mut mem = t.proc_.mem.lock().unwrap();
+        if let Err(e) = copied {
+            mem.mmap_arena.free(crate::mem::Range { start: new_start, len: new_len });
+            return Response::ReturnErrno(errno_of(&e));
+        }
+        mem.mmap_arena.free(old_range);
+        Response::ReturnValue(new_start as i64)
     }
 
     /// `close(fd)` — `man 2 close`.
@@ -680,6 +972,20 @@ impl Kernel {
             return procfs::open_path(self, t, &resolved, flags, statbuf_of(mode));
         }
 
+        // The virtual device nodes: shells redirect background jobs from
+        // /dev/null and allocators read /dev/zero; no host node is needed.
+        if resolved == "dev/null" || resolved == "dev/zero" {
+            let entry = FdEntry::NullDev { zero: resolved == "dev/zero" };
+            let fd = t
+                .proc_
+                .files
+                .lock()
+                .unwrap()
+                .install_flags(entry, cloexec, status);
+            trace!("openat({resolved:?}) -> fd {fd} (virtual device)");
+            return Response::ReturnValue(i64::from(fd));
+        }
+
         // The umask applies to created files (O_CREAT/O_TMPFILE).
         let mode = if gofer_flags & (libc::O_CREAT as u32) != 0 {
             let um = *t.proc_.umask.lock().unwrap();
@@ -795,6 +1101,11 @@ impl Kernel {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
+        // The root always exists: `mkdir -p` walks down from `/` expecting
+        // EEXIST for it (busybox relies on this).
+        if resolved.is_empty() {
+            return Response::ReturnErrno(errno::EEXIST);
+        }
         let mode = statbuf_of(mode) & !*t.proc_.umask.lock().unwrap();
         match self.gofer.lock().unwrap().mkdir(&resolved, mode) {
             Ok(()) => Response::ReturnValue(0),
@@ -921,7 +1232,7 @@ impl Kernel {
 /// Build a minimal zeroed `struct stat` with the given mode/type and size —
 /// the Sentry's synthesized fds (sockets, pollables, /proc files) have no
 /// Gofer stat, and glibc mostly checks `st_mode`/`st_size`.
-fn fake_stat(mode: u32, size: u64) -> Vec<u8> {
+pub(crate) fn fake_stat(mode: u32, size: u64) -> Vec<u8> {
     // SAFETY: zeroed stat is a valid value to fill fields of.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     st.st_mode = mode as libc::mode_t;
@@ -996,6 +1307,11 @@ fn syscall_name(nr: i32) -> String {
         SYS_RSEQ => "rseq",
         SYS_GETRANDOM => "getrandom",
         SYS_CLOCK_GETTIME => "clock_gettime",
+        SYS_CLOCK_GETRES => "clock_getres",
+        SYS_TIME => "time",
+        SYS_GETTIMEOFDAY => "gettimeofday",
+        SYS_NANOSLEEP => "nanosleep",
+        SYS_CLOCK_NANOSLEEP => "clock_nanosleep",
         SYS_PRLIMIT64 => "prlimit64",
         SYS_FACCESSAT2 => "faccessat2",
         SYS_CLONE => "clone",
@@ -1034,10 +1350,69 @@ fn syscall_name(nr: i32) -> String {
         SYS_EPOLL_PWAIT => "epoll_pwait",
         SYS_ACCEPT4 => "accept4",
         SYS_CLONE3 => "clone3",
-        SYS_NANOSLEEP => "nanosleep",
-        SYS_CLOCK_NANOSLEEP => "clock_nanosleep",
+        SYS_FSYNC => "fsync",
+        SYS_FDATASYNC => "fdatasync",
+        SYS_TRUNCATE => "truncate",
+        SYS_FTRUNCATE => "ftruncate",
+        SYS_RENAME => "rename",
+        SYS_SYMLINK => "symlink",
+        SYS_CHMOD => "chmod",
+        SYS_FCHMOD => "fchmod",
+        SYS_CHOWN => "chown",
+        SYS_FCHOWN => "fchown",
+        SYS_LCHOWN => "lchown",
+        SYS_FCHOWNAT => "fchownat",
+        SYS_RENAMEAT => "renameat",
+        SYS_SYMLINKAT => "symlinkat",
+        SYS_FCHMODAT => "fchmodat",
+        SYS_RENAMEAT2 => "renameat2",
+        SYS_STATX => "statx",
+        SYS_FCHMODAT2 => "fchmodat2",
+        SYS_SYNCFS => "syncfs",
+        SYS_READV => "readv",
+        SYS_PREAD64 => "pread64",
+        SYS_PWRITE64 => "pwrite64",
+        SYS_SELECT => "select",
+        SYS_PSELECT6 => "pselect6",
+        SYS_MREMAP => "mremap",
+        SYS_MSYNC => "msync",
+        SYS_MADVISE => "madvise",
+        SYS_FADVISE64 => "fadvise64",
+        SYS_FLOCK => "flock",
+        SYS_MKDIR => "mkdir",
+        SYS_RMDIR => "rmdir",
+        SYS_LINK => "link",
+        SYS_UNLINK => "unlink",
+        SYS_LINKAT => "linkat",
+        SYS_SETUID => "setuid",
+        SYS_SETGID => "setgid",
+        SYS_SETREUID => "setreuid",
+        SYS_SETREGID => "setregid",
+        SYS_SETRESUID => "setresuid",
+        SYS_SETRESGID => "setresgid",
+        SYS_GETGROUPS => "getgroups",
+        SYS_SETGROUPS => "setgroups",
+        SYS_SYSINFO => "sysinfo",
+        SYS_GETRLIMIT => "getrlimit",
+        SYS_SETRLIMIT => "setrlimit",
+        SYS_PRCTL => "prctl",
+        SYS_SCHED_SETPARAM => "sched_setparam",
+        SYS_SCHED_GETPARAM => "sched_getparam",
+        SYS_SCHED_SETSCHEDULER => "sched_setscheduler",
+        SYS_SCHED_GETSCHEDULER => "sched_getscheduler",
+        SYS_CAPGET => "capget",
+        SYS_CAPSET => "capset",
+        SYS_GETPRIORITY => "getpriority",
+        SYS_SETPRIORITY => "setpriority",
+        SYS_SCHED_SETAFFINITY => "sched_setaffinity",
+        SYS_SCHED_GETAFFINITY => "sched_getaffinity",
+        SYS_GETCPU => "getcpu",
+        SYS_MEMFD_CREATE => "memfd_create",
+        SYS_MOUNT => "mount",
+        SYS_UMOUNT2 => "umount2",
+        SYS_UNSHARE => "unshare",
+        SYS_SETNS => "setns",
         SYS_SCHED_YIELD => "sched_yield",
-        SYS_GETTIMEOFDAY => "gettimeofday",
         SYS_TIMES => "times",
         SYS_GETRUSAGE => "getrusage",
         SYS_GETPGID => "getpgid",

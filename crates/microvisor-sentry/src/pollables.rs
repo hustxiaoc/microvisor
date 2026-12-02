@@ -22,8 +22,8 @@ use microvisor_netstack::NetStack;
 
 use crate::child_mem;
 use crate::fs::{
-    EpollInterest, EpollState, EventFdState, Expiry, FdEntry, FdSlot, FdTable, SignalFdState,
-    TimerFdState, PIPE_CAPACITY,
+    EpollInterest, EpollState, EventFdState, Expiry, FdEntry, FdSlot, FdTable, MemFileState,
+    SignalFdState, TimerFdState, PIPE_CAPACITY,
 };
 use crate::handlers::{errno_of, Kernel};
 use crate::seccomp::Response;
@@ -69,6 +69,15 @@ pub fn fd_readiness(files: &FdTable, net: &mut Option<NetStack>, fd: i32, events
         Some(FdEntry::File { .. }) | Some(FdEntry::Dir { .. }) | Some(FdEntry::MemFile(_)) => {
             // Regular files, directories, and Sentry-synthesized files are
             // always ready (POSIX).
+            if want_in {
+                revents |= POLLIN;
+            }
+            if want_out {
+                revents |= POLLOUT;
+            }
+        }
+        Some(FdEntry::NullDev { .. }) => {
+            // /dev/null and /dev/zero never block in either direction.
             if want_in {
                 revents |= POLLIN;
             }
@@ -317,6 +326,19 @@ pub fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
             }
         }
+        Some(FdEntry::NullDev { zero }) => {
+            let zero = *zero;
+            drop(files);
+            if !zero {
+                return Response::ReturnValue(0); // /dev/null: instant EOF
+            }
+            // /dev/zero: an endless run of zero bytes.
+            let n = count.min(16 * 1024 * 1024) as usize;
+            match child_mem::write(t.mem_pid(), buf, &vec![0u8; n]) {
+                Ok(()) => Response::ReturnValue(n as i64),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            }
+        }
         _ => Response::ReturnErrno(errno::EBADF),
     }
 }
@@ -389,6 +411,30 @@ pub fn write_fd(_k: &Kernel, t: &Task, fd: i32, data: &[u8]) -> Response {
                 }
                 std::thread::sleep(BLOCK_TICK);
             }
+        }
+        Some(FdEntry::MemFile(state)) => {
+            // memfd content is writable; /proc stubs are not (they get the
+            // same EBADF the missing arm produced before Stage 5).
+            let state = Arc::clone(state);
+            let writable = state.lock().unwrap().writable;
+            if !writable {
+                return Response::ReturnErrno(errno::EBADF);
+            }
+            drop(files);
+            let mut st = state.lock().unwrap();
+            let start = st.offset as usize;
+            let end = start + data.len();
+            if end > st.content.len() {
+                st.content.resize(end, 0);
+            }
+            st.content[start..end].copy_from_slice(data);
+            st.offset = end as u64;
+            Response::ReturnValue(data.len() as i64)
+        }
+        Some(FdEntry::NullDev { .. }) => {
+            // Writes to /dev/null and /dev/zero vanish (the byte count is
+            // still reported, per POSIX).
+            Response::ReturnValue(data.len() as i64)
         }
         _ => Response::ReturnErrno(errno::EBADF),
     }
@@ -626,38 +672,42 @@ pub fn sys_umask(t: &Task, mask: u64) -> Response {
     Response::ReturnValue(i64::from(old))
 }
 
-/// `ioctl(fd, request, arg)` — the tiny subset that makes isatty and friends
-/// behave: terminal ioctls fail with `ENOTTY` (our stdio is not a terminal),
-/// `FIONREAD` reports 0. Everything else is `ENOTTY` (the traditional
-/// "inappropriate ioctl for device" rather than ENOSYS, so libc probes
-/// degrade gracefully).
-pub fn sys_ioctl(t: &Task, fd: u64, request: u64, arg: u64) -> Response {
-    let fd = fd as u32 as i32;
-    let files = t.proc_.files.lock().unwrap();
-    let valid = files.contains(fd);
-    drop(files);
-    if !valid {
-        return Response::ReturnErrno(errno::EBADF);
-    }
-    match request {
-        0x541B => {
-            // FIONREAD: report no bytes pending.
-            match child_mem::write(t.mem_pid(), arg, &0i32.to_le_bytes()) {
-                Ok(()) => Response::ReturnValue(0),
-                Err(e) => Response::ReturnErrno(errno_of(&e)),
-            }
-        }
-        _ => Response::ReturnErrno(errno::ENOTTY),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // eventfd / timerfd / signalfd
 // ---------------------------------------------------------------------------
 
+/// `memfd_create(name, flags)` — an anonymous in-Sentry file (a writable
+/// [`FdEntry::MemFile`]): reads/writes/truncate all work against the shared
+/// content, so dup/fork see one file. `MFD_CLOEXEC` is the descriptor flag;
+/// `MFD_ALLOW_SEALING` is accepted (F_ADD_SEALS itself is unimplemented and
+/// fails EINVAL, like a memfd without the flag — close enough for glibc's
+/// probes); `MFD_HUGETLB` is refused EINVAL (no hugetlb in the toy mm).
+pub fn sys_memfd_create(_k: &Kernel, t: &Task, _name: u64, flags: i32) -> Response {
+    // memfd_create flag values (linux/memfd.h): CLOEXEC=1, ALLOW_SEALING=2,
+    // HUGETLB=4 (refused), NOEXEC_SEAL/EXEC (6.3+) are not accepted yet.
+    const MFD_CLOEXEC: i32 = 0x0001;
+    const MFD_ALLOW_SEALING: i32 = 0x0002;
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING) != 0 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let state = MemFileState {
+        content: Vec::new(),
+        offset: 0,
+        writable: true,
+    };
+    let entry = FdEntry::MemFile(Arc::new(Mutex::new(state)));
+    let fd = t
+        .proc_
+        .files
+        .lock()
+        .unwrap()
+        .install_flags(entry, flags & MFD_CLOEXEC != 0, 0);
+    trace!("memfd_create -> fd {fd}");
+    Response::ReturnValue(i64::from(fd))
+}
+
 /// `eventfd2(initval, flags)` — `man 2 eventfd`.
-pub fn sys_eventfd2(_k: &Kernel, t: &Task, initval: u64, flags: i32) -> Response {
-    let state = Arc::new(Mutex::new(EventFdState {
+pub fn sys_eventfd2(_k: &Kernel, t: &Task, initval: u64, flags: i32) -> Response {    let state = Arc::new(Mutex::new(EventFdState {
         counter: initval,
         semaphore: flags & EFD_SEMAPHORE != 0,
         max: EFD_COUNTER_MAX,

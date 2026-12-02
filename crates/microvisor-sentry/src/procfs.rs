@@ -54,7 +54,7 @@ pub fn open_path(
     };
     let cloexec = flags & microvisor_abi::poll::O_CLOEXEC != 0;
     let fd = t.proc_.files.lock().unwrap().install_flags(
-        FdEntry::MemFile(Arc::new(Mutex::new(MemFileState { content, offset: 0 }))),
+        FdEntry::MemFile(Arc::new(Mutex::new(MemFileState { content, offset: 0, writable: false }))),
         cloexec,
         0,
     );

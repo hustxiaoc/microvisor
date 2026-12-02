@@ -57,6 +57,9 @@ pub struct Process {
     pub argv: Mutex<Vec<String>>,
     /// The process umask (`umask(2)`).
     pub umask: Mutex<u32>,
+    /// Per-process rlimit overrides (`prlimit64`/`setrlimit`): resource →
+    /// (soft, hard). Absent entries use the defaults in `crate::misc`.
+    pub rlimits: Mutex<std::collections::BTreeMap<u32, [u64; 2]>>,
     /// Number of trampoline syscalls still expected during an in-process
     /// exec. While > 0, `mmap`/`mprotect`/`munmap` from this process's tasks
     /// are answered `CONTINUE` (the trampoline is mapping the new image and
@@ -75,6 +78,7 @@ impl Process {
             exe: Mutex::new(exe),
             argv: Mutex::new(argv),
             umask: Mutex::new(0o022),
+            rlimits: Mutex::new(std::collections::BTreeMap::new()),
             exec_steps: AtomicI64::new(0),
         })
     }
@@ -100,6 +104,7 @@ impl Process {
             exe: Mutex::new(String::new()),
             argv: Mutex::new(Vec::new()),
             umask: Mutex::new(0o022),
+            rlimits: Mutex::new(std::collections::BTreeMap::new()),
             exec_steps: AtomicI64::new(0),
         })
     }
@@ -131,6 +136,7 @@ impl Process {
             exe: Mutex::new(self.exe.lock().unwrap().clone()),
             argv: Mutex::new(self.argv.lock().unwrap().clone()),
             umask: Mutex::new(*self.umask.lock().unwrap()),
+            rlimits: Mutex::new(self.rlimits.lock().unwrap().clone()),
             exec_steps: AtomicI64::new(0),
         })
     }
@@ -168,6 +174,8 @@ pub struct Task {
     pub real_tgid: libc::pid_t,
     /// The process this task belongs to.
     pub proc_: Arc<Process>,
+    /// `PR_SET_NAME` storage (the task's comm, 16 bytes NUL-padded).
+    pub comm: std::sync::Mutex<[u8; 16]>,
 }
 
 impl Task {
@@ -175,6 +183,15 @@ impl Task {
     pub fn mem_pid(&self) -> libc::pid_t {
         self.real_tid
     }
+}
+
+/// The initial comm: the program's basename is unknown here, so use the
+/// sandbox label (execve could refine it later; PR_GET_NAME just needs
+/// something sane).
+pub fn default_comm() -> [u8; 16] {
+    let mut c = [0u8; 16];
+    c[..10].copy_from_slice(b"microvisor");
+    c
 }
 
 /// The pid↔task registry plus the fork-snapshot queue.
@@ -217,6 +234,7 @@ impl TaskTable {
             real_tid: tid,
             real_tgid: tgid,
             proc_,
+            comm: std::sync::Mutex::new(default_comm()),
         });
         self.tasks.insert(tid, Arc::clone(&task));
         crate::trace!("task {tid} instantiated (tgid {tgid}, {} pending snapshots left)", self.pending.len());
@@ -270,6 +288,10 @@ pub struct SignalState {
     pub pending_thread: BTreeMap<i32, SigSet>,
     /// `sigaltstack`: `(sp, size)` when an alternate stack is installed.
     pub altstack: Option<(u64, u64, i32)>,
+    /// `rt_sigsuspend` semantics: the mask to restore once the waking signal
+    /// has been delivered (Linux restores the old mask only *after* the
+    /// handler runs; `deliver_on_answer` applies this at delivery time).
+    pub suspend_restore: Option<SigSet>,
 }
 
 impl Default for SignalState {
@@ -280,6 +302,7 @@ impl Default for SignalState {
             pending: 0,
             pending_thread: BTreeMap::new(),
             altstack: None,
+            suspend_restore: None,
         }
     }
 }
@@ -302,6 +325,7 @@ impl SignalState {
             pending: 0,
             pending_thread: BTreeMap::new(),
             altstack: self.altstack,
+            suspend_restore: None,
         }
     }
 }

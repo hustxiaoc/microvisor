@@ -41,6 +41,22 @@ pub const T_MKDIR: u8 = 72;
 pub const R_MKDIR: u8 = 73;
 pub const T_UNLINKAT: u8 = 76;
 pub const R_UNLINKAT: u8 = 77;
+/// `Tsymlink`/`Tsetattr`/`Trenameat`/`Tfsync` — the Stage 5 mutating
+/// extensions, using the 9P2000.L numbers for the same operations.
+pub const T_SYMLINK: u8 = 16;
+pub const R_SYMLINK: u8 = 17;
+pub const T_SETATTR: u8 = 26;
+pub const R_SETATTR: u8 = 27;
+/// Path-based variant of `Tsetattr` (no 9P2000.L counterpart).
+pub const T_SETATTR_PATH: u8 = 78;
+pub const R_SETATTR_PATH: u8 = 79;
+pub const T_FSYNC: u8 = 50;
+pub const R_FSYNC: u8 = 51;
+pub const T_RENAME: u8 = 74;
+pub const R_RENAME: u8 = 75;
+/// `Tlink` (9P2000.L number): hard link within the root.
+pub const T_LINK: u8 = 70;
+pub const R_LINK: u8 = 71;
 pub const T_VERSION: u8 = 100;
 pub const R_VERSION: u8 = 101;
 pub const T_ATTACH: u8 = 104;
@@ -101,7 +117,32 @@ pub enum TMessage {
     Mkdir { path: String, mode: u32 },
     /// `unlinkat(2)` by root-relative path (`flags`: `AT_REMOVEDIR`).
     Unlinkat { path: String, flags: u32 },
+    /// `symlinkat(2)`: create `path` pointing at `target` (both root-relative;
+    /// `target` is stored verbatim, possibly relative).
+    Symlink { target: String, path: String },
+    /// `fchmod`/`fchown`/`ftruncate` on an open fid, selected by `mask`
+    /// (`SETATTR_*` bits below). For O_PATH-pinned fids the Gofer uses the
+    /// `AT_EMPTY_PATH` variants that accept them (mode changes on O_PATH
+    /// fds are unsupported by the kernel before 6.6 — path-based callers
+    /// use [`TMessage::SetattrPath`]).
+    Setattr { fid: u32, mask: u32, mode: u32, uid: u32, gid: u32, size: u64 },
+    /// Path-based `fchmodat`/`fchownat`/`truncate` confined to the root:
+    /// the Gofer opens the parent and applies the change (`nofollow` selects
+    /// `AT_SYMLINK_NOFOLLOW`; `size` opens the object writable instead).
+    SetattrPath { path: String, nofollow: u8, mask: u32, mode: u32, uid: u32, gid: u32, size: u64 },
+    /// `fsync`/`fdatasync` on an open fid (`datasync` selects the syscall).
+    Fsync { fid: u32, datasync: u8 },
+    /// `renameat2(2)` between two root-relative paths (`flags`: RENAME_*).
+    Rename { old: String, new: String, flags: u32 },
+    /// `linkat(2)`: hard link `old` (existing) to `new`, both root-relative.
+    Link { old: String, new: String },
 }
+
+/// `Tsetattr.mask` bits (9P2000.L `P9_SETATTR_*`).
+pub const SETATTR_MODE: u32 = 0x1;
+pub const SETATTR_UID: u32 = 0x2;
+pub const SETATTR_GID: u32 = 0x4;
+pub const SETATTR_SIZE: u32 = 0x8;
 
 /// Responses (Gofer → Sentry). Failures are [`RMessage::LError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +161,12 @@ pub enum RMessage {
     Access,
     Mkdir,
     Unlinkat,
+    Symlink,
+    Setattr,
+    SetattrPath,
+    Fsync,
+    Rename,
+    Link,
     /// Failure with a positive errno.
     LError { errno: u32 },
 }
@@ -345,6 +392,46 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             e.u32(*flags);
             T_UNLINKAT
         }
+        TMessage::Symlink { target, path } => {
+            e.string(target);
+            e.string(path);
+            T_SYMLINK
+        }
+        TMessage::Setattr { fid, mask, mode, uid, gid, size } => {
+            e.u32(*fid);
+            e.u32(*mask);
+            e.u32(*mode);
+            e.u32(*uid);
+            e.u32(*gid);
+            e.u64(*size);
+            T_SETATTR
+        }
+        TMessage::SetattrPath { path, nofollow, mask, mode, uid, gid, size } => {
+            e.string(path);
+            e.u8(*nofollow);
+            e.u32(*mask);
+            e.u32(*mode);
+            e.u32(*uid);
+            e.u32(*gid);
+            e.u64(*size);
+            T_SETATTR_PATH
+        }
+        TMessage::Fsync { fid, datasync } => {
+            e.u32(*fid);
+            e.u8(*datasync);
+            T_FSYNC
+        }
+        TMessage::Rename { old, new, flags } => {
+            e.string(old);
+            e.string(new);
+            e.u32(*flags);
+            T_RENAME
+        }
+        TMessage::Link { old, new } => {
+            e.string(old);
+            e.string(new);
+            T_LINK
+        }
     };
     frame(t, tag, e.into_vec())
 }
@@ -404,6 +491,40 @@ pub fn decode_t(msg_type: u8, body: &[u8]) -> Result<TMessage, P9Error> {
             path: d.string()?,
             flags: d.u32()?,
         },
+        T_SYMLINK => TMessage::Symlink {
+            target: d.string()?,
+            path: d.string()?,
+        },
+        T_SETATTR => TMessage::Setattr {
+            fid: d.u32()?,
+            mask: d.u32()?,
+            mode: d.u32()?,
+            uid: d.u32()?,
+            gid: d.u32()?,
+            size: d.u64()?,
+        },
+        T_SETATTR_PATH => TMessage::SetattrPath {
+            path: d.string()?,
+            nofollow: d.u8()?,
+            mask: d.u32()?,
+            mode: d.u32()?,
+            uid: d.u32()?,
+            gid: d.u32()?,
+            size: d.u64()?,
+        },
+        T_FSYNC => TMessage::Fsync {
+            fid: d.u32()?,
+            datasync: d.u8()?,
+        },
+        T_RENAME => TMessage::Rename {
+            old: d.string()?,
+            new: d.string()?,
+            flags: d.u32()?,
+        },
+        T_LINK => TMessage::Link {
+            old: d.string()?,
+            new: d.string()?,
+        },
         other => return Err(P9Error::UnknownType(other)),
     })
 }
@@ -452,6 +573,12 @@ pub fn encode_r(tag: u16, msg: &RMessage) -> Vec<u8> {
         RMessage::Access => R_ACCESS,
         RMessage::Mkdir => R_MKDIR,
         RMessage::Unlinkat => R_UNLINKAT,
+        RMessage::Symlink => R_SYMLINK,
+        RMessage::Setattr => R_SETATTR,
+        RMessage::SetattrPath => R_SETATTR_PATH,
+        RMessage::Fsync => R_FSYNC,
+        RMessage::Rename => R_RENAME,
+        RMessage::Link => R_LINK,
         RMessage::LError { errno } => {
             e.u32(*errno);
             R_LERROR
@@ -500,6 +627,12 @@ pub fn decode_r(msg_type: u8, body: &[u8]) -> Result<RMessage, P9Error> {
         R_ACCESS => RMessage::Access,
         R_MKDIR => RMessage::Mkdir,
         R_UNLINKAT => RMessage::Unlinkat,
+        R_SYMLINK => RMessage::Symlink,
+        R_SETATTR => RMessage::Setattr,
+        R_SETATTR_PATH => RMessage::SetattrPath,
+        R_FSYNC => RMessage::Fsync,
+        R_RENAME => RMessage::Rename,
+        R_LINK => RMessage::Link,
         R_LERROR => RMessage::LError { errno: d.u32()? },
         other => return Err(P9Error::UnknownType(other)),
     })
@@ -547,6 +680,37 @@ mod tests {
         roundtrip_t(TMessage::Unlinkat {
             path: "tmp/x".into(),
             flags: 0x200,
+        });
+        roundtrip_t(TMessage::Symlink {
+            target: "../lib/libc.so".into(),
+            path: "lib/libc.so.6".into(),
+        });
+        roundtrip_t(TMessage::Setattr {
+            fid: 9,
+            mask: SETATTR_MODE | SETATTR_SIZE,
+            mode: 0o755,
+            uid: 1000,
+            gid: 1000,
+            size: 4096,
+        });
+        roundtrip_t(TMessage::Fsync { fid: 9, datasync: 1 });
+        roundtrip_t(TMessage::SetattrPath {
+            path: "etc/motd".into(),
+            nofollow: 0,
+            mask: SETATTR_MODE | SETATTR_UID,
+            mode: 0o644,
+            uid: 0,
+            gid: u32::MAX,
+            size: 0,
+        });
+        roundtrip_t(TMessage::Rename {
+            old: "tmp/a".into(),
+            new: "tmp/b".into(),
+            flags: 1, // RENAME_NOREPLACE
+        });
+        roundtrip_t(TMessage::Link {
+            old: "a".into(),
+            new: "b".into(),
         });
     }
 

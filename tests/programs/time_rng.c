@@ -1,0 +1,72 @@
+// Stage 5 fixture: virtual clocks and randomness.
+//
+// Checks the observable contracts of the Sentry-served clocks:
+//  - CLOCK_MONOTONIC is monotonic and rebased to sandbox uptime (small);
+//  - CLOCK_REALTIME is a plausible wall clock;
+//  - clock_getres reports a positive resolution;
+//  - nanosleep actually waits (measured on the monotonic clock);
+//  - getrandom fills buffers and two draws differ;
+//  - CPU clocks resolve without error.
+// Exit code 0 + the two "ok" lines means every check passed; any failure
+// returns a distinct nonzero code (see the harness output).
+//
+// Note: run natively this fixture exits 4 by design — the host's
+// CLOCK_MONOTONIC is not rebased to process start, so the uptime check is
+// sandbox-specific (a deliberate divergence, see docs/syscalls.md).
+
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <string.h>
+#include <sys/random.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+static long long mono_ms(struct timespec ts) {
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
+int main(void) {
+    struct timespec a, b, res;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &a) != 0) return 1;
+    if (clock_gettime(CLOCK_MONOTONIC, &b) != 0) return 2;
+    if (b.tv_sec < a.tv_sec || (b.tv_sec == a.tv_sec && b.tv_nsec < a.tv_nsec))
+        return 3; // must be monotonic
+    // Rebased to sandbox uptime: seconds since spawn must be tiny, never
+    // the host's (months-long) monotonic counter.
+    if (a.tv_sec < 0 || a.tv_sec > 600) return 4;
+
+    if (clock_gettime(CLOCK_REALTIME, &b) != 0) return 5;
+    if (b.tv_sec < 1700000000LL) return 6; // wall clock predates 2023
+
+    if (clock_getres(CLOCK_MONOTONIC, &res) != 0) return 7;
+    if (res.tv_sec == 0 && res.tv_nsec <= 0) return 8;
+    if (res.tv_sec < 0) return 8;
+    if (clock_getres(CLOCK_REALTIME, NULL) != 0) return 9;
+
+    struct timespec req = {0, 30 * 1000 * 1000}; // 30ms
+    if (clock_gettime(CLOCK_MONOTONIC, &a) != 0) return 10;
+    if (nanosleep(&req, NULL) != 0) return 11;
+    if (clock_gettime(CLOCK_MONOTONIC, &b) != 0) return 12;
+    if (mono_ms(b) - mono_ms(a) < 25) return 13; // slept at least ~30ms
+
+    unsigned char r1[32], r2[32];
+    if (getrandom(r1, sizeof r1, 0) != (ssize_t)sizeof r1) return 14;
+    if (getrandom(r2, sizeof r2, 0) != (ssize_t)sizeof r2) return 15;
+    if (memcmp(r1, r2, sizeof r1) == 0) return 16;
+    if (getrandom(r1, 0, 0) != 0) return 17;
+
+    struct timeval tv;
+    if (gettimeofday(&tv, NULL) != 0) return 18;
+    if (tv.tv_sec < 1700000000LL) return 19;
+    if (time(NULL) < 1700000000LL) return 20;
+
+    struct timespec cpu;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) != 0) return 21;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu) != 0) return 22;
+
+    puts("time ok");
+    puts("rng ok");
+    return 0;
+}

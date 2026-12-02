@@ -241,6 +241,8 @@ pub struct MemFileState {
     pub content: Vec<u8>,
     /// Read cursor (shared by dup/fork copies via the `Arc`).
     pub offset: u64,
+    /// Whether writes are accepted (memfd) or refused (`/proc` stubs).
+    pub writable: bool,
 }
 
 /// What one sandbox fd refers to.
@@ -292,6 +294,13 @@ pub enum FdEntry {
     EpollFd(Arc<Mutex<EpollState>>),
     /// A Sentry-synthesized file (Stage 4 /proc and /sys stubs).
     MemFile(Arc<Mutex<MemFileState>>),
+    /// The virtual `/dev/null` (reads EOF, writes vanish) and `/dev/zero`
+    /// (reads zeros) — Stage 5, so shells and daemons can background and
+    /// discard without a host device node.
+    NullDev {
+        /// false = /dev/null, true = /dev/zero.
+        zero: bool,
+    },
 }
 
 /// One slot of the fd table: the entry plus the descriptor-level flags
@@ -556,6 +565,7 @@ mod tests {
             FdEntry::MemFile(Arc::new(Mutex::new(MemFileState {
                 content: b"hi".to_vec(),
                 offset: 0,
+                writable: false,
             }))),
             true,
             O_APPEND,

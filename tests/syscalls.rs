@@ -11,6 +11,7 @@
 
 use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::io::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -365,6 +366,17 @@ fn run_mv_net_opts(
     args: &[&str],
     use_sudo: bool,
 ) -> (String, String, i32) {
+    run_mv_net_root(binary, net_spec, args, use_sudo, None)
+}
+
+/// [`run_mv_net_opts`] with an optional sandbox `--root`.
+fn run_mv_net_root(
+    binary: &Path,
+    net_spec: &str,
+    args: &[&str],
+    use_sudo: bool,
+    root: Option<&Path>,
+) -> (String, String, i32) {
     let microvisor = env!("CARGO_BIN_EXE_microvisor");
     let mut cmd = if use_sudo {
         let mut c = Command::new("sudo");
@@ -373,7 +385,11 @@ fn run_mv_net_opts(
     } else {
         Command::new(microvisor)
     };
-    cmd.arg("run").arg("--net").arg(net_spec);
+    cmd.arg("run");
+    if let Some(root) = root {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg("--net").arg(net_spec);
     cmd.arg(binary).args(args);
     let child = cmd
         .process_group(0)
@@ -663,5 +679,216 @@ fn udp_echo_through_netstack() {
     assert_eq!(code, 0, "udp fixture failed; stderr:\n{err}");
     assert!(out.contains("ping"), "unexpected reply: {out}");
     assert!(out.contains("10.200.1.1:19099"), "wrong source: {out}");
+}
+
+/// Stage 5: virtual clocks and randomness — monotonic rebased uptime, a
+/// plausible wall clock, resolvable CPU clocks, real nanosleep waiting, and
+/// PRNG-served getrandom. See `docs/stages/stage-5-*.md` for the design.
+#[test]
+fn stage5_time_and_randomness_virtualized() {
+    let Some(bin) = build_fixture("time_rng") else { return };
+    let (out, err, code) = run_mv(&bin, None, &[]);
+    assert_eq!(code, 0, "time_rng failed: {err}");
+    assert!(out.contains("time ok"), "missing clock checks: {out}");
+    assert!(out.contains("rng ok"), "missing randomness checks: {out}");
+}
+
+/// Stage 5: ioctl per-fd dispatch — the vetted terminal group continues to
+/// a real pty (isatty, TIOCGWINSZ, termios), pipes answer FIONREAD, regular
+/// files answer FIONREAD = size − position, and unknown requests get ENOTTY.
+#[test]
+fn stage5_ioctl_per_fd_dispatch() {
+    let Some(bin) = build_fixture("ioctl_demo") else { return };
+    // A pty pair with a harness-chosen window size; the slave becomes the
+    // sandbox's stdin, so the guest sees a genuine terminal on fd 0.
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    let ws = libc::winsize { ws_row: 12, ws_col: 34, ws_xpixel: 0, ws_ypixel: 0 };
+    // SAFETY: openpty fills both fds; null name/termios are allowed.
+    let rc = unsafe {
+        libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws)
+    };
+    assert!(rc == 0, "openpty: {}", std::io::Error::last_os_error());
+
+    let microvisor = env!("CARGO_BIN_EXE_microvisor");
+    // Stdio takes an owned fd; wrap the raw slave so it is closed on drop.
+    let slave = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(slave) };
+    let mut cmd = Command::new(microvisor);
+    cmd.arg("run")
+        .arg(&bin)
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let child = cmd.spawn().expect("spawn microvisor");
+    let (out, err, code) = collect_sandbox(child, Duration::from_secs(15));
+    // SAFETY: master is a live fd we own; close exactly once.
+    unsafe { libc::close(master) };
+    assert_eq!(code, 0, "ioctl_demo failed: {err}");
+    assert!(out.contains("ioctl ok"), "unexpected stdout: {out}");
+}
+
+/// Stage 5: the mutating file surface — chmod/chown/truncate/rename/symlink/
+/// fsync through the Gofer (9P Tsetattr/Trename/Tsymlink/Tfsync extensions),
+/// plus statx. The sandbox writes into a --root the host can then verify.
+#[test]
+fn stage5_mutating_file_surface() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(bin) = build_fixture("fs_mut") else { return };
+    let root = std::env::temp_dir().join(format!("mv-fsmut-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (_, err, code) = run_mv(&bin, Some(&root), &[]);
+    assert_eq!(code, 0, "fs_mut failed: {err}");
+
+    // Same root from the host side: every mutation must be real.
+    let h = root.join("h");
+    assert!(h.exists(), "h missing after rename chain");
+    let md = std::fs::symlink_metadata(&h).unwrap();
+    assert_eq!(md.len(), 5, "truncate chain wrong");
+    assert_eq!(md.permissions().mode() & 0o777, 0o600, "fchmod chain wrong");
+    let lnk = std::fs::symlink_metadata(root.join("lnk")).unwrap();
+    assert!(lnk.file_type().is_symlink(), "lnk is not a symlink");
+    assert_eq!(
+        std::fs::read_link(root.join("lnk")).unwrap().to_str().unwrap(),
+        "target",
+    );
+    assert!(!root.join("f").exists(), "f survived rename");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Stage 5: the misc sweep — virtual uname/sysinfo, stored rlimits, prctl,
+/// sched/capability/priority stubs, credential rules, select, readv,
+/// pread/pwrite, mremap, memfd, /dev/null + /dev/zero, and the by-design
+/// EPERM/ENOSYS refusals.
+#[test]
+fn stage5_misc_sweep() {
+    let Some(bin) = build_fixture("misc") else { return };
+    // A scratch root: the fixture creates files in its cwd.
+    let root = std::env::temp_dir().join(format!("mv-misc-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (out, err, code) = run_mv(&bin, Some(&root), &[]);
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(code, 0, "misc fixture failed: {err}");
+    assert!(out.contains("misc ok"), "unexpected stdout: {out}");
+}
+
+/// Locate a statically linked busybox for the smoke suite:
+/// `$MICROVISOR_BUSYBOX` must point at one (e.g. extracted from the
+/// `busybox-static` Debian package: `apt-get download busybox-static &&
+/// dpkg -x busybox-static_*.deb /tmp/bb && cp /tmp/bb/bin/busybox /tmp/`).
+/// Returns None (test skips) when unset or missing.
+fn busybox() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var("MICROVISOR_BUSYBOX").ok()?);
+    path.exists().then_some(path)
+}
+
+/// Build a busybox sandbox root: /bin/busybox plus relative applet symlinks
+/// (an absolute target would escape the root and fail confinement). The dir
+/// is unique per call — smoke and net tests share the process pid and may
+/// run in parallel.
+fn busybox_root(bb: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("mv-bb-{}-{seq}", std::process::id()));
+    let bin = root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::copy(bb, bin.join("busybox")).unwrap();
+    for applet in [
+        "sh", "cat", "echo", "ls", "mkdir", "rm", "rmdir", "ln", "mv", "chmod", "uname", "pwd",
+        "true", "false", "sleep", "kill", "test", "wc", "tr", "head", "sync", "date", "cp",
+        "touch", "jobs", "wait", "grep", "cut", "seq", "printf", "nc",
+    ] {
+        std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
+    }
+    root
+}
+
+/// Run the sandbox with PATH pointing at the in-root /bin (busybox sh finds
+/// its applets there); returns (stdout, stderr, exit code).
+fn run_mv_path(binary: &Path, root: &Path, args: &[&str]) -> (String, String, i32) {
+    let microvisor = env!("CARGO_BIN_EXE_microvisor");
+    let mut cmd = Command::new(microvisor);
+    cmd.arg("run")
+        .arg("--root")
+        .arg(root)
+        .arg(binary)
+        .args(args)
+        .env("PATH", "/bin")
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().expect("spawn microvisor");
+    collect_sandbox(child, Duration::from_secs(20))
+}
+
+/// Stage 5 milestone: a statically linked busybox sh passes a scripted smoke
+/// suite — file ops, pipes, signals, and job-control basics.
+#[test]
+fn stage5_busybox_smoke() {
+    let Some(bb) = busybox() else {
+        eprintln!("MICROVISOR_BUSYBOX not set; skipping busybox smoke");
+        return;
+    };
+    let root = busybox_root(&bb);
+    let script = r#"
+set -e
+mkdir -p /t/d
+echo hello > /t/d/f
+[ "$(cat /t/d/f)" = "hello" ]
+ln -s d/f /t/l
+[ "$(cat /t/l)" = "hello" ]
+ln /t/d/f /t/h
+mv /t/d/f /t/d/g
+chmod 600 /t/d/g
+[ "$(ls -l /t/d/g | cut -c1-10)" = "-rw-------" ]
+[ "$(echo hello world | tr a-z A-Z | wc -c)" = "12" ]
+uname -s | grep -q microvisor
+sleep 0.1
+sleep 5 & kill -TERM $!; wait $! || [ $? = 143 ]
+sleep 0.2 & jobs | grep -q Running; wait
+rm -rf /t
+echo SMOKE-OK
+"#;
+    let (out, err, code) = run_mv_path(&root.join("bin/busybox"), &root, &["sh", "-c", script]);
+    assert_eq!(code, 0, "busybox smoke failed; stderr:\n{err}\nstdout:\n{out}");
+    assert!(out.contains("SMOKE-OK"), "script did not complete: {out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Stage 5 milestone, network leg: busybox `nc` as a client through the
+/// netstack — the sandbox connects to a host TCP server over the veth pair,
+/// sends a line, and prints the reply. Skips without busybox or sudo.
+#[test]
+fn stage5_busybox_net_client() {
+    let Some(bb) = busybox() else {
+        eprintln!("MICROVISOR_BUSYBOX not set; skipping busybox net client");
+        return;
+    };
+    let Some(pair) = VethPair::setup("b", "10.200.9") else { return };
+    let root = busybox_root(&bb);
+    // Host-side one-shot server: read a line, reply "pong:<line>", close.
+    let listener = std::net::TcpListener::bind("10.200.9.1:19077").expect("bind host server");
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().expect("accept");
+        let mut buf = [0u8; 128];
+        let n = conn.read(&mut buf).expect("read");
+        conn.write_all(b"pong:").expect("write prefix");
+        conn.write_all(&buf[..n]).expect("write body");
+    });
+    let port_arg = "19077".to_string();
+    let host_arg = "10.200.9.1".to_string();
+    let (out, err, code) = run_mv_net_root(
+        &root.join("bin/busybox"),
+        &pair.net_spec(),
+        &["sh", "-c", &format!("echo ping | /bin/nc {host_arg} {port_arg}")],
+        true,
+        Some(&root),
+    );
+    // Assert before joining: if nc never connected, the server thread is
+    // still parked in accept() and joining first would hang the test.
+    assert_eq!(code, 0, "busybox nc failed; stderr:\n{err}");
+    assert!(out.contains("pong:ping"), "unexpected reply: {out}");
+    server.join().ok();
+    std::fs::remove_dir_all(&root).ok();
 }
 

@@ -1,0 +1,467 @@
+//! Virtual clocks and randomness (Stage 5): `clock_gettime`, `clock_getres`,
+//! `time`, `gettimeofday`, `nanosleep`, `clock_nanosleep`, `getrandom`.
+//!
+//! **Native mechanism.** Linux keeps per-clock timekeeping (CLOCK_REALTIME is
+//! the wall clock, NTP-disciplined; CLOCK_MONOTONIC counts up from an
+//! unspecified boot point and never jumps) and vends it to userspace through
+//! the vDSO so reads cost no syscall. Sleeping threads park on hrtimers and
+//! are woken by signal delivery with `-EINTR` and the unelapsed remainder.
+//! Randomness comes from a per-boot CSPRNG whose seed is re-collected from
+//! IRQ timing; every process shares one pool.
+//!
+//! **gVisor's approach.** The Sentry owns all clocks
+//! ([`pkg/sentry/time`](https://github.com/google/gvisor/tree/master/pkg/sentry/time)):
+//! it reads a host clock, warps it into the sandbox's own epoch (so guest
+//! CLOCK_MONOTONIC starts at sandbox boot, not host boot), interpolates
+//! between ticks for sub-tick reads, and *emulates the vDSO* so guest reads
+//! still avoid syscalls. Randomness is served from the Sentry's own PRNG,
+//! never forwarded to the host pool per call.
+//!
+//! **Our approach.** We have no vDSO (the loader provides no
+//! `AT_SYSINFO_EHDR`), so every guest clock read is already a trapped syscall
+//! that we answer from [`Clocks`] — one snapshot of the host clocks taken at
+//! sandbox spawn. CLOCK_REALTIME passes the wall clock through; CLOCK_MONOTONIC
+//! and CLOCK_BOOTTIME are *rebased to sandbox uptime* (monotonic by
+//! construction, and the guest cannot observe the host's boot time); CPU
+//! clocks are read from `/proc/<pid>/stat`, so they measure the sandboxed
+//! process itself rather than the Sentry. `nanosleep`/`clock_nanosleep` are
+//! virtualized too: the Sentry performs a sliced host sleep and polls the
+//! task's pending-signal set, so a caught signal interrupts the sleep with
+//! `EINTR` and a filled `rem` — which a plain CONTINUE (the Stage 4 answer)
+//! cannot do, since no notification is in flight while the kernel sleeps the
+//! thread. This occupies a worker thread for the sleep's duration, the same
+//! trade-off `rt_sigsuspend` already makes. `getrandom` is served from a
+//! per-sandbox xoshiro256** generator seeded once from the host `getrandom` at
+//! spawn; `GRND_RANDOM` is answered from the same pool (documented
+//! divergence: Linux draws from a separate `/dev/random` pool), and
+//! `GRND_INSECURE` is accepted for glibc ≥ 2.36.
+
+use microvisor_abi::errno;
+
+use crate::child_mem;
+use crate::handlers::Kernel;
+use crate::seccomp::Response;
+use crate::task::Task;
+
+/// Linux clock ids (`time.h`), limited to the ones we virtualize.
+const CLOCK_REALTIME: i32 = 0;
+const CLOCK_MONOTONIC: i32 = 1;
+const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+/// Rebased like MONOTONIC; suspend time is not accounted (toy scope).
+const CLOCK_BOOTTIME: i32 = 7;
+/// `CLOCK_REALTIME_ALARM`/`CLOCK_BOOTTIME_ALARM` need `CAP_WAKE_ALARM` on
+/// Linux; the sandbox never holds it, so we answer `EPERM` like the kernel.
+const CLOCK_REALTIME_ALARM: i32 = 8;
+const CLOCK_BOOTTIME_ALARM: i32 = 9;
+/// `GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE` — anything else is EINVAL.
+const GRND_ALLOWED: u32 = 0b111;
+
+/// A point in time as (seconds, nanoseconds), both signed so subtraction can
+/// go negative before clamping.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timespec {
+    /// Whole seconds.
+    pub sec: i64,
+    /// Nanoseconds, `0..1_000_000_000` whenever read from the host.
+    pub nsec: i64,
+}
+
+impl Timespec {
+    /// Total nanoseconds; i128 so a far-future deadline minus a past time
+    /// cannot overflow.
+    fn total_ns(&self) -> i128 {
+        self.sec as i128 * 1_000_000_000 + self.nsec as i128
+    }
+
+    /// From total nanoseconds, clamped to non-negative.
+    fn from_total_ns(ns: i128) -> Self {
+        let ns = ns.max(0);
+        Self {
+            sec: (ns / 1_000_000_000) as i64,
+            nsec: (ns % 1_000_000_000) as i64,
+        }
+    }
+
+    /// Valid timespec: nanoseconds within `[0, 1e9)`.
+    fn valid(&self) -> bool {
+        (0..1_000_000_000).contains(&self.nsec)
+    }
+}
+
+/// Read one host clock; `None` if the kernel refuses the clock id (used for
+/// validation — virtual reads only ever ask for clocks the host has).
+fn host_clock(clk: libc::clockid_t) -> Option<Timespec> {
+    let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts` is valid writable memory; clock_gettime only fills it.
+    let rc = unsafe { libc::clock_gettime(clk, ts.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: on success the kernel initialized `ts`.
+    let ts = unsafe { ts.assume_init() };
+    Some(Timespec {
+        sec: ts.tv_sec,
+        nsec: ts.tv_nsec,
+    })
+}
+
+/// Host clock read that cannot fail for a clock we know exists; zero on the
+/// practically-impossible failure path keeps `read()` total.
+fn host_or_zero(clk: libc::clockid_t) -> Timespec {
+    host_clock(clk).unwrap_or_default()
+}
+
+/// The sandbox's clock epoch: one snapshot of the host clocks at spawn,
+/// against which virtual clocks are rebased. Only the uptime-family clocks
+/// need an epoch; CLOCK_REALTIME passes the wall clock through untouched,
+/// so there is nothing to store for it.
+pub struct Clocks {
+    /// Host CLOCK_MONOTONIC when the sandbox spawned; guest MONOTONIC is
+    /// host-monotonic minus this, so the guest sees its own uptime.
+    mono_epoch: i128,
+    /// Host CLOCK_BOOTTIME when the sandbox spawned.
+    boot_epoch: i128,
+}
+
+impl Clocks {
+    /// Snapshot the host anchor clocks. Panics if the host lacks
+    /// CLOCK_BOOTTIME (2.6.39+; our floor is 5.9, so this cannot happen).
+    pub fn snapshot() -> Self {
+        Self {
+            mono_epoch: host_clock(libc::CLOCK_MONOTONIC)
+                .expect("CLOCK_MONOTONIC")
+                .total_ns(),
+            boot_epoch: host_clock(libc::CLOCK_BOOTTIME)
+                .expect("CLOCK_BOOTTIME")
+                .total_ns(),
+        }
+    }
+
+    /// Virtual uptime clock (rebased MONOTONIC), in nanoseconds.
+    pub fn uptime_ns(&self) -> i128 {
+        host_or_zero(libc::CLOCK_MONOTONIC).total_ns() - self.mono_epoch
+    }
+
+    /// Is this clock id one we serve (used by `clock_getres` validation)?
+    fn supported(clk: i32) -> bool {
+        matches!(
+            clk,
+            CLOCK_REALTIME
+                | CLOCK_MONOTONIC
+                | CLOCK_PROCESS_CPUTIME_ID
+                | CLOCK_THREAD_CPUTIME_ID
+                | CLOCK_BOOTTIME
+        )
+    }
+
+    /// Resolve a guest clock id to a virtual reading.
+    ///
+    /// CPU clocks are not epoch-based: they read `/proc/<pid>/stat` (fields
+    /// 14+15, user+system ticks) so they measure the sandboxed task's real
+    /// CPU consumption — the Sentry's own CPU time must never leak into a
+    /// guest clock.
+    ///
+    /// # Errors
+    /// `EINVAL` for unknown ids, `EPERM` for the alarm clocks.
+    pub fn read(&self, clk: i32, tgid: i32, tid: i32) -> Result<Timespec, i32> {
+        match clk {
+            CLOCK_REALTIME => Ok(host_or_zero(libc::CLOCK_REALTIME)),
+            CLOCK_MONOTONIC => Ok(Timespec::from_total_ns(self.uptime_ns())),
+            CLOCK_BOOTTIME => Ok(Timespec::from_total_ns(
+                host_or_zero(libc::CLOCK_BOOTTIME).total_ns() - self.boot_epoch,
+            )),
+            CLOCK_PROCESS_CPUTIME_ID => proc_cpu_time(tgid),
+            CLOCK_THREAD_CPUTIME_ID => proc_cpu_time(tid),
+            CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => Err(errno::EPERM),
+            _ => Err(errno::EINVAL),
+        }
+    }
+}
+
+/// CPU time of one host task as a CLOCK_*CPUTIME reading: sum of utime+stime
+/// from `/proc/<pid>/stat`, converted from clock ticks to nanoseconds.
+///
+/// # Errors
+/// `ESRCH` if the task is gone; an unparsable stat maps to `EINVAL` (cannot
+/// happen for a live sandbox task).
+fn proc_cpu_time(pid: i32) -> Result<Timespec, i32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|e| crate::handlers::errno_of(&e))?;
+    // comm is parenthesized and may contain spaces/parens: cut at the LAST
+    // ')', the fields we need (14, 15) live safely behind it.
+    let after = stat.rsplit(')').next().ok_or(errno::EINVAL)?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // Field 1 of `after` is state (field 3 overall); utime/stime are fields
+    // 14/15 overall → offsets 11/12 in this slice.
+    let ticks: i64 = fields
+        .get(11)
+        .and_then(|s| s.parse::<i64>().ok())
+        .zip(fields.get(12).and_then(|s| s.parse::<i64>().ok()))
+        .map(|(u, s)| u + s)
+        .ok_or(errno::EINVAL)?;
+    // _SC_CLK_TCK is 100 on every Linux we target, but ask anyway.
+    // SAFETY: sysconf cannot fail meaningfully here; a -1 with errno
+    // unchanged means "unknown", which we treat as 100.
+    let hertz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hertz = if hertz > 0 { hertz } else { 100 };
+    let ns = ticks as i128 * 1_000_000_000 / hertz as i128;
+    Ok(Timespec::from_total_ns(ns))
+}
+
+/// Per-sandbox PRNG state: xoshiro256** (small, fast, good statistical
+/// quality; *not* a CSPRNG-grade construction — fine here because this
+/// project is explicitly not a security boundary).
+pub struct Rng {
+    /// Four 64-bit state words.
+    state: [u64; 4],
+}
+
+impl Rng {
+    /// Seed a new generator from the host `getrandom(2)`. The sandbox's
+    /// entire randomness supply is this one 32-byte draw, made by the
+    /// (unfiltered) Sentry at startup — the sandboxed tree never touches the
+    /// host pool again.
+    pub fn seeded_from_host() -> Self {
+        let mut seed = [0u8; 32];
+        // SAFETY: `seed` is 32 writable bytes; getrandom fills at most 32.
+        let n = unsafe { libc::getrandom(seed.as_mut_ptr().cast(), 32, 0) };
+        if n != 32 {
+            // Practically unreachable; fall back to whatever entropy the
+            // epoch snapshot plus our pid provides, split-mixed into shape.
+            let a = Clocks::snapshot().mono_epoch as u64 ^ (std::process::id() as u64) << 32;
+            for (i, chunk) in seed.chunks_mut(8).enumerate() {
+                let mut z = a.wrapping_add((i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                chunk.copy_from_slice(&z.to_le_bytes());
+            }
+        }
+        let mut state = [0u64; 4];
+        for (i, chunk) in seed.chunks(8).enumerate() {
+            state[i] = u64::from_le_bytes(chunk.try_into().unwrap());
+        }
+        Self { state }
+    }
+
+    /// One 64-bit draw (xoshiro256** scramble output).
+    fn next_u64(&mut self) -> u64 {
+        let [s0, s1, s2, s3] = self.state;
+        let result = s1.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
+        let t = s1 << 17;
+        self.state = [
+            s0 ^ s3,
+            s1 ^ s2,
+            s2 ^ t,
+            s3.rotate_left(45) ^ t ^ s1 ^ s2 ^ s2,
+        ];
+        result
+    }
+
+    /// Fill `buf` with little-endian draws.
+    pub fn fill(&mut self, buf: &mut [u8]) {
+        for chunk in buf.chunks_mut(8) {
+            let draw = self.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&draw[..chunk.len()]);
+        }
+    }
+}
+
+/// Read a `struct timespec` (two i64s) from the child's memory.
+///
+/// # Errors
+/// `EFAULT` on unmapped memory.
+fn read_timespec(t: &Task, ptr: u64) -> Result<Timespec, i32> {
+    if ptr == 0 {
+        return Err(errno::EFAULT);
+    }
+    let raw =
+        child_mem::read(t.mem_pid(), ptr, 16).map_err(|e| crate::handlers::errno_of(&e))?;
+    let i64_at = |i: usize| i64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    Ok(Timespec {
+        sec: i64_at(0),
+        nsec: i64_at(1),
+    })
+}
+
+/// Write a `struct timespec` into the child's memory (a `rem` output).
+fn write_timespec(t: &Task, ptr: u64, ts: &Timespec) -> Result<(), i32> {
+    let mut raw = [0u8; 16];
+    raw[..8].copy_from_slice(&ts.sec.to_le_bytes());
+    raw[8..].copy_from_slice(&ts.nsec.to_le_bytes());
+    child_mem::write(t.mem_pid(), ptr, &raw).map_err(|e| crate::handlers::errno_of(&e))
+}
+
+/// `clock_gettime(clk, ts)` — answer from the virtual clocks.
+pub fn sys_clock_gettime(k: &Kernel, t: &Task, clk: u64, ts: u64) -> Response {
+    match k.clocks.read(clk as i32, t.real_tgid, t.real_tid) {
+        Ok(value) => match write_timespec(t, ts, &value) {
+            Ok(()) => Response::ReturnValue(0),
+            Err(e) => Response::ReturnErrno(e),
+        },
+        Err(e) => Response::ReturnErrno(e),
+    }
+}
+
+/// `clock_getres(clk, res)` — we claim nanosecond resolution on every served
+/// clock, like the kernel's hrtimer-backed reports.
+pub fn sys_clock_getres(t: &Task, clk: u64, res: u64) -> Response {
+    // Alarm clocks are recognized but refused, exactly like the kernel.
+    if matches!(clk as i32, CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM) {
+        return Response::ReturnErrno(errno::EPERM);
+    }
+    if !Clocks::supported(clk as i32) {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    if res == 0 {
+        return Response::ReturnValue(0);
+    }
+    match write_timespec(t, res, &Timespec { sec: 0, nsec: 1 }) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(e),
+    }
+}
+
+/// `time(tloc)` — realtime seconds; stored through the pointer when given.
+pub fn sys_time(k: &Kernel, t: &Task, tloc: u64) -> Response {
+    let now = match k.clocks.read(CLOCK_REALTIME, t.real_tgid, t.real_tid) {
+        Ok(v) => v,
+        Err(e) => return Response::ReturnErrno(e),
+    };
+    if tloc != 0 {
+        let rc = child_mem::write(t.mem_pid(), tloc, &now.sec.to_le_bytes())
+            .map_err(|e| crate::handlers::errno_of(&e));
+        if let Err(e) = rc {
+            return Response::ReturnErrno(e);
+        }
+    }
+    Response::ReturnValue(now.sec)
+}
+
+/// `gettimeofday(tv, tz)` — realtime with microsecond truncation; `tz` is
+/// obsolete and ignored (Linux returns 0 and touches nothing).
+pub fn sys_gettimeofday(k: &Kernel, t: &Task, tv: u64, _tz: u64) -> Response {
+    let now = match k.clocks.read(CLOCK_REALTIME, t.real_tgid, t.real_tid) {
+        Ok(v) => v,
+        Err(e) => return Response::ReturnErrno(e),
+    };
+    if tv != 0 {
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(&now.sec.to_le_bytes());
+        raw[8..].copy_from_slice(&(now.nsec / 1000).to_le_bytes());
+        let rc = child_mem::write(t.mem_pid(), tv, &raw)
+            .map_err(|e| crate::handlers::errno_of(&e));
+        if let Err(e) = rc {
+            return Response::ReturnErrno(e);
+        }
+    }
+    Response::ReturnValue(0)
+}
+
+/// The shared sleep engine: park in short host-sleep slices until the
+/// (virtual-MONOTONIC) deadline passes, polling the pending-signal set so a
+/// caught signal ends the sleep with `EINTR` and a filled `rem`.
+///
+/// Why slices instead of one host sleep until the deadline: while this
+/// worker sleeps, the task has no notification in flight, so the only way a
+/// sandbox signal (recorded in the virtual pending set by `kill(2)`) can
+/// interrupt us is if we look for it. 2ms slices keep the added latency
+/// below what a guest `nanosleep` can reliably measure, and the host sleep
+/// still does the actual waiting. The polling loop touches only the signals
+/// mutex, so lock order (tasks → files → gofer, signals leaf) is respected.
+fn sleep_until(t: &Task, clocks: &Clocks, deadline: i128, rem_ptr: u64) -> Response {
+    loop {
+        if crate::signal::deliverable_pending(t) {
+            if rem_ptr != 0 {
+                let rem = Timespec::from_total_ns(deadline - clocks.uptime_ns());
+                if let Err(e) = write_timespec(t, rem_ptr, &rem) {
+                    return Response::ReturnErrno(e);
+                }
+            }
+            return Response::ReturnErrno(errno::EINTR);
+        }
+        let left = deadline - clocks.uptime_ns();
+        if left <= 0 {
+            return Response::ReturnValue(0);
+        }
+        let slice = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: left.min(2_000_000) as _, // ≤ 2ms polling slice
+        };
+        // SAFETY: `slice` is a valid, non-negative timespec.
+        unsafe {
+            libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &slice, std::ptr::null_mut());
+        }
+    }
+}
+
+/// `clock_nanosleep(clk, flags, req, rem)` — the modern entry point.
+///
+/// Also backs `nanosleep(2)`: on x86_64 the kernel implements nr 230 as the
+/// SAME four-argument entry (`clockid, flags, rqtp, rmtp` — see
+/// `kernel/time/posix-timers.c`, kept for legacy `__ARCH_WANT_SYS_NANOSLEEP`),
+/// and glibc ≥ 2.36 exploits that, issuing nr 230 with the clock_nanosleep
+/// argument layout for relative sleeps. Dispatch both numbers here.
+///
+/// Supports relative sleeps on REALTIME/MONOTONIC/BOOTTIME and
+/// `TIMER_ABSTIME` against REALTIME or MONOTONIC (BOOTTIME abstime is
+/// folded into the uptime domain, matching how we rebase that clock).
+pub fn sys_clock_nanosleep(
+    k: &Kernel,
+    t: &Task,
+    clk: u64,
+    flags: u64,
+    req: u64,
+    rem: u64,
+) -> Response {
+    const TIMER_ABSTIME: u64 = 1;
+    if flags & !TIMER_ABSTIME != 0 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let ts = match read_timespec(t, req) {
+        Ok(v) if v.valid() => v,
+        Ok(_) => return Response::ReturnErrno(errno::EINVAL),
+        Err(e) => return Response::ReturnErrno(e),
+    };
+    let now = k.clocks.uptime_ns();
+    let abstime = flags & TIMER_ABSTIME != 0;
+    let deadline = match (clk as i32, abstime) {
+        // Absolute deadline already expressed in the uptime domain.
+        (CLOCK_MONOTONIC | CLOCK_BOOTTIME, true) => ts.total_ns(),
+        // Absolute realtime: convert through the realtime↔uptime offset.
+        (CLOCK_REALTIME, true) => {
+            let offset =
+                now - host_or_zero(libc::CLOCK_REALTIME).total_ns();
+            ts.total_ns() + offset
+        }
+        // Relative sleeps: duration added to the uptime deadline, whatever
+        // clock was named (documented: a REALTIME-relative sleep cannot be
+        // warped mid-sleep, so we serve it from the monotonic engine).
+        (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME, false) => now + ts.total_ns(),
+        (CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM, _) => {
+            return Response::ReturnErrno(errno::EPERM)
+        }
+        _ => return Response::ReturnErrno(errno::EINVAL),
+    };
+    sleep_until(t, &k.clocks, deadline, rem)
+}
+
+/// `getrandom(buf, len, flags)` — serve from the per-sandbox PRNG.
+///
+/// Blocking semantics: the generator is always seeded, so `GRND_NONBLOCK`
+/// changes nothing (documented). One answer is capped at 8 MiB so a hostile
+/// `len` cannot make the Sentry allocate unbounded memory.
+pub fn sys_getrandom(k: &Kernel, t: &Task, buf: u64, len: u64, flags: u64) -> Response {
+    if flags as u32 & !GRND_ALLOWED != 0 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    if len == 0 {
+        return Response::ReturnValue(0);
+    }
+    let mut data = vec![0u8; len.min(8 * 1024 * 1024) as usize];
+    k.rng.lock().unwrap().fill(&mut data);
+    match child_mem::write(t.mem_pid(), buf, &data) {
+        Ok(()) => Response::ReturnValue(data.len() as i64),
+        Err(e) => Response::ReturnErrno(crate::handlers::errno_of(&e)),
+    }
+}

@@ -1,0 +1,464 @@
+//! The Stage 5 misc sweep: process introspection, credentials, scheduling,
+//! capabilities, and rlimits — the long tail of the syscall ABI that
+//! everyday programs touch at startup.
+//!
+//! **The common theme.** None of these calls manage real resources in the
+//! sandbox: they answer *identity* questions (`uname`, `getcpu`,
+//! `sched_getscheduler`), *policy* questions (`getpriority`, `capget`,
+//! rlimits), or *tuning* requests the sandbox cannot honor (`setpriority`,
+//! `sched_setaffinity`). gVisor answers the identity questions from its own
+//! state ([`pkg/sentry/syscalls/linux/sys_info.go`](https://github.com/google/gvisor/blob/master/pkg/sentry/syscalls/linux/sys_info.go),
+//! `sys_sched.go`) and accepts tuning as no-ops — we do the same, with one
+//! deliberate divergence: our rlimits are a *stored fiction* (get/set
+//! round-trips work; nothing enforces them), where gVisor enforces a few
+//! (NOFILE). Enforcing NOFILE would mean policing every `install` in the
+//! fd table — noted as future work in the stage document.
+//!
+//! **Credentials.** The sandbox shares the Sentry's real uid/gid (no user
+//! namespace). The `set*id` family therefore accepts exactly one honest
+//! answer: the current real id (a no-op, which Linux also allows) — anything
+//! else is `EPERM`, the same answer an unprivileged native process gets.
+//! `getgroups`/`setgroups` CONTINUE: the real kernel's answer (real groups,
+//! `EPERM` for non-root) is precisely the sandbox's situation.
+
+use microvisor_abi::errno;
+
+use crate::child_mem;
+use crate::handlers::{errno_of, Kernel};
+use crate::seccomp::Response;
+use crate::task::Task;
+use crate::trace;
+
+/// `struct utsname` field width (including the NUL).
+const UTS_LEN: usize = 65;
+
+/// `uname(buf)` — the sandbox's identity. sysname/release are ours; the
+/// kernel release stays honest-ish (we run on a 5.x host) without leaking
+/// the exact host build.
+pub fn sys_uname(t: &Task, buf: u64) -> Response {
+    let mut out = [0u8; 6 * UTS_LEN];
+    let put = |out: &mut [u8], i: usize, s: &str| {
+        let b = s.as_bytes();
+        let n = b.len().min(UTS_LEN - 1);
+        out[i * UTS_LEN..i * UTS_LEN + n].copy_from_slice(&b[..n]);
+    };
+    put(&mut out, 0, "microvisor"); // sysname
+    put(&mut out, 1, "sandbox"); // nodename
+    put(&mut out, 2, "5.15.microvisor"); // release
+    put(&mut out, 3, "#1 microvisor stage5"); // version
+    put(&mut out, 4, "x86_64"); // machine
+    put(&mut out, 5, ""); // domainname
+    match child_mem::write(t.mem_pid(), buf, &out) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// `sysinfo(info)` — uptime from the virtual clock, memory totals derived
+/// from the host's `/proc/meminfo` (the sandbox *does* share the host's
+/// RAM; pretending otherwise would be less honest), process count from the
+/// task table.
+pub fn sys_sysinfo(k: &Kernel, t: &Task, info: u64) -> Response {
+    let uptime = (k.clocks.uptime_ns() / 1_000_000_000) as u64;
+    let (total, avail) = host_mem_kb();
+    let procs = k.tasks.lock().unwrap().tids().len() as u16;
+    // struct sysinfo (x86_64): uptime@0, loads[3]@8, totalram@32, freeram@40,
+    // sharedram@48, bufferram@56, totalswap@64, freeswap@72, procs@80 (u16),
+    // pad@82, totalhigh@88, freehigh@96, mem_unit@104, _f@108..112.
+    let mut out = [0u8; 112];
+    let put64 = |o: &mut [u8], off: usize, v: u64| o[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    put64(&mut out, 0, uptime);
+    put64(&mut out, 32, total * 1024);
+    put64(&mut out, 40, avail * 1024);
+    out[80..82].copy_from_slice(&procs.to_le_bytes());
+    out[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit = 1 byte
+    match child_mem::write(t.mem_pid(), info, &out) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// (MemTotal, MemAvailable) in KiB from the host; zeroes on parse failure.
+fn host_mem_kb() -> (u64, u64) {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return (0, 0);
+    };
+    let mut total = 0;
+    let mut avail = 0;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        match it.next() {
+            Some("MemTotal:") => total = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            Some("MemAvailable:") => avail = it.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            _ => {}
+        }
+    }
+    (total, avail)
+}
+
+// ---------------------------------------------------------------------------
+// rlimits
+// ---------------------------------------------------------------------------
+
+/// `RLIM_INFINITY` on x86_64.
+const RLIM_INFINITY: u64 = u64::MAX;
+
+/// Default (soft, hard) per resource id; unknown ids are infinity.
+fn default_rlimit(res: u32) -> [u64; 2] {
+    match res {
+        2 => [RLIM_INFINITY, RLIM_INFINITY], // DATA
+        3 => [8 * 1024 * 1024, RLIM_INFINITY], // STACK (8 MiB, like a shell)
+        4 => [0, RLIM_INFINITY],             // CORE
+        6 => [RLIM_INFINITY, RLIM_INFINITY], // NPROC
+        7 => [1024, 1024 * 1024],            // NOFILE
+        8 => [64 * 1024, 64 * 1024],         // MEMLOCK
+        12 => [819200, 819200],              // MSGQUEUE
+        13 => [0, 0],                        // NICE
+        14 => [0, 0],                        // RTPRIO
+        _ => [RLIM_INFINITY, RLIM_INFINITY],
+    }
+}
+
+/// Current (soft, hard) for one resource in this process.
+fn rlimit_of(t: &Task, res: u32) -> [u64; 2] {
+    t.proc_
+        .rlimits
+        .lock()
+        .unwrap()
+        .get(&res)
+        .copied()
+        .unwrap_or_else(|| default_rlimit(res))
+}
+
+/// `prlimit64(pid, res, new, old)` — the virtual rlimit table. `pid` must be
+/// 0 or the caller (cross-process limits are out of scope — ESRCH, which is
+/// also what Linux says for a pid that does not exist).
+pub fn sys_prlimit64(k: &Kernel, t: &Task, pid: u64, res: u64, new: u64, old: u64) -> Response {
+    let _ = k;
+    let pid = pid as u32 as i32;
+    if pid != 0 && pid != t.real_tgid && pid != t.real_tid {
+        return Response::ReturnErrno(errno::ESRCH);
+    }
+    let res = res as u32;
+    if new != 0 {
+        let raw = match child_mem::read(t.mem_pid(), new, 16) {
+            Ok(b) => b,
+            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        };
+        let cur = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let max = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        if cur > max {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        t.proc_.rlimits.lock().unwrap().insert(res, [cur, max]);
+    }
+    if old != 0 {
+        let [cur, max] = rlimit_of(t, res);
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&cur.to_le_bytes());
+        raw[8..16].copy_from_slice(&max.to_le_bytes());
+        if let Err(e) = child_mem::write(t.mem_pid(), old, &raw) {
+            return Response::ReturnErrno(errno_of(&e));
+        }
+    }
+    Response::ReturnValue(0)
+}
+
+/// `getrlimit(res, old)` — `prlimit64(0, res, 0, old)`.
+pub fn sys_getrlimit(t: &Task, res: u64, old: u64) -> Response {
+    let [cur, max] = rlimit_of(t, res as u32);
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&cur.to_le_bytes());
+    raw[8..16].copy_from_slice(&max.to_le_bytes());
+    match child_mem::write(t.mem_pid(), old, &raw) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// `setrlimit(res, new)` — `prlimit64(0, res, new, 0)`.
+pub fn sys_setrlimit(t: &Task, res: u64, new: u64) -> Response {
+    let raw = match child_mem::read(t.mem_pid(), new, 16) {
+        Ok(b) => b,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    let cur = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let max = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if cur > max {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    t.proc_.rlimits.lock().unwrap().insert(res as u32, [cur, max]);
+    Response::ReturnValue(0)
+}
+
+// ---------------------------------------------------------------------------
+// prctl
+// ---------------------------------------------------------------------------
+
+/// `prctl(option, a2, a3, a4, a5)` — the handled subset; everything else is
+/// `EINVAL` (the kernel's answer for an unknown option).
+pub fn sys_prctl(t: &Task, option: u64, a2: u64) -> Response {
+    match option as i32 {
+        // PR_GET_DUMPABLE: report the default (1); PR_SET_DUMPABLE accepts
+        // the valid values and stores nothing (documented no-op).
+        3 => Response::ReturnValue(1),
+        4 if (0..=2).contains(&(a2 as i64)) => Response::ReturnValue(0),
+        4 => Response::ReturnErrno(errno::EINVAL),
+        // PR_SET_NAME: 16 bytes, NUL-padded, into the task's comm.
+        15 => {
+            let name = match child_mem::read(t.mem_pid(), a2, 16) {
+                Ok(b) => b,
+                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            };
+            let mut comm = [0u8; 16];
+            let n = name.iter().position(|&b| b == 0).unwrap_or(16);
+            comm[..n].copy_from_slice(&name[..n]);
+            *t.comm.lock().unwrap() = comm;
+            Response::ReturnValue(0)
+        }
+        // PR_GET_NAME: read comm back, NUL-padded.
+        16 => {
+            let comm = *t.comm.lock().unwrap();
+            match child_mem::write(t.mem_pid(), a2, &comm) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            }
+        }
+        // PR_GET_SECCOMP: 2 = a filter is installed (true — ours).
+        21 => Response::ReturnValue(2),
+        // PR_CAPBSET_READ: 1 for every valid capability (bounding set is
+        // full; the process simply holds none — see capget).
+        23 if (0..=40).contains(&(a2 as i64)) => Response::ReturnValue(1),
+        23 => Response::ReturnErrno(errno::EINVAL),
+        // PR_CAPBSET_DROP needs CAP_SETPCAP; the sandbox has none.
+        24 => Response::ReturnErrno(errno::EPERM),
+        // PR_SET_NO_NEW_PRIVS is already in force; PR_GET reports it.
+        38 => Response::ReturnValue(0),
+        39 => Response::ReturnValue(1),
+        other => {
+            trace!("prctl({other}) -> EINVAL");
+            Response::ReturnErrno(errno::EINVAL)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// scheduling / capabilities / priority
+// ---------------------------------------------------------------------------
+
+/// `sched_getaffinity(pid, cpusetsize, mask)` — every online CPU. The return
+/// value is the mask size in bytes, like the kernel's cpumask_size().
+pub fn sys_sched_getaffinity(t: &Task, _pid: u64, cpusetsize: u64, mask: u64) -> Response {
+    // SAFETY: sysconf cannot fail meaningfully; -1 → assume 1 CPU.
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    let n = if n > 0 { n as usize } else { 1 };
+    let bytes = n.div_ceil(64) * 8;
+    if (cpusetsize as usize) < bytes {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let mut out = vec![0u8; bytes];
+    for cpu in 0..n {
+        out[cpu / 8] |= 1 << (cpu % 8);
+    }
+    match child_mem::write(t.mem_pid(), mask, &out) {
+        Ok(()) => Response::ReturnValue(bytes as i64),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// `sched_setaffinity(pid, cpusetsize, mask)` — validated no-op: an
+/// all-zero mask is EINVAL (Linux), anything else is accepted and ignored
+/// (the sandbox does not pin Sentry threads; documented).
+pub fn sys_sched_setaffinity(t: &Task, _pid: u64, cpusetsize: u64, mask: u64) -> Response {
+    if cpusetsize == 0 || cpusetsize > 1024 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let bytes = match child_mem::read(t.mem_pid(), mask, cpusetsize) {
+        Ok(b) => b,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    if bytes.iter().all(|&b| b == 0) {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    Response::ReturnValue(0)
+}
+
+/// `sched_getparam(pid, param)` — SCHED_OTHER's only valid priority is 0.
+pub fn sys_sched_getparam(t: &Task, _pid: u64, param: u64) -> Response {
+    match child_mem::write(t.mem_pid(), param, &0i32.to_le_bytes()) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// `sched_setparam(pid, param)` — validate the priority is 0 (the only
+/// legal SCHED_OTHER value), then no-op.
+pub fn sys_sched_setparam(t: &Task, _pid: u64, param: u64) -> Response {
+    match child_mem::read(t.mem_pid(), param, 4) {
+        Ok(b) if i32::from_le_bytes(b[0..4].try_into().unwrap()) == 0 => Response::ReturnValue(0),
+        Ok(_) => Response::ReturnErrno(errno::EINVAL),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// `sched_getscheduler(pid)` — SCHED_OTHER (0).
+pub fn sys_sched_getscheduler() -> Response {
+    Response::ReturnValue(0)
+}
+
+/// `sched_setscheduler(pid, policy, param)` — Linux returns the *previous*
+/// policy; that is SCHED_OTHER for every sandbox task.
+pub fn sys_sched_setscheduler() -> Response {
+    Response::ReturnValue(0)
+}
+
+/// `capget(hdrp, datap)` — the sandbox holds no capabilities; report zeros
+/// in the caller's wire format (v1: one triplet, v2/v3: two).
+pub fn sys_capget(t: &Task, hdrp: u64, datap: u64) -> Response {
+    let hdr = match child_mem::read(t.mem_pid(), hdrp, 8) {
+        Ok(b) => b,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    let version = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let words = match version {
+        0x1998_0330 => 3,          // _LINUX_CAPABILITY_VERSION_1
+        0x2007_1026 | 0x2008_0522 => 6, // VERSION_2 / VERSION_3
+        _ => return Response::ReturnErrno(errno::EINVAL),
+    };
+    match child_mem::write(t.mem_pid(), datap, &vec![0u8; words * 4]) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// `capset(hdrp, datap)` — only the all-zero set is accepted (granting
+/// capabilities would need CAP_SETPCAP; the sandbox has none).
+pub fn sys_capset(t: &Task, hdrp: u64, datap: u64) -> Response {
+    let hdr = match child_mem::read(t.mem_pid(), hdrp, 8) {
+        Ok(b) => b,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    let version = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+    let words = match version {
+        0x1998_0330 => 3,
+        0x2007_1026 | 0x2008_0522 => 6,
+        _ => return Response::ReturnErrno(errno::EINVAL),
+    };
+    let data = match child_mem::read(t.mem_pid(), datap, words * 4) {
+        Ok(b) => b,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    if data.iter().any(|&b| b != 0) {
+        return Response::ReturnErrno(errno::EPERM);
+    }
+    Response::ReturnValue(0)
+}
+
+/// `getcpu(cpu, node, cache)` — CPU 0, node 0 (the sandbox does not expose
+/// topology; glibc uses this only as a scheduling hint).
+pub fn sys_getcpu(t: &Task, cpu: u64, node: u64) -> Response {
+    if cpu != 0
+        && let Err(e) = child_mem::write(t.mem_pid(), cpu, &0u32.to_le_bytes())
+    {
+        return Response::ReturnErrno(errno_of(&e));
+    }
+    if node != 0
+        && let Err(e) = child_mem::write(t.mem_pid(), node, &0u32.to_le_bytes())
+    {
+        return Response::ReturnErrno(errno_of(&e));
+    }
+    Response::ReturnValue(0)
+}
+
+/// `getpriority(which, who)` — 0 nice. The syscall ABI encodes the result
+/// as `nice + 20` (a non-negative return, so -1 stays unambiguous); glibc
+/// subtracts the 20 back off.
+pub fn sys_getpriority() -> Response {
+    Response::ReturnValue(20)
+}
+
+/// `setpriority(which, who, prio)` — accepts the valid range, changes
+/// nothing (the Sentry does not renice sandbox threads; documented).
+pub fn sys_setpriority(prio: u64) -> Response {
+    if (prio as i64) < -20 || (prio as i64) > 19 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    Response::ReturnValue(0)
+}
+
+// ---------------------------------------------------------------------------
+// credentials
+// ---------------------------------------------------------------------------
+
+/// The sandbox's real ids, read once from the Sentry process (the sandbox
+/// tree shares them — there is no user namespace).
+fn real_ids() -> (u32, u32) {
+    // SAFETY: getuid/getgid cannot fail.
+    unsafe { (libc::getuid(), libc::getgid()) }
+}
+
+/// `setuid(uid)` — only the real uid is acceptable (Linux allows a process
+/// to set its uid to any of its real/effective/saved ids; all three are the
+/// same here).
+pub fn sys_setuid(uid: u64) -> Response {
+    let (ruid, _) = real_ids();
+    if uid as i64 == -1 || uid as u32 == ruid {
+        Response::ReturnValue(0)
+    } else {
+        Response::ReturnErrno(errno::EPERM)
+    }
+}
+
+/// `setgid(gid)` — same rule with the real gid.
+pub fn sys_setgid(gid: u64) -> Response {
+    let (_, rgid) = real_ids();
+    if gid as i64 == -1 || gid as u32 == rgid {
+        Response::ReturnValue(0)
+    } else {
+        Response::ReturnErrno(errno::EPERM)
+    }
+}
+
+/// `setreuid(ruid, euid)` — each field: -1 (keep) or the real uid.
+pub fn sys_setreuid(ruid: u64, euid: u64) -> Response {
+    let (real, _) = real_ids();
+    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
+    if ok(ruid) && ok(euid) {
+        Response::ReturnValue(0)
+    } else {
+        Response::ReturnErrno(errno::EPERM)
+    }
+}
+
+/// `setregid(rgid, egid)` — same rule with the real gid.
+pub fn sys_setregid(rgid: u64, egid: u64) -> Response {
+    let (_, real) = real_ids();
+    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
+    if ok(rgid) && ok(egid) {
+        Response::ReturnValue(0)
+    } else {
+        Response::ReturnErrno(errno::EPERM)
+    }
+}
+
+/// `setresuid(r, e, s)` — every field: -1 (keep) or the real uid.
+pub fn sys_setresuid(r: u64, e: u64, s: u64) -> Response {
+    let (real, _) = real_ids();
+    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
+    if ok(r) && ok(e) && ok(s) {
+        Response::ReturnValue(0)
+    } else {
+        Response::ReturnErrno(errno::EPERM)
+    }
+}
+
+/// `setresgid(r, e, s)` — same rule with the real gid.
+pub fn sys_setresgid(r: u64, e: u64, s: u64) -> Response {
+    let (_, real) = real_ids();
+    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
+    if ok(r) && ok(e) && ok(s) {
+        Response::ReturnValue(0)
+    } else {
+        Response::ReturnErrno(errno::EPERM)
+    }
+}
