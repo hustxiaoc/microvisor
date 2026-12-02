@@ -101,6 +101,9 @@ pub(crate) enum StagingKind {
     Signal = 2,
     /// One file-backed `mmap(2)` transaction.
     FileMmap = 3,
+    /// One `mprotect(2)` on an existing mapping (Stage 11 shared arena:
+    /// the pages are already MAP_SHARED, only the protection changes).
+    MprotectOnly = 4,
 }
 
 fn staging_owner() -> &'static AtomicI32 {
@@ -257,6 +260,7 @@ unsafe extern "C" fn exec_trampoline(
         // SAFETY: the published mapping payload and ucontext belong to this
         // interrupted mmap syscall.
         kind if kind == StagingKind::FileMmap as u64 => unsafe { trampoline_file_mmap(hdr, uctx) },
+        kind if kind == StagingKind::MprotectOnly as u64 => unsafe { trampoline_mprotect_only(hdr, uctx) },
         _ => {
             // Stale/unknown payload: cannot happen (the Sentry only signals
             // with a fresh payload); die rather than run the wrong program.
@@ -746,6 +750,65 @@ pub(crate) fn stage_file_mmap(
         "file mmap staged: address={address:#x}, length={length:#x}, bytes={}",
         data.len()
     );
+    Response::ReturnErrno(errno::EINTR)
+}
+
+/// The mprotect-only trampoline (Stage 11): the shared arena's pages are
+/// already mapped MAP_SHARED at spawn, so establishing a mapping's
+/// protection needs no mmap — just one mprotect in the calling process
+/// (per-process VMA split; other processes keep their own protections).
+///
+/// # Safety
+/// `hdr` and `uctx` are the staging payload and live signal context selected
+/// by [`StagingKind::MprotectOnly`].
+unsafe fn trampoline_mprotect_only(hdr: *const u64, uctx: *mut libc::ucontext_t) {
+    // SAFETY: fixed header words were published before the signal.
+    let address = unsafe { *hdr.add(MM_ADDR) };
+    let length = unsafe { *hdr.add(MM_LEN) } as usize;
+    let protection = unsafe { *hdr.add(MM_PROT) } as i32;
+    // SAFETY: the range is inside the pre-mapped shared arena.
+    let result = if unsafe { libc::mprotect(address as *mut libc::c_void, length, protection) } != 0 {
+        -(libc::EACCES as i64)
+    } else {
+        address as i64
+    };
+    // SAFETY: REG_RAX is an in-bounds x86_64 general-register index.
+    unsafe {
+        (*uctx).uc_mcontext.gregs[libc::REG_RAX as usize] = result;
+    }
+    release_staging();
+}
+
+/// Stage one mprotect-only transaction (Stage 11 shared arena): the pages
+/// already exist MAP_SHARED; the child just applies the protection. The
+/// original trapped syscall is answered EINTR; the trampoline replaces the
+/// saved result with the address (or a negative errno).
+pub(crate) fn stage_mprotect(task: &Task, address: u64, length: u64, protection: u32) -> Response {
+    reserve_staging(task.real_tgid);
+    // SAFETY: staging is writable for STAGING_LEN.
+    unsafe {
+        let header = STAGING_BASE as *mut u64;
+        header.add(MM_ADDR).write(address);
+        header.add(MM_LEN).write(length);
+        header.add(MM_PROT).write(u64::from(protection));
+    }
+    // The trampoline performs one mprotect, which must execute in the child.
+    task.proc_.exec_steps.store(1, Ordering::Release);
+    publish_staging(StagingKind::MprotectOnly);
+    // SAFETY: send the reserved signal to this exact sandbox thread.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            task.real_tgid,
+            task.real_tid,
+            microvisor_abi::signal::SIGUSR2,
+        )
+    } != 0
+    {
+        task.proc_.exec_steps.store(0, Ordering::Release);
+        release_staging();
+        return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+    }
     Response::ReturnErrno(errno::EINTR)
 }
 

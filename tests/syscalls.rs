@@ -1026,6 +1026,21 @@ fn stage8_vfs_symlink_semantics() {
     assert!(out.contains("vfs ok"), "unexpected stdout: {out}");
 }
 
+/// Stage 11: coherent MAP_SHARED file mappings — the shared arena gives one
+/// physical copy across fork, msync/munmap write back to the file, and
+/// MAP_SHARED|ANONYMOUS is coherent across fork.
+#[test]
+fn stage11_shared_mmap_coherence() {
+    let Some(bin) = build_fixture("shared_mmap") else { return };
+    let root = std::env::temp_dir().join(format!("mv-shm-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let bin = stage_in_root(&root, &bin);
+    let (out, err, code) = run_mv(&bin, Some(&root), &[]);
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(code, 0, "shared_mmap fixture failed: {err}");
+    assert!(out.contains("shared ok"), "unexpected stdout: {out}");
+}
+
 /// Stage 8 milestone: a Sentry-side tmpfs mounted by busybox — mount, write,
 /// read, enumerate, unmount — plus enumerable /proc and /dev.
 #[test]

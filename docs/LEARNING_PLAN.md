@@ -382,6 +382,94 @@ works (mount → write → read → umount, with EBUSY while a file is open),
 
 ---
 
+## Stage 9 — Dentry Cache
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-9-dentry-cache.md`](stages/stage-9-dentry-cache.md).
+
+Collapse repeated path-resolution round trips with a TTL'd, write-invalidated
+cache of the resolver's per-component symlink checks.
+
+**Concepts learned**
+- Why a component-wise resolver pays N Gofer round trips per path, and how
+  gVisor's dentry cache (`pkg/sentry/vfs/dentry.go`) answers it.
+- Cache coherence without a kernel: TTL against host-side changes plus
+  explicit invalidation on every namespace mutation.
+
+**Implementation tasks**
+- [x] `dentry` module: symlink-bit cache with negative entries, 500ms TTL,
+      subtree invalidation; unit tests.
+- [x] Invalidation wired into create/mkdir/unlink/rename/symlink/link and
+      mount/umount.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — 57 saved Gofer round trips across
+three `cat /etc/os-release` runs (trace-verified); full suite green.
+
+---
+
+## Stage 10 — Sandboxing the Gofer
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-10-gofer-sandbox.md`](stages/stage-10-gofer-sandbox.md).
+
+Confine the Gofer itself: Landlock where the kernel has it, a user+mount
+namespace pivot_root where it does not, 9P confinement as the documented
+fallback.
+
+**Concepts learned**
+- Why self-applied confinement (`RESOLVE_IN_ROOT`) is not a boundary against
+  a compromised Gofer, and how gVisor's stripped mount namespace compares.
+- Landlock's ruleset ABI (rights by kernel version) and the rootless
+  namespace dance: uid_map before capabilities, private propagation, bind,
+  pivot_root, detach.
+- The overflow-uid trap: inside a fresh user namespace `getuid()` is 65534
+  until uid_map is written — capture ids first.
+- Namespace uid translation at the 9P boundary (chown and stat).
+
+**Implementation tasks**
+- [x] `landlock` module: ABI probe, ruleset, path-beneath rule, restrict;
+      fork-based unit test.
+- [x] `sandbox` module: userns+mountns pivot_root; fork-based unit test.
+- [x] Three-level confinement in `serve()` with logging; uid translation.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — the Gofer runs namespace-confined
+on this host (Landlock absent), the full suite passes against it, and
+`ls -ln` shows files owned by the real uid.
+
+---
+
+## Stage 11 — Page Cache and Coherent mmap
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-11-page-cache.md`](stages/stage-11-page-cache.md).
+
+Replace Stage 6's incoherent eager file snapshots with a shared page cache:
+one `MAP_SHARED` arena for the whole sandbox, extent-keyed caching, and
+write-back at sync points.
+
+**Concepts learned**
+- Why demand paging is impossible without a fault mechanism (no userfaultfd)
+  and what "coherent" can honestly mean here: one physical copy across
+  processes, file coherence at msync/munmap/exit.
+- The shared arena as the coherence domain (a global allocator, not
+  per-process free lists) and the extent-keyed cache with refcounts.
+- mprotect-only trampoline transactions for per-process protections.
+
+**Implementation tasks**
+- [x] Shared arena pre-mapped `MAP_SHARED` at spawn; survives fork and exec.
+- [x] Page cache keyed by `(dev, ino, offset, len)` with refcounts and
+      write-back by path; `msync` real; `munmap`/`exit_group` release;
+      fork inheritance.
+- [x] `MAP_SHARED|ANONYMOUS` routed to the shared arena (fixes the Stage 1
+      COW-across-fork wrongness).
+- [x] Fixture: copy-in, msync write-back, fork coherence, munmap write-back,
+      shared-anon coherence.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — the fixture's five checks pass;
+full suite (33/33) green.
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

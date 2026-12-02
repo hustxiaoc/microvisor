@@ -60,6 +60,9 @@ pub struct Process {
     /// Per-process rlimit overrides (`prlimit64`/`setrlimit`): resource →
     /// (soft, hard). Absent entries use the defaults in `crate::misc`.
     pub rlimits: Mutex<std::collections::BTreeMap<u32, [u64; 2]>>,
+    /// The page-cache extents this process references (Stage 11): released
+    /// on exit, inherited (refcounted) on fork.
+    pub shared_refs: Mutex<Vec<crate::shared::CacheKey>>,
     /// Number of trampoline syscalls still expected during an in-process
     /// exec. While > 0, `mmap`/`mprotect`/`munmap` from this process's tasks
     /// are answered `CONTINUE` (the trampoline is mapping the new image and
@@ -79,6 +82,7 @@ impl Process {
             argv: Mutex::new(argv),
             umask: Mutex::new(0o022),
             rlimits: Mutex::new(std::collections::BTreeMap::new()),
+            shared_refs: Mutex::new(Vec::new()),
             exec_steps: AtomicI64::new(0),
         })
     }
@@ -105,6 +109,7 @@ impl Process {
             argv: Mutex::new(Vec::new()),
             umask: Mutex::new(0o022),
             rlimits: Mutex::new(std::collections::BTreeMap::new()),
+            shared_refs: Mutex::new(Vec::new()),
             exec_steps: AtomicI64::new(0),
         })
     }
@@ -137,6 +142,7 @@ impl Process {
             argv: Mutex::new(self.argv.lock().unwrap().clone()),
             umask: Mutex::new(*self.umask.lock().unwrap()),
             rlimits: Mutex::new(self.rlimits.lock().unwrap().clone()),
+            shared_refs: Mutex::new(self.shared_refs.lock().unwrap().clone()),
             exec_steps: AtomicI64::new(0),
         })
     }

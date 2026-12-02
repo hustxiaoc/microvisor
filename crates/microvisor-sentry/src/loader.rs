@@ -56,6 +56,12 @@ pub const INTERP_LOAD_BASE: u64 = 0x2000_0000;
 pub const MMAP_ARENA_BASE: u64 = 0x2000_0000_0000;
 /// Size of the mmap arena.
 pub const MMAP_ARENA_LEN: u64 = 256 * 1024 * 1024;
+/// The shared arena (Stage 11): 256 MiB pre-mapped `MAP_SHARED` at spawn so
+/// every sandbox process sees the SAME physical pages at the same address —
+/// the coherence domain for `MAP_SHARED` mappings and the page cache.
+pub const SHARED_ARENA_BASE: u64 = 0x2100_0000_0000;
+/// Size of the shared arena.
+pub const SHARED_ARENA_LEN: u64 = 256 * 1024 * 1024;
 /// Size of the brk arena placed right after the program image.
 pub const BRK_ARENA_LEN: u64 = 64 * 1024 * 1024;
 /// Initial stack size (no guard page in the toy loader).
@@ -184,6 +190,15 @@ fn plan_at(image: &ElfImage, dyn_base: u64) -> io::Result<LoadPlan> {
             "program image overlaps a Microvisor arena; relink or adjust arena constants",
         ));
     }
+    let shared_arena = Range {
+        start: SHARED_ARENA_BASE,
+        len: SHARED_ARENA_LEN,
+    };
+    if shared_arena.overlaps(&span) {
+        return Err(io::Error::other(
+            "program image overlaps the shared arena; relink or adjust arena constants",
+        ));
+    }
 
     Ok(LoadPlan {
         entry: image.entry + bias,
@@ -239,12 +254,19 @@ pub struct LoadedImage {
     pub stack_ptr: u64,
 }
 
-/// Map one anonymous private range at a fixed address, or die trying.
+/// Map one anonymous range at a fixed address, or die trying. `shared`
+/// selects MAP_SHARED (the Stage 11 shared arena: one physical object for
+/// the whole sandbox) over MAP_PRIVATE.
 ///
 /// # Safety
 /// `range` must not overlap any live mapping (we use MAP_FIXED_NOREPLACE so
 /// the kernel double-checks); on success the caller owns the range.
-unsafe fn map_fixed(range: Range, prot: i32) -> io::Result<()> {
+unsafe fn map_fixed(range: Range, prot: i32, shared: bool) -> io::Result<()> {
+    let flags = if shared {
+        libc::MAP_SHARED | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+    } else {
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+    };
     // SAFETY: forwarded to the caller; the syscall itself writes no memory
     // beyond establishing the mapping.
     let ret = unsafe {
@@ -252,7 +274,7 @@ unsafe fn map_fixed(range: Range, prot: i32) -> io::Result<()> {
             range.start as *mut libc::c_void,
             range.len as usize,
             prot,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            flags,
             -1,
             0,
         )
@@ -287,7 +309,7 @@ pub unsafe fn load(
     for span in &plan.image_spans {
         // SAFETY: every span was checked against the arenas and the other
         // image; NOREPLACE guards the loader's remaining address space.
-        unsafe { map_fixed(*span, libc::PROT_READ | libc::PROT_WRITE) }?;
+        unsafe { map_fixed(*span, libc::PROT_READ | libc::PROT_WRITE, false) }?;
     }
     for seg in &plan.segments {
         let dst = seg.vaddr as *mut u8;
@@ -316,8 +338,16 @@ pub unsafe fn load(
     // 2. The two arenas backing the toy allocator.
     // SAFETY: fixed addresses checked against the span in plan().
     unsafe {
-        map_fixed(plan.brk.arena(), libc::PROT_READ | libc::PROT_WRITE)?;
-        map_fixed(plan.mmap_arena, libc::PROT_READ | libc::PROT_WRITE)?;
+        map_fixed(plan.brk.arena(), libc::PROT_READ | libc::PROT_WRITE, false)?;
+        map_fixed(plan.mmap_arena, libc::PROT_READ | libc::PROT_WRITE, false)?;
+        // The shared arena (Stage 11): one MAP_SHARED object for the whole
+        // sandbox — fork children inherit the same physical pages, and exec
+        // leaves it alone (it is not part of the load plan).
+        map_fixed(
+            Range { start: SHARED_ARENA_BASE, len: SHARED_ARENA_LEN },
+            libc::PROT_READ | libc::PROT_WRITE,
+            true,
+        )?;
     }
 
     // 3. The initial stack (anywhere the kernel likes; auxv does not care).

@@ -136,7 +136,7 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         }
         // Regular files: FIONREAD reports size − position, like the kernel's
         // generic path; no other request exists for files.
-        FdEntry::File { file } => {
+        FdEntry::File { file, .. } => {
             if request != FIONREAD {
                 return Response::ReturnErrno(errno::ENOTTY);
             }

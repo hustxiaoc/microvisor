@@ -90,6 +90,8 @@ pub struct Kernel {
     /// The dentry cache (Stage 9): resolver symlink checks, TTL + write
     /// invalidation.
     pub(crate) dentry: crate::dentry::DentryCache,
+    /// The shared arena allocator and page cache (Stage 11).
+    pub(crate) shared: Mutex<crate::shared::SharedState>,
 }
 
 impl Kernel {
@@ -106,6 +108,7 @@ impl Kernel {
             rng: Mutex::new(crate::time::Rng::seeded_from_host()),
             vfs: std::sync::RwLock::new(crate::vfs::Vfs::new()),
             dentry: crate::dentry::DentryCache::default(),
+            shared: Mutex::new(crate::shared::SharedState::new()),
         }
     }
 
@@ -392,6 +395,9 @@ impl Kernel {
                 return Response::Continue;
             }
             SYS_EXIT_GROUP => {
+                // Stage 11: write back and release the process's page-cache
+                // extents before the tasks go away.
+                crate::shared::release_all(self, &t);
                 self.tasks.lock().unwrap().remove_tgid(t.real_tgid);
                 return Response::Continue;
             }
@@ -430,9 +436,10 @@ impl Kernel {
                 trace!("flock -> no-op success (documented stub)");
                 Response::ReturnValue(0)
             }
-            // Memory/file advice: no-ops. msync has nothing to flush (arena
-            // pages are anonymous), madvise/fadvise are hints we ignore.
-            SYS_MSYNC | SYS_MADVISE | SYS_FADVISE64 => Response::ReturnValue(0),
+            // Memory/file advice: no-ops. msync writes back shared-arena
+            // extents (Stage 11); madvise/fadvise are hints we ignore.
+            SYS_MSYNC => crate::shared::msync(self, &t, a[0], a[1]),
+            SYS_MADVISE | SYS_FADVISE64 => Response::ReturnValue(0),
             // mount/umount2: Stage 8 virtualizes tmpfs (Sentry-side); other
             // filesystem types are ENODEV. Built-in mounts never unmount.
             SYS_MOUNT => fsops::sys_mount(self, &t, a[0], a[1], a[2], a[3], a[4]),
@@ -574,7 +581,7 @@ impl Kernel {
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
                 }
             }
-            Some(FdEntry::File { file }) => {
+            Some(FdEntry::File { file, .. }) => {
                 let mut offset = file.offset.lock().unwrap();
                 let data = match self.gofer.lock().unwrap().read(file.fid, *offset, count.min(u32::MAX as u64) as u32) {
                     Ok(d) => d,
@@ -638,7 +645,7 @@ impl Kernel {
                 trace!("write(fd={fd}) -> {n}");
                 Response::ReturnValue(n as i64)
             }
-            Some(FdEntry::File { file }) => {
+            Some(FdEntry::File { file, .. }) => {
                 let mut offset = file.offset.lock().unwrap();
                 match self.gofer.lock().unwrap().write(file.fid, *offset, &data) {
                     Ok(n) => {
@@ -705,7 +712,7 @@ impl Kernel {
                 trace!("writev(fd={fd32}) -> {n}");
                 Response::ReturnValue(n as i64)
             }
-            Some(FdEntry::File { file }) => {
+            Some(FdEntry::File { file, .. }) => {
                 let mut offset = file.offset.lock().unwrap();
                 match self.gofer.lock().unwrap().write(file.fid, *offset, &gathered) {
                     Ok(n) => {
@@ -771,7 +778,7 @@ impl Kernel {
             return pollables::read_fd(self, t, fd, buf, len);
         }
         let fs = t.proc_.files.lock().unwrap();
-        let Some(FdEntry::File { file }) = fs.get(fd) else {
+        let Some(FdEntry::File { file, .. }) = fs.get(fd) else {
             unreachable!("kind checked above");
         };
         let mut offset = file.offset.lock().unwrap();
@@ -792,7 +799,7 @@ impl Kernel {
         let fd = fd as u32 as i32;
         let fs = t.proc_.files.lock().unwrap();
         match fs.get(fd) {
-            Some(FdEntry::File { file }) => {
+            Some(FdEntry::File { file, .. }) => {
                 let data = match self.gofer.lock().unwrap().read(file.fid, pos, count.min(u32::MAX as u64) as u32) {
                     Ok(d) => d,
                     Err(e) => return Response::ReturnErrno(errno_of(&e)),
@@ -817,7 +824,7 @@ impl Kernel {
         };
         let fs = t.proc_.files.lock().unwrap();
         match fs.get(fd) {
-            Some(FdEntry::File { file }) => {
+            Some(FdEntry::File { file, .. }) => {
                 match self.gofer.lock().unwrap().write(file.fid, pos, &data) {
                     Ok(n) => Response::ReturnValue(n as i64),
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -936,7 +943,7 @@ impl Kernel {
         let offset = offset as i64;
         let mut fs = t.proc_.files.lock().unwrap();
         match fs.get_mut(fd) {
-            Some(FdEntry::File { file }) => {
+            Some(FdEntry::File { file, .. }) => {
                 let mut cur = file.offset.lock().unwrap();
                 let base = match whence as i32 {
                     libc::SEEK_SET => 0i64,
@@ -1042,7 +1049,7 @@ impl Kernel {
                     }
                     .to_vec()
                 }
-                Some(FdEntry::File { file }) | Some(FdEntry::Dir { file, .. }) => {
+                Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => {
                     match self.gofer.lock().unwrap().getattr_fid(file.fid) {
                         Ok(s) => s,
                         Err(e) => return Response::ReturnErrno(errno_of(&e)),
@@ -1184,7 +1191,10 @@ impl Kernel {
                 path: resolved.clone(),
             }
         } else {
-            FdEntry::File { file }
+            FdEntry::File {
+                file,
+                path: resolved.clone(),
+            }
         };
         let fd = t
             .proc_
@@ -1487,6 +1497,13 @@ impl Kernel {
             trace!("mmap: PROT_EXEC denied by the arena W^X policy -> EPERM");
             return Response::ReturnErrno(errno::EPERM);
         }
+        // Stage 11: MAP_SHARED anonymous mappings live in the shared arena —
+        // one physical object every sandbox process sees (the Stage 1
+        // private arena would COW them across fork, which is wrong for
+        // MAP_SHARED).
+        if flags & microvisor_abi::MAP_SHARED != 0 {
+            return crate::shared::mmap_shared_anon(self, t, microvisor_abi::page_ceil(len), prot);
+        }
         let mut mem = t.proc_.mem.lock().unwrap();
         if flags & microvisor_abi::MAP_FIXED != 0 {
             let range = crate::mem::Range { start: addr, len };
@@ -1553,20 +1570,34 @@ impl Kernel {
         if private == shared {
             return Response::ReturnErrno(errno::EINVAL);
         }
-        if shared && prot & microvisor_abi::PROT_WRITE != 0 {
-            return Response::ReturnErrno(errno::EACCES);
-        }
         let file = {
             let files = t.proc_.files.lock().unwrap();
             match files.get(fd) {
-                Some(FdEntry::File { file }) => std::sync::Arc::clone(file),
+                Some(FdEntry::File { file, path }) => (std::sync::Arc::clone(file), path.clone()),
                 Some(FdEntry::Dir { .. }) => return Response::ReturnErrno(errno::EACCES),
                 Some(_) => return Response::ReturnErrno(errno::ENODEV),
                 None => return Response::ReturnErrno(errno::EBADF),
             }
         };
+        let (file, path) = file;
 
         let mapped_len = microvisor_abi::page_ceil(len);
+        // Stage 11: MAP_SHARED file mappings go through the page cache —
+        // coherent across processes via the shared arena, with write-back.
+        // (Linux requires the fd to be open for write for a writable shared
+        // mapping; the write-back path re-opens O_WRONLY and drops dirty
+        // pages if the file is gone, so the check is best-effort — documented.)
+        if shared {
+            return crate::shared::mmap_shared_file(
+                self,
+                t,
+                file.fid,
+                &path,
+                offset,
+                mapped_len,
+                prot,
+            );
+        }
         if mapped_len > crate::exec::STAGING_LEN - crate::exec::DATA_OFF {
             return Response::ReturnErrno(errno::ENOMEM);
         }
@@ -1632,6 +1663,11 @@ impl Kernel {
     fn sys_munmap(&self, t: &Task, addr: u64, len: u64) -> Response {
         if len == 0 || addr != microvisor_abi::page_floor(addr) {
             return Response::ReturnErrno(errno::EINVAL);
+        }
+        // Stage 11: shared-arena ranges go to the shared allocator / page
+        // cache (write-back + refcount).
+        if crate::shared::contains(addr, len) {
+            return crate::shared::munmap(self, t, addr, len);
         }
         let range = crate::mem::Range { start: addr, len };
         let mut mem = t.proc_.mem.lock().unwrap();

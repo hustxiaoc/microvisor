@@ -613,7 +613,7 @@ fn fid_of_entry(k: &Kernel, t: &Task, fd: u64) -> FdTarget {
     let fd = fd as u32 as i32;
     let files = t.proc_.files.lock().unwrap();
     match files.get(fd) {
-        Some(FdEntry::File { file }) | Some(FdEntry::Dir { file, .. }) => FdTarget::Fid(file.fid),
+        Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => FdTarget::Fid(file.fid),
         Some(FdEntry::RealFd { .. }) => FdTarget::Real,
         // Stdio follows the identity rule only while fd == host_fd; a dup
         // of a stdio fd must be operated on through the stored host fd
@@ -642,7 +642,7 @@ enum FdErr {
 fn stat_fd(k: &Kernel, t: &Task, fd: i32) -> Result<Vec<u8>, FdErr> {
     let files = t.proc_.files.lock().unwrap();
     match files.get(fd) {
-        Some(FdEntry::File { file }) | Some(FdEntry::Dir { file, .. }) => {
+        Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => {
             k.gofer.lock().unwrap().getattr_fid(file.fid).map_err(|e| FdErr::Errno(errno_of(&e)))
         }
         Some(FdEntry::Stdio { .. }) | Some(FdEntry::RealFd { .. }) => Err(FdErr::Real),

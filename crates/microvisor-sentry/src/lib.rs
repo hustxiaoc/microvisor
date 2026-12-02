@@ -41,6 +41,7 @@ pub mod pollables;
 pub mod process;
 pub mod procfs;
 pub mod seccomp;
+pub mod shared;
 pub mod signal;
 pub mod sock;
 pub mod supervisor;

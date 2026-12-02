@@ -258,6 +258,9 @@ pub enum FdEntry {
     File {
         /// The shared Gofer fid and file cursor.
         file: Arc<crate::p9client::OpenFile>,
+        /// Root-relative path (used by the Stage 11 page cache for
+        /// write-back; the fid may be closed while the cache lives).
+        path: String,
     },
     /// A directory living in the Gofer.
     Dir {

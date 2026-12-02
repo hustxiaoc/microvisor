@@ -60,6 +60,12 @@ pub fn sys_clone(k: &Kernel, t: &Task, flags: i32) -> Response {
         .lock()
         .unwrap()
         .queue_fork_child(t.real_tid, snapshot);
+    // Stage 11: a real fork inherits the parent's page-cache references —
+    // the shared arena's pages are already shared, so only the refcounts
+    // move. (CLONE_THREAD shares the Process itself; nothing to bump.)
+    if flags & CLONE_THREAD == 0 {
+        crate::shared::inherit(k, t);
+    }
 
     if flags & CLONE_VFORK != 0 {
         trace!("vfork from tid {} (parent sleeps until child's exit; documented)", t.real_tid);
