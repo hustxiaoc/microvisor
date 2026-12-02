@@ -231,20 +231,25 @@ Broaden coverage until everyday programs just work, and document the whole syste
   and what an attacker who escapes into the Sentry gains.
 
 **Implementation tasks**
-- [ ] Sweep the syscall compatibility matrix in `docs/syscalls.md`: implement or
+- [x] Sweep the syscall compatibility matrix in `docs/syscalls.md`: implement or
       deliberately stub every syscall in the top-200-by-usage list, marking
       `✅ implemented / 🟡 partial / ⛔ ENOSYS by design`.
-- [ ] `ioctl` framework with per-fd dispatch (terminal ioctls for `isatty`, `TIOCGWINSZ`).
-- [ ] Time & randomness: `clock_gettime`, `nanosleep`, `getrandom`.
-- [ ] Run the test suite from `tests/programs/`: `coreutils` subset, `busybox` applets,
+- [x] `ioctl` framework with per-fd dispatch (terminal ioctls for `isatty`, `TIOCGWINSZ`).
+- [x] Time & randomness: `clock_gettime`, `nanosleep`, `getrandom`.
+- [x] Run the test suite from `tests/programs/`: `coreutils` subset, `busybox` applets,
       a static `python` or `node` binary as the stretch target.
-- [ ] Write `docs/design/security-boundary.md`: enumerate every host capability the
+- [x] Write `docs/design/security-boundary.md`: enumerate every host capability the
       Sentry retains and compare against gVisor's hardening.
-- [ ] Final pass on all design notes; fill gaps; update the README compatibility matrix.
+- [x] Final pass on all design notes; fill gaps; update the README compatibility matrix.
 
 **Milestone:** a statically linked `busybox sh` runs interactively inside the sandbox
 and passes a scripted smoke suite (file ops, pipes, network client, signals, job
 control basics); the compatibility matrix shows most common syscalls green.
+
+**Status: ✅ complete** — see the
+[Stage 5 learning document](stages/stage-5-consolidation.md) for concepts,
+walkthrough, verification steps, and divergences. The static-python/node
+stretch target was not attempted; busybox covers the milestone.
 
 **Study material**
 - gVisor syscall coverage table (`gvisor.dev/docs/user_guide/compatibility/`)
