@@ -210,6 +210,23 @@ impl Kernel {
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
+        if matches!(nr, SYS_SELECT | SYS_PSELECT6) {
+            let sets = crate::sock::SelectSets {
+                readfds: a[1],
+                writefds: a[2],
+                exceptfds: a[3],
+            };
+            return match self.sys_select(
+                std::sync::Arc::clone(&t),
+                a[0],
+                sets,
+                a[4],
+                nr == SYS_PSELECT6,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
         let response = match nr {
             // -- Virtualized: I/O -------------------------------------------
             SYS_READ => self.sys_read(&t, a[0], a[1], a[2]),
@@ -286,20 +303,6 @@ impl Kernel {
             SYS_READV => self.sys_readv(&t, a[0], a[1], a[2]),
             SYS_PREAD64 => self.sys_pread64(&t, a[0], a[1], a[2], a[3]),
             SYS_PWRITE64 => self.sys_pwrite64(&t, a[0], a[1], a[2], a[3]),
-            SYS_SELECT => self.sys_select(
-                &t,
-                a[0],
-                crate::sock::SelectSets { readfds: a[1], writefds: a[2], exceptfds: a[3] },
-                a[4],
-                false,
-            ),
-            SYS_PSELECT6 => self.sys_select(
-                &t,
-                a[0],
-                crate::sock::SelectSets { readfds: a[1], writefds: a[2], exceptfds: a[3] },
-                a[4],
-                true,
-            ),
             SYS_MEMFD_CREATE => pollables::sys_memfd_create(self, &t, a[0], a[1] as i32),
             SYS_MREMAP => self.sys_mremap(&t, a[0], a[1], a[2], a[3], a[4]),
 

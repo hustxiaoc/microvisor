@@ -557,15 +557,18 @@ the explicit Stage 12 reactor without introducing an async runtime.
 - [x] Add typed `PendingPoll` and `PendingEpollWait` continuations.
 - [x] Split poll and epoll handlers into nonblocking readiness snapshots.
 - [x] Migrate `poll`, `ppoll`, `epoll_wait`, and `epoll_pwait`.
+- [x] Add `PendingSelect` and migrate `select` and `pselect6`.
 - [x] Preserve timeout, `EINTR`, pollfd output, edge, and one-shot behavior.
-- [x] Add a mixed poll/epoll worker-starvation and wakeup regression.
+- [x] Preserve destructive select fd-set output and descriptor-count behavior.
+- [x] Add a mixed poll/epoll/select worker-starvation and wakeup regression.
 
 **Milestone:** ✅ **PASSED** (2026-12-02) — sixteen concurrent virtual-pipe
-readiness waits no longer exhaust the eight-worker pool; an unrelated trapped
-clock syscall completes before the pipes are made readable.
+readiness waits across all implemented readiness APIs no longer exhaust the
+eight-worker pool; an unrelated trapped clock syscall completes before the
+pipes are made readable.
 
 **Study material**
-- `man 2 poll`, `man 2 epoll_wait`, `man 7 epoll`
+- `man 2 poll`, `man 2 epoll_wait`, `man 2 select`, `man 7 epoll`
 - Linux `fs/select.c`, `fs/eventpoll.c`
 - gVisor: `pkg/waiter/`, `pkg/sentry/syscalls/linux/sys_poll.go`
 

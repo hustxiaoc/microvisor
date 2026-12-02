@@ -1,8 +1,8 @@
 # Stage 14 I/O Pending-Syscall Reactor Design
 
 This note defines how Microvisor parks readiness waits without occupying a
-syscall worker. The first migrated operations are `poll(2)`, `ppoll(2)`,
-`epoll_wait(2)`, and `epoll_pwait(2)`.
+syscall worker. The migrated operations are `poll(2)`, `ppoll(2)`,
+`epoll_wait(2)`, `epoll_pwait(2)`, `select(2)`, and `pselect6(2)`.
 
 ## Native Linux and gVisor
 
@@ -50,14 +50,18 @@ count, and deadline. The interest set remains in the process fd table.
 Snapshots update edge-trigger and one-shot bookkeeping exactly as the old
 blocking loop did.
 
+`select` continuations retain translated pollfds, per-fd read/write tags, the
+three output fd-set pointers, bitmap size, and deadline. Completion rebuilds
+the destructive Linux fd-set outputs. A descriptor ready in both sets is
+returned in both sets but contributes one to select's descriptor count.
+
 Readiness wins over a simultaneously pending signal. If nothing is ready, a
 deliverable signal returns `EINTR`; an expired deadline returns zero.
 
 ## Deliberate Scope
 
-This stage migrates only poll-family and epoll waits. `select(2)` and
-`pselect6(2)` still use the synchronous shared poll loop. Blocking pipe reads,
-pipe writes, socket operations, and `rt_sigsuspend(2)` also still occupy
+This stage migrates every implemented readiness-wait syscall. Blocking pipe
+reads, pipe writes, socket operations, and `rt_sigsuspend(2)` still occupy
 workers. They require separate typed continuation state and should land in
 later, independently verified stages.
 

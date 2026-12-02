@@ -20,6 +20,7 @@ Legend:
 |---|---|---|---|
 | `poll`, `ppoll` | 7, 271 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; virtual pipes and inherited host fds verified; `ppoll` temporary signal mask ignored. |
 | `epoll_wait`, `epoll_pwait` | 232, 281 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; level, approximate edge, and one-shot bookkeeping retained; `epoll_pwait` temporary signal mask ignored. |
+| `select`, `pselect6` | 23, 270 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; destructive read/write/except fd-set outputs preserved; except-set/OOB data unsupported; `pselect6` temporary signal mask ignored. |
 
 ## Stage 13 coverage (additions)
 

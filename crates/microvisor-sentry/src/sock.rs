@@ -48,6 +48,52 @@ const SOCK_CLOEXEC_C: i32 = 0o2000000;
 /// a sandbox tool should fail faster).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Deferred state for `select(2)` and `pselect6(2)`.
+///
+/// The guest fd sets are copied and translated into pollfds during initial
+/// dispatch. The reactor retains the translation tags and output pointers so
+/// completion can rebuild the three Linux fd-set bitmaps without retaining a
+/// syscall worker stack.
+pub struct PendingSelect {
+    task: std::sync::Arc<Task>,
+    fds: Vec<socket::PollFd>,
+    tags: Vec<(bool, bool)>,
+    sets: SelectSets,
+    nbytes: usize,
+    deadline: Option<Instant>,
+}
+
+impl PendingSelect {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check select readiness, timeout, and signal interruption once.
+    ///
+    /// Readiness wins over a simultaneously pending signal. Timeout
+    /// completion writes empty fd sets, matching Linux's destructive fd-set
+    /// output contract.
+    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+        let mut fds = self.fds.clone();
+        match kernel.poll_fds_snapshot(&self.task, &mut fds) {
+            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response)),
+            Ok(ready) if ready > 0 => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
+            )),
+            Ok(_) if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)),
+            ),
+            Ok(_) if timeout_zero(&self.deadline) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
+            )),
+            Ok(_) => None,
+        }
+    }
+}
+
 /// Fetch the socket entry for `fd` mutably, or return the errno to send.
 macro_rules! socket_entry {
     ($fs:expr, $fd:expr) => {
@@ -926,105 +972,6 @@ impl Kernel {
         Ok(fds.iter().filter(|fd| fd.revents != 0).count())
     }
 
-    /// The readiness loop, operating on an in-Sentry pollfd vector so both
-    /// `poll` (child buffer) and `select` (fd_sets) can share it. Returns the
-    /// ready count, or the error Response to answer (`EINTR` when a caught
-    /// signal arrives while blocked — Linux's poll is interruptible).
-    pub(crate) fn poll_fds(
-        &self,
-        t: &Task,
-        fds: &mut [socket::PollFd],
-        deadline: Option<Instant>,
-    ) -> Result<usize, Response> {
-        loop {
-            // --- readiness snapshot ---------------------------------------
-            let mut host_waits: Vec<libc::pollfd> = Vec::new();
-            {
-                let fs = t.proc_.files.lock().unwrap();
-                let mut net = self.net.lock().unwrap();
-                for f in &mut *fds {
-                    f.revents = 0;
-                    if f.fd < 0 {
-                        continue; // negative fds are ignored per POSIX
-                    }
-                    if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) = fs.get(f.fd)
-                    {
-                        // Host readiness: folded in after the native poll.
-                        host_waits.push(libc::pollfd {
-                            fd: *host_fd,
-                            events: f.events as libc::c_short,
-                            revents: 0,
-                        });
-                        continue;
-                    }
-                    if let Some(FdEntry::SignalFd(state)) = fs.get(f.fd) {
-                        let mask = state.lock().unwrap().mask;
-                        f.revents = fd_readiness(&fs, &mut net, f.fd, f.events as u32) as i16;
-                        if signalfd_mask_ready(t, mask) {
-                            f.revents |= POLLIN;
-                        }
-                        continue;
-                    }
-                    f.revents = fd_readiness(&fs, &mut net, f.fd, f.events as u32) as i16;
-                }
-                if let Some(ns) = net.as_mut() {
-                    host_waits.push(libc::pollfd {
-                        fd: ns.raw_fd(),
-                        events: POLLIN as libc::c_short,
-                        revents: 0,
-                    });
-                }
-            }
-
-            // Stdio readiness comes from the native poll below; first check
-            // whether socket/file fds already produced events.
-            let mut ready: usize = fds.iter().filter(|f| f.revents != 0).count();
-
-            // --- wait ------------------------------------------------------
-            if ready == 0 && !host_waits.is_empty() {
-                // A caught signal interrupts a blocked poll with EINTR
-                // (checked before sleeping, so ready fds win the race).
-                if crate::signal::deliverable_pending(t) {
-                    return Err(Response::ReturnErrno(errno::EINTR));
-                }
-                let timeout = match deadline {
-                    Some(d) => {
-                        let t = Instant::now();
-                        if t >= d {
-                            0
-                        } else {
-                            // 100ms cap: netstack timers need servicing.
-                            d.duration_since(t).min(Duration::from_millis(100)).as_millis() as i32
-                        }
-                    }
-                    None => 100,
-                };
-                // SAFETY: host_waits is a valid pollfd array for the call.
-                let n = unsafe {
-                    libc::poll(host_waits.as_mut_ptr(), host_waits.len() as libc::nfds_t, timeout)
-                };
-                if n > 0 {
-                    // Fold stdio readiness back into the result set.
-                    let fs = t.proc_.files.lock().unwrap();
-                    for f in &mut *fds {
-                        if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) =
-                            fs.get(f.fd)
-                            && let Some(hw) = host_waits.iter().find(|h| h.fd == *host_fd)
-                        {
-                            f.revents = hw.revents & (f.events | POLLERR | POLLHUP | POLLNVAL);
-                        }
-                    }
-                }
-                ready = fds.iter().filter(|f| f.revents != 0).count();
-            }
-
-            if ready > 0 || deadline.is_some_and(|d| Instant::now() >= d) || timeout_zero(&deadline)
-            {
-                return Ok(ready);
-            }
-        }
-    }
-
     /// `select(nfds, rfds, wfds, efds, timeout)` / `pselect6(...)` —
     /// `man 2 select`. The three fd_sets are translated onto the shared
     /// pollfd readiness loop and translated back: `POLLIN`/errors mark the
@@ -1033,32 +980,32 @@ impl Kernel {
     /// sigmask is ignored, the same caveat as `ppoll`.
     pub(crate) fn sys_select(
         &self,
-        t: &Task,
+        t: std::sync::Arc<Task>,
         nfds: u64,
         sets: SelectSets,
         timeout: u64,
         pselect: bool,
-    ) -> Response {
+    ) -> Result<Response, PendingSyscall> {
         if nfds > 1024 {
-            return Response::ReturnErrno(errno::EINVAL);
+            return Ok(Response::ReturnErrno(errno::EINVAL));
         }
         let words = (nfds as usize).div_ceil(64);
         let nbytes = words * 8;
-        let read_set = match read_fds_set(t, sets.readfds, nbytes) {
+        let read_set = match read_fds_set(&t, sets.readfds, nbytes) {
             Ok(s) => s,
-            Err(e) => return Response::ReturnErrno(e),
+            Err(e) => return Ok(Response::ReturnErrno(e)),
         };
-        let write_set = match read_fds_set(t, sets.writefds, nbytes) {
+        let write_set = match read_fds_set(&t, sets.writefds, nbytes) {
             Ok(s) => s,
-            Err(e) => return Response::ReturnErrno(e),
+            Err(e) => return Ok(Response::ReturnErrno(e)),
         };
         // exceptfds is read (validating the pointer) but never reported on.
-        if let Err(e) = read_fds_set(t, sets.exceptfds, nbytes) {
-            return Response::ReturnErrno(e);
+        if let Err(e) = read_fds_set(&t, sets.exceptfds, nbytes) {
+            return Ok(Response::ReturnErrno(e));
         }
-        let deadline = match select_deadline(t, timeout, pselect) {
+        let deadline = match select_deadline(&t, timeout, pselect) {
             Ok(d) => d,
-            Err(e) => return Response::ReturnErrno(e),
+            Err(e) => return Ok(Response::ReturnErrno(e)),
         };
 
         // One pollfd per watched bit, tagged with its set so revents can be
@@ -1082,45 +1029,20 @@ impl Kernel {
             tags.push((r, w));
         }
 
-        let ready = match self.poll_fds(t, &mut fds, deadline) {
-            Ok(n) => n,
-            Err(resp) => return resp,
-        };
-
-        // Rebuild the output bitmaps.
-        let mut out_r = vec![0u8; nbytes];
-        let mut out_w = vec![0u8; nbytes];
-        let out_e = vec![0u8; nbytes];
-        let mut total = 0usize;
-        for (f, &(was_r, was_w)) in fds.iter().zip(tags.iter()) {
-            let idx = f.fd as usize;
-            // Linux select treats error/hangup as readability.
-            if was_r && f.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL) != 0 {
-                out_r[idx / 8] |= 1 << (idx % 8);
-                total += 1;
+        match self.poll_fds_snapshot(&t, &mut fds) {
+            Ok(ready) if ready > 0 || timeout_zero(&deadline) => {
+                Ok(complete_select(&t, &fds, &tags, sets, nbytes))
             }
-            if was_w && f.revents & POLLOUT != 0 {
-                out_w[idx / 8] |= 1 << (idx % 8);
-                total += 1;
-            }
+            Ok(_) => Err(PendingSyscall::Select(PendingSelect {
+                task: t,
+                fds,
+                tags,
+                sets,
+                nbytes,
+                deadline,
+            })),
+            Err(response) => Ok(response),
         }
-        let _ = ready;
-        if sets.readfds != 0
-            && let Err(e) = child_mem::write(t.mem_pid(), sets.readfds, &out_r)
-        {
-            return Response::ReturnErrno(errno_of(&e));
-        }
-        if sets.writefds != 0
-            && let Err(e) = child_mem::write(t.mem_pid(), sets.writefds, &out_w)
-        {
-            return Response::ReturnErrno(errno_of(&e));
-        }
-        if sets.exceptfds != 0
-            && let Err(e) = child_mem::write(t.mem_pid(), sets.exceptfds, &out_e)
-        {
-            return Response::ReturnErrno(errno_of(&e));
-        }
-        Response::ReturnValue(total as i64)
     }
 
     /// Read and parse a `sockaddr_in` from the child.
@@ -1174,6 +1096,7 @@ fn timeout_zero(deadline: &Option<Instant>) -> bool {
 }
 
 /// The three select fd_set pointers, grouped (NULL = not interested).
+#[derive(Clone, Copy)]
 pub(crate) struct SelectSets {
     /// Read-interest bitmap pointer.
     pub readfds: u64,
@@ -1181,6 +1104,55 @@ pub(crate) struct SelectSets {
     pub writefds: u64,
     /// Exception-interest bitmap pointer (validated, never reported).
     pub exceptfds: u64,
+}
+
+/// Rebuild and write select's destructive output fd sets from poll readiness.
+///
+/// The exception set is always cleared because Microvisor has no out-of-band
+/// socket-data model.
+fn complete_select(
+    t: &Task,
+    fds: &[socket::PollFd],
+    tags: &[(bool, bool)],
+    sets: SelectSets,
+    nbytes: usize,
+) -> Response {
+    let mut out_read = vec![0u8; nbytes];
+    let mut out_write = vec![0u8; nbytes];
+    let out_except = vec![0u8; nbytes];
+    let mut total = 0usize;
+    for (fd, &(was_read, was_write)) in fds.iter().zip(tags.iter()) {
+        let index = fd.fd as usize;
+        let mut descriptor_ready = false;
+        // Linux select treats error and hangup as readability.
+        if was_read && fd.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL) != 0 {
+            out_read[index / 8] |= 1 << (index % 8);
+            descriptor_ready = true;
+        }
+        if was_write && fd.revents & POLLOUT != 0 {
+            out_write[index / 8] |= 1 << (index % 8);
+            descriptor_ready = true;
+        }
+        if descriptor_ready {
+            total += 1;
+        }
+    }
+    if sets.readfds != 0
+        && let Err(error) = child_mem::write(t.mem_pid(), sets.readfds, &out_read)
+    {
+        return Response::ReturnErrno(errno_of(&error));
+    }
+    if sets.writefds != 0
+        && let Err(error) = child_mem::write(t.mem_pid(), sets.writefds, &out_write)
+    {
+        return Response::ReturnErrno(errno_of(&error));
+    }
+    if sets.exceptfds != 0
+        && let Err(error) = child_mem::write(t.mem_pid(), sets.exceptfds, &out_except)
+    {
+        return Response::ReturnErrno(errno_of(&error));
+    }
+    Response::ReturnValue(total as i64)
 }
 
 /// Read one select fd_set bitmap (NULL → empty).

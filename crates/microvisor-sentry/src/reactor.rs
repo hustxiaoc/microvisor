@@ -27,6 +27,7 @@ use std::time::Duration;
 use crate::seccomp;
 use crate::handlers::Kernel;
 use crate::pollables::{PendingEpollWait, PendingPoll};
+use crate::sock::PendingSelect;
 use crate::time::PendingSleep;
 use crate::trace;
 
@@ -50,6 +51,8 @@ pub enum PendingSyscall {
     Poll(PendingPoll),
     /// An `epoll_wait(2)` or `epoll_pwait(2)` readiness wait.
     EpollWait(PendingEpollWait),
+    /// A `select(2)` or `pselect6(2)` readiness wait.
+    Select(PendingSelect),
 }
 
 impl PendingSyscall {
@@ -59,6 +62,7 @@ impl PendingSyscall {
             Self::Sleep(sleep) => sleep.tid(),
             Self::Poll(poll) => poll.tid(),
             Self::EpollWait(epoll) => epoll.tid(),
+            Self::Select(select) => select.tid(),
         }
     }
 
@@ -69,6 +73,7 @@ impl PendingSyscall {
             Self::Sleep(sleep) => sleep.poll(),
             Self::Poll(poll) => poll.poll(kernel),
             Self::EpollWait(epoll) => epoll.poll(kernel),
+            Self::Select(select) => select.poll(kernel),
         }
     }
 }
