@@ -81,4 +81,4 @@ strace -f -e trace=poll,epoll_wait,clock_gettime /tmp/io-pending-reactor
 - The pending list is scanned linearly; this stage targets worker
   availability, not high-cardinality event-loop performance.
 
-**History:** the commit link is added after this stage is committed.
+**History:** [Stage 14 implementation](https://github.com/hustxiaoc/microvisor/commit/1c1cb70).
