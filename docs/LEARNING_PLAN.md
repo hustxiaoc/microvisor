@@ -261,8 +261,7 @@ stretch target was not attempted; busybox covers the milestone.
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-6-dynamic-loading.md`](stages/stage-6-dynamic-loading.md).
-> The GitHub commit link is pending because the stage changes are not yet
-> committed.
+> ([commit `18a6cad`](https://github.com/hustxiaoc/microvisor/commit/18a6cad))
 
 Run ordinary dynamically linked distribution binaries without giving the
 sandbox host file descriptors for its interpreter or shared libraries.

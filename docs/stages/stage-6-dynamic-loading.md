@@ -7,8 +7,8 @@ real `/bin/echo` and `/usr/bin/python3.11 -c ...` smoke tests pass.
 
 **History:** built on the
 [Stage 5 consolidation baseline](stage-5-consolidation.md). The stage changes
-are currently uncommitted, so a GitHub commit link must be added after the
-user creates the stage commit. See the
+landed in
+[`18a6cad`](https://github.com/hustxiaoc/microvisor/commit/18a6cad). See the
 [learning plan](../LEARNING_PLAN.md#stage-6--dynamic-loading-and-file-backed-memory-maps)
 and [design note](../design/stage-6-dynamic-loading.md).
 
