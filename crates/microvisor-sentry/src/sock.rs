@@ -852,7 +852,8 @@ impl Kernel {
                     if f.fd < 0 {
                         continue; // negative fds are ignored per POSIX
                     }
-                    if let Some(FdEntry::Stdio { host_fd }) = fs.get(f.fd) {
+                    if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) = fs.get(f.fd)
+                    {
                         // Host readiness: folded in after the native poll.
                         host_waits.push(libc::pollfd {
                             fd: *host_fd,
@@ -911,7 +912,8 @@ impl Kernel {
                     // Fold stdio readiness back into the result set.
                     let fs = t.proc_.files.lock().unwrap();
                     for f in &mut *fds {
-                        if let Some(FdEntry::Stdio { host_fd }) = fs.get(f.fd)
+                        if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) =
+                            fs.get(f.fd)
                             && let Some(hw) = host_waits.iter().find(|h| h.fd == *host_fd)
                         {
                             f.revents = hw.revents & (f.events | POLLERR | POLLHUP | POLLNVAL);

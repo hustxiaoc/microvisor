@@ -352,7 +352,7 @@ impl Kernel {
             SYS_WAIT4 | SYS_WAITID => Response::Continue,
             // Process groups/sessions: real (CONTINUE). Namespaces pids are
             // not virtualized in this learning sandbox.
-            SYS_GETPGID | SYS_SETPGID | SYS_SETSID | SYS_GETSID => Response::Continue,
+            SYS_GETPGID | SYS_SETPGID | SYS_GETPGRP | SYS_SETSID | SYS_GETSID => Response::Continue,
 
             // -- Refuse: namespaces cannot be virtualized --------------------
             SYS_CLONE3 => {
@@ -441,9 +441,21 @@ impl Kernel {
         let fd = fd as u32 as i32;
         let mut fs = t.proc_.files.lock().unwrap();
         match fs.get_mut(fd) {
-            Some(FdEntry::Stdio { host_fd }) => {
+            Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
                 let host_fd = *host_fd;
                 drop(fs);
+                if host_fd == fd {
+                    // Identity holds: the guest's fd IS this host fd, so the
+                    // kernel can execute the read directly. This matters for
+                    // terminals: after the foreground handoff the SUPERVISOR
+                    // is a background process and its tty reads would fail
+                    // (SIGTTIN/EIO), while the guest is in the foreground
+                    // and reads fine — with correct SIGTTIN semantics if a
+                    // backgrounded guest job reads the tty.
+                    return Response::Continue;
+                }
+                // A dup of a stdio fd: the virtual number has no real
+                // counterpart, so the supervisor reads on the guest's behalf.
                 let mut data = vec![0u8; count.min(16 * 1024 * 1024) as usize];
                 // SAFETY: `data` is valid for its length.
                 let n = unsafe { libc::read(host_fd, data.as_mut_ptr().cast(), data.len()) };
@@ -497,9 +509,15 @@ impl Kernel {
         };
         let mut fs = t.proc_.files.lock().unwrap();
         match fs.get_mut(fd) {
-            Some(FdEntry::Stdio { host_fd }) => {
+            Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
                 let host_fd = *host_fd;
                 drop(fs);
+                if host_fd == fd {
+                    // Identity holds: let the kernel write directly (see
+                    // sys_read for why the supervisor must not do tty I/O
+                    // from the background).
+                    return Response::Continue;
+                }
                 // SAFETY: `data` is valid for its length; the supervisor
                 // performs the I/O on the sandbox's behalf.
                 let n = unsafe { libc::write(host_fd, data.as_ptr().cast(), data.len()) };
@@ -765,6 +783,19 @@ impl Kernel {
         match fs.remove_slot(fd) {
             Some(slot) => match slot.entry {
                 FdEntry::Stdio { .. } => Response::ReturnValue(0),
+                FdEntry::Tty { host_fd } => {
+                    // Really close the host /dev/tty — but only when no other
+                    // slot (a dup) still refers to it.
+                    let still_open = fs
+                        .table_values()
+                        .any(|e| matches!(e, FdEntry::Tty { host_fd: h } if *h == host_fd));
+                    if !still_open {
+                        // SAFETY: we own host_fd; close it exactly once, when
+                        // the last virtual reference goes away.
+                        unsafe { libc::close(host_fd) };
+                    }
+                    Response::ReturnValue(0)
+                }
                 FdEntry::Socket(entry) => {
                     // Tear down the smoltcp socket: FIN for connected TCP, then
                     // drop it from the socket set.
@@ -838,6 +869,7 @@ impl Kernel {
                 Response::ReturnValue(new)
             }
             Some(FdEntry::Stdio { .. })
+            | Some(FdEntry::Tty { .. })
             | Some(FdEntry::PipeRead { .. })
             | Some(FdEntry::PipeWrite { .. })
             | Some(FdEntry::EventFd(_))
@@ -855,12 +887,12 @@ impl Kernel {
         let stat_bytes: Vec<u8> = {
             let fs = t.proc_.files.lock().unwrap();
             match fs.get(fd) {
-                Some(FdEntry::Stdio { host_fd }) => {
+                Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
                     let host_fd = *host_fd;
                     drop(fs);
                     // SAFETY: zeroed stat is a valid out-buffer.
                     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                    // SAFETY: fd is one of our own stdio fds.
+                    // SAFETY: fd is one of our own stdio/terminal fds.
                     if unsafe { libc::fstat(host_fd, &mut st) } != 0 {
                         return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
                     }
@@ -983,6 +1015,32 @@ impl Kernel {
                 .unwrap()
                 .install_flags(entry, cloexec, status);
             trace!("openat({resolved:?}) -> fd {fd} (virtual device)");
+            return Response::ReturnValue(i64::from(fd));
+        }
+
+        // /dev/tty: the session's controlling terminal. The supervisor opens
+        // the host /dev/tty (the sandbox shares the CLI's session, so it is
+        // the same terminal) and services the fd itself — the terminal half
+        // of the stdio identity exception (see FdEntry::Tty). When the CLI
+        // has no controlling terminal the host open fails ENXIO, which is
+        // exactly what a terminal-less native session gets.
+        if resolved == "dev/tty" {
+            let host_flags = (gofer_flags & (libc::O_ACCMODE as u32)) | libc::O_NOCTTY as u32;
+            // SAFETY: a plain open of the host /dev/tty; the returned fd is
+            // owned by the new fd-table entry.
+            let host_fd = unsafe {
+                libc::open(c"/dev/tty".as_ptr(), host_flags as i32)
+            };
+            if host_fd < 0 {
+                return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+            }
+            let fd = t
+                .proc_
+                .files
+                .lock()
+                .unwrap()
+                .install_flags(FdEntry::Tty { host_fd }, cloexec, status);
+            trace!("openat(/dev/tty) -> fd {fd} (host fd {host_fd})");
             return Response::ReturnValue(i64::from(fd));
         }
 
@@ -1417,6 +1475,7 @@ fn syscall_name(nr: i32) -> String {
         SYS_GETRUSAGE => "getrusage",
         SYS_GETPGID => "getpgid",
         SYS_SETPGID => "setpgid",
+        SYS_GETPGRP => "getpgrp",
         SYS_SETSID => "setsid",
         SYS_GETSID => "getsid",
         _ => return format!("sys_{nr}"),

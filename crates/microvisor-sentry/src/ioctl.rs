@@ -98,16 +98,41 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         return Response::ReturnErrno(errno::EBADF);
     };
     match &slot.entry {
-        // Stdio and pre-jump real fds are backed by identically-numbered
-        // host fds: let the kernel execute the vetted terminal set for
-        // real (real tty answers; pipe/file answer ENOTTY themselves).
-        FdEntry::Stdio { .. } | FdEntry::RealFd { .. } => {
+        // Pre-jump real fds are identically numbered by definition: the
+        // vetted terminal set executes for real (real tty answers; pipes
+        // answer ENOTTY themselves).
+        FdEntry::RealFd { .. } => {
             if TERMINAL_CONTINUE.contains(&request) {
                 trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (terminal set)");
                 Response::Continue
             } else {
                 Response::ReturnErrno(errno::ENOTTY)
             }
+        }
+        // Stdio: CONTINUE only while the identity rule holds (fd ==
+        // host_fd). A dup of a stdio fd breaks the identity — CONTINUE
+        // would execute on a nonexistent real descriptor — so the
+        // supervisor performs the ioctl on the stored host fd instead,
+        // exactly like FdEntry::Tty.
+        FdEntry::Stdio { host_fd } => {
+            let host_fd = *host_fd;
+            if host_fd == fd {
+                if TERMINAL_CONTINUE.contains(&request) {
+                    trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (terminal set)");
+                    return Response::Continue;
+                }
+                return Response::ReturnErrno(errno::ENOTTY);
+            }
+            drop(files);
+            tty_ioctl_via_host(t, host_fd, request, arg)
+        }
+        // /dev/tty: the virtual fd number is not the host fd, so CONTINUE
+        // would hit the wrong descriptor — the supervisor performs the
+        // terminal ioctl on the host /dev/tty and copies the result.
+        FdEntry::Tty { host_fd } => {
+            let host_fd = *host_fd;
+            drop(files);
+            tty_ioctl_via_host(t, host_fd, request, arg)
         }
         // Regular files: FIONREAD reports size − position, like the kernel's
         // generic path; no other request exists for files.
@@ -206,4 +231,123 @@ fn read_i32(t: &Task, ptr: u64) -> Result<i32, i32> {
     }
     let raw = child_mem::read(t.mem_pid(), ptr, 4).map_err(|e| errno_of(&e))?;
     Ok(i32::from_le_bytes(raw.try_into().unwrap()))
+}
+
+/// Perform one terminal ioctl on the host `/dev/tty` fd on the guest's
+/// behalf (`FdEntry::Tty`). The data structures cross the boundary through
+/// child memory; the requests are exactly the [`TERMINAL_CONTINUE`] set —
+/// anything else is `ENOTTY` without touching the host terminal.
+///
+/// `TIOCSPGRP` deserves a note: the guest passes a sandbox process group,
+/// which is a REAL host process group (Stage 4 forks are real), in the same
+/// session as the terminal (the sandbox never calls setsid). So the host
+/// `tcsetpgrp` succeeds and keyboard signals (Ctrl-C) are delivered by the
+/// kernel to the guest's foreground job — real job control, not an
+/// emulation.
+fn tty_ioctl_via_host(t: &Task, host_fd: i32, request: u64, arg: u64) -> Response {
+    match request {
+        TCGETS => {
+            // SAFETY: zeroed termios is a valid out-buffer; tcgetattr fills it.
+            let mut term: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(host_fd, &mut term) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            // SAFETY: reading the bytes of a valid termios.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &term as *const libc::termios as *const u8,
+                    size_of::<libc::termios>(),
+                )
+            };
+            match child_mem::write(t.mem_pid(), arg, bytes) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            }
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            let raw = match child_mem::read(t.mem_pid(), arg, size_of::<libc::termios>() as u64) {
+                Ok(b) => b,
+                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            };
+            // SAFETY: the buffer holds exactly one termios read from the child.
+            let term: libc::termios = unsafe { std::ptr::read(raw.as_ptr().cast()) };
+            let action = match request {
+                TCSETS => libc::TCSANOW,
+                TCSETSW => libc::TCSADRAIN,
+                _ => libc::TCSAFLUSH,
+            };
+            if unsafe { libc::tcsetattr(host_fd, action, &term) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        TIOCGWINSZ => {
+            // SAFETY: zeroed winsize is a valid out-buffer.
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(host_fd, TIOCGWINSZ as _, &mut ws) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            // SAFETY: reading the bytes of a valid winsize.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(&ws as *const libc::winsize as *const u8, 8)
+            };
+            match child_mem::write(t.mem_pid(), arg, bytes) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            }
+        }
+        TIOCSWINSZ => {
+            let raw = match child_mem::read(t.mem_pid(), arg, 8) {
+                Ok(b) => b,
+                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            };
+            // SAFETY: the buffer holds exactly one winsize from the child.
+            let ws: libc::winsize = unsafe { std::ptr::read(raw.as_ptr().cast()) };
+            if unsafe { libc::ioctl(host_fd, TIOCSWINSZ as _, &ws) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        TIOCGPGRP => {
+            // SAFETY: tcgetpgrp on a live terminal fd.
+            let pgid = unsafe { libc::tcgetpgrp(host_fd) };
+            if pgid < 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            write_i32(t, arg, pgid)
+        }
+        TIOCSPGRP => {
+            let pgid = match read_i32(t, arg) {
+                Ok(v) => v,
+                Err(e) => return Response::ReturnErrno(e),
+            };
+            // SAFETY: tcsetpgrp on a live terminal fd; the pgid is a real
+            // sandbox process group (see the function docs).
+            if unsafe { libc::tcsetpgrp(host_fd, pgid) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        TIOCGSID => {
+            let mut sid: libc::pid_t = 0;
+            if unsafe { libc::ioctl(host_fd, TIOCGSID as _, &mut sid) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            write_i32(t, arg, sid)
+        }
+        TIOCEXCL | TIOCNXCL => {
+            if unsafe { libc::ioctl(host_fd, request as _) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        FIONREAD => {
+            let mut n: i32 = 0;
+            if unsafe { libc::ioctl(host_fd, FIONREAD as _, &mut n) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            write_i32(t, arg, n)
+        }
+        _ => Response::ReturnErrno(errno::ENOTTY),
+    }
 }

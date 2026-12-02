@@ -37,6 +37,34 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   supervisor saves/restores the tty around interactive runs; a SIGKILLed
   supervisor cannot restore), terminal state is host-wide rather than
   per-session, and `SIGWINCH` is not synthesized on `TIOCSWINSZ`.
+- **`/dev/tty` is a supervisor-owned host fd** (`FdEntry::Tty`). The sandbox
+  shares the CLI's session, so the host `/dev/tty` is the same terminal; the
+  virtual fd number differs from the host fd, so CONTINUE is impossible and
+  the supervisor performs the terminal ioctl set on the host fd, copying
+  termios/winsize/pgrp across. `TIOCSPGRP` works for real: sandbox process
+  groups are real kernel process groups in the same session, so keyboard
+  signals reach the guest's foreground job. When the CLI has no controlling
+  terminal the open fails `ENXIO`, exactly like a terminal-less native
+  session. This is the terminal half of the stdio identity exception to the
+  Sentry/Gofer separation (AGENTS.md): terminals are serviced by the Sentry,
+  files by the Gofer.
+- **The foreground handoff.** At `run()` start the supervisor puts the
+  sandbox init's process group in the terminal's foreground (restored on
+  exit, with `SIGTTOU` ignored for the restore). Without it an interactive
+  shell sees itself in the background and stops itself with `SIGTTIN`
+  (busybox `setjobctl`), and no outer job-control shell exists to `SIGCONT`
+  it — a deadlock. With it, Ctrl-C reaches the sandbox's foreground job
+  directly instead of the CLI's die handler.
+- **Identity stdio reads/writes are CONTINUE'd.** After the handoff the
+  supervisor is a background process and its tty reads would fail
+  (`SIGTTIN`/`EIO`); the guest is in the foreground and reads fine — and a
+  backgrounded guest job that reads the tty gets a real `SIGTTIN`, matching
+  POSIX. Dup'd stdio fds (virtual number ≠ host number) cannot CONTINUE;
+  the supervisor services those (terminal ioctls included), which is also
+  how a dup'd tty fd answers `TIOCGPGRP` correctly.
+- **`getpgrp` (nr 111) is CONTINUE'd** — busybox compares `tcgetpgrp`
+  against it during job-control init; the default `ENOSYS` arm sent it down
+  the self-`SIGTTIN` path.
 - **Unknown ioctls are `ENOTTY` everywhere**, never forwarded. Per-kind
   support: pipes answer `FIONREAD` with the buffered count; regular files
   answer `size − position`; TCP sockets answer `FIONREAD` from the smoltcp

@@ -466,6 +466,36 @@ impl Sandbox {
                 None
             }
         };
+        // Job control handoff: put the sandbox's process group in the
+        // terminal's foreground. The sandbox init called setpgid(0, 0) at
+        // spawn (its pgid == child_pid, same session as us). Without this,
+        // an interactive shell sees itself in the background and stops
+        // itself with SIGTTIN (busybox ash setjobctl), and there is no
+        // outer job-control shell to SIGCONT it — a deadlock. As a bonus,
+        // Ctrl-C now reaches the sandbox's foreground job directly instead
+        // of triggering our die handler. SIGTTOU is ignored so the restore
+        // below (issued from the background) is not stopped.
+        let saved_fg_pgrp = if saved_termios.is_some() {
+            // SAFETY: sigaction with SIG_IGN; no memory effects.
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                act.sa_sigaction = libc::SIG_IGN;
+                libc::sigaction(libc::SIGTTOU, &act, std::ptr::null_mut());
+            }
+            // SAFETY: tcgetpgrp on our own terminal.
+            let fg = unsafe { libc::tcgetpgrp(0) };
+            if fg > 0 {
+                // SAFETY: child_pid is a live process group in our session.
+                let rc = unsafe { libc::tcsetpgrp(0, self.child_pid) };
+                trace!("fg handoff: tcgetpgrp={fg} tcsetpgrp({}) -> rc={rc}", self.child_pid);
+                Some(fg)
+            } else {
+                trace!("fg handoff skipped: tcgetpgrp={fg}");
+                None
+            }
+        } else {
+            None
+        };
         // Die with our boots on: when a wrapper (e.g. `timeout`, CI) kills
         // us, the sandbox children would otherwise leak — a filtered task
         // blocked in a notification stays blocked forever once the
@@ -522,6 +552,31 @@ impl Sandbox {
                 exec::reap_staging(r);
             }
 
+            // Sweep tasks that died by signal and were reaped by their
+            // SANDBOX parent (e.g. a shell's wait4 after SIGCHLD): we never
+            // see those exits — no exit_group notification, no waitpid of
+            // our own — so their table entries would leak until the grace
+            // hard-stop. A reaped tid fails kill(tid, 0) with ESRCH (a
+            // zombie not yet reaped still answers, a live one always does).
+            let dead: Vec<i32> = {
+                let table = self.kernel.tasks.lock().unwrap();
+                table
+                    .tids()
+                    .into_iter()
+                    // SAFETY: signal 0 is an existence probe on our own
+                    // descendants; no state changes.
+                    .filter(|tid| unsafe { libc::kill(*tid, 0) } != 0)
+                    .collect()
+            };
+            if !dead.is_empty() {
+                let mut table = self.kernel.tasks.lock().unwrap();
+                for tid in dead {
+                    trace!("task {tid} reaped by its sandbox parent; dropping");
+                    table.remove(tid);
+                    exec::reap_staging(tid);
+                }
+            }
+
             let stop_signal = STOP_SIGNAL.load(Ordering::Relaxed);
             if stop_signal != 0 && shutdown_at.is_none() {
                 self.kill_sandbox();
@@ -575,7 +630,12 @@ impl Sandbox {
             libc::waitpid(self.gofer_pid, &mut gstatus, 0);
         }
         // Give the user their terminal back (interactive runs only; see the
-        // save at the top of `run`).
+        // save at the top of `run`). Foreground group first: tcsetattr from
+        // a background process would raise SIGTTOU.
+        if let Some(fg) = saved_fg_pgrp {
+            // SAFETY: best-effort restore of the terminal's foreground group.
+            unsafe { libc::tcsetpgrp(0, fg) };
+        }
         if let Some(t) = saved_termios {
             // SAFETY: `t` is the termios snapshot we took; TCSANOW restores
             // it immediately.

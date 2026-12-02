@@ -200,6 +200,8 @@ pub const SYS_TGKILL: i32 = 234;
 /// `getpgid(pid)` / `setpgid(pid, pgid)` — CONTINUE (real process groups).
 pub const SYS_GETPGID: i32 = 121;
 pub const SYS_SETPGID: i32 = 109;
+/// `getpgrp()` — the caller's process group (= `getpgid(0)`); CONTINUE.
+pub const SYS_GETPGRP: i32 = 111;
 /// `setsid()` — CONTINUE.
 pub const SYS_SETSID: i32 = 112;
 /// `getsid(pid)` — CONTINUE.

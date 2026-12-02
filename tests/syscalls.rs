@@ -892,3 +892,124 @@ fn stage5_busybox_net_client() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Stage 5 tty support: an interactive busybox sh on a pty (as its
+/// controlling terminal) gets job control — no "can't access tty", `jobs`
+/// reports background jobs, Ctrl-C kills the foreground job while the shell
+/// survives, and `exit` shuts the sandbox down cleanly. The pty master side
+/// answers the shell's cursor-position queries like a real terminal.
+#[test]
+fn stage5_busybox_interactive_job_control() {
+    let Some(bb) = busybox() else {
+        eprintln!("MICROVISOR_BUSYBOX not set; skipping interactive tty test");
+        return;
+    };
+    let root = busybox_root(&bb);
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    // SAFETY: openpty fills both fds; null name/termios/winsize are allowed.
+    let rc = unsafe {
+        libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+    };
+    assert!(rc == 0, "openpty: {}", std::io::Error::last_os_error());
+    let slave = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(slave) };
+    // All three stdio fds are the pty slave, like a real terminal session
+    // (the shell's job-control message goes to stderr, its UI to stdout).
+    let slave_out = slave.try_clone().expect("dup pty slave");
+    let slave_err = slave.try_clone().expect("dup pty slave");
+
+    let microvisor = env!("CARGO_BIN_EXE_microvisor");
+    let mut cmd = Command::new(microvisor);
+    cmd.arg("run")
+        .arg("--root")
+        .arg(&root)
+        .arg(root.join("bin/busybox"))
+        .arg("sh")
+        .env("PATH", "/bin")
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave_err));
+    // The sandbox must have the pty as its CONTROLLING terminal: start the
+    // CLI in a new session and adopt the pty (TIOCSCTTY on stdin).
+    // SAFETY: pre_exec runs in the child after fork; setsid and the ioctl
+    // touch no shared state.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    };
+    let mut child = cmd.spawn().expect("spawn microvisor");
+
+    // Pump the pty: collect output, answer ESC[6n cursor queries.
+    let pump = |master: libc::c_int, secs: f64| -> String {
+        let deadline = Instant::now() + Duration::from_secs_f64(secs);
+        let mut out = Vec::new();
+        while Instant::now() < deadline {
+            let mut pfd = libc::pollfd { fd: master, events: libc::POLLIN, revents: 0 };
+            // SAFETY: valid pollfd; 100ms slices keep the deadline honest.
+            let n = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if n > 0 && pfd.revents & libc::POLLIN != 0 {
+                let mut buf = [0u8; 4096];
+                // SAFETY: buf is writable; master is a live pty fd.
+                let r = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
+                if r <= 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..r as usize]);
+                // Answer a cursor-position query only when THIS chunk carries
+                // one — unsolicited CPR replies would be read as keystrokes.
+                if buf[..r as usize].windows(4).any(|w| w == b"\x1b[6n") {
+                    // SAFETY: answering the terminal's cursor query.
+                    unsafe { libc::write(master, b"\x1b[24;1R".as_ptr().cast(), 6) };
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    let send = |master: libc::c_int, s: &str| {
+        // SAFETY: master is a live pty fd; s outlives the call.
+        unsafe { libc::write(master, s.as_ptr().cast(), s.len()) };
+    };
+
+    let banner = pump(master, 2.5);
+    assert!(!banner.contains("can't access tty"), "job control off: {banner}");
+
+    send(master, "sleep 30 &\r");
+    pump(master, 0.6);
+    send(master, "jobs\r");
+    let jobs = pump(master, 1.5);
+    assert!(jobs.contains("Running"), "jobs output wrong: {jobs}");
+
+    send(master, "kill %1\r");
+    pump(master, 0.5);
+    send(master, "sleep 30\r");
+    pump(master, 1.2);
+    send(master, "\x03"); // Ctrl-C: SIGINT to the foreground job
+    pump(master, 1.0);
+    send(master, "echo ALIVE-$((2+2))\r");
+    let after = pump(master, 2.0);
+    assert!(after.contains("ALIVE-4"), "shell died on Ctrl-C: {after}");
+
+    send(master, "exit\r");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        match child.try_wait().expect("try_wait") {
+            Some(st) => break st,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            None => {
+                let _ = child.kill();
+                panic!("sandbox did not exit after `exit`");
+            }
+        }
+    };
+    // SAFETY: master is ours; close exactly once.
+    unsafe { libc::close(master) };
+    assert_eq!(status.code(), Some(0), "interactive session exit: {status:?}");
+    std::fs::remove_dir_all(&root).ok();
+}
+

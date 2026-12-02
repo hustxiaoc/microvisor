@@ -47,6 +47,8 @@ Legend:
 | `mount`, `umount2` | 165, 166 | ⛔ | `EPERM` — the native unprivileged answer; no tmpfs virtualization. |
 | `unshare`, `setns` | 272, 308 | ⛔ | `ENOSYS` by design (namespaces). |
 | `/dev/null`, `/dev/zero` | via `openat` | ✅ | Virtual device nodes in the Sentry; no host device touched. |
+| `/dev/tty` | via `openat` | ✅ | Supervisor-owned host fd (`FdEntry::Tty`); terminal ioctls performed supervisor-side; `ENXIO` when the CLI has no controlling terminal. |
+| `getpgrp` | 111 | 🔁 | Real process group (busybox job-control init compares it against `tcgetpgrp`). |
 | `mkdir`, `rmdir`, `unlink` (legacy nrs) | 83, 84, 87 | ✅ | Aliases of the `*at` handlers; `mkdir("/")` is `EEXIST`. |
 
 ## Stage 4 coverage (additions)
@@ -91,7 +93,7 @@ Legend:
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
 | `openat` | 257 | ✅ | Virtual path resolution (cwd, `.`/`..`) in the Sentry; confined open in the Gofer via `openat2(RESOLVE_IN_ROOT \| RESOLVE_NO_MAGICLINKS)`. `O_CREAT` etc. pass through. |
-| `read` | 0 | ✅ | Gofer `Tread` (positioned) for files; supervisor's own fd for stdio. Directories → `EISDIR`. |
+| `read` | 0 | ✅ | Identity stdio CONTINUEs (see `write`); Gofer `Tread` (positioned) for files; dup'd stdio read by the supervisor. Directories → `EISDIR`. |
 | `close` | 3 | ✅ | Gofer `Tclunk` for Gofer fds; stdio entries just leave the virtual table; the child's real pre-jump fds get CONTINUE. Left the filter allow-list this stage. |
 | `getdents64` | 217 | ✅ | Gofer proxies raw host `linux_dirent64` records (already the child's ABI); the Sentry tracks the `d_off` resume cookie per fd. |
 | `lseek` | 8 | ✅ | Sentry-side offset bookkeeping (9P reads are positioned); `SEEK_END` via `Tgetattr`; `lseek(dir,0,SET)` = rewinddir; stdio → `ESPIPE`. |
@@ -108,7 +110,7 @@ Legend:
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `write` | 1 | ✅ | Supervisor reads the child buffer (`process_vm_readv`) and writes to its identically-numbered fd. Valid while the fd table is "inherited stdio only" (fds 0–2; others → `EBADF`). |
+| `write` | 1 | ✅ | Identity stdio (fd == host fd) CONTINUEs — the kernel writes directly, preserving tty semantics; dup'd stdio is written by the supervisor to the stored host fd. |
 | `writev` | 20 | ✅ | Same fd rule; gathers the child's iovecs into one host `writev`. |
 | `fstat` | 5 | ✅ | Supervisor `fstat`s its own fd (0–2) and copies the 144-byte `struct stat` into the child. Landed early because glibc stdio requires it. |
 | `newfstatat` | 262 | 🟡 | Only `AT_EMPTY_PATH` with an empty path (= `fstat`). Path resolution is Stage 2. |
@@ -131,9 +133,10 @@ Legend:
 
 ## Known gaps carried forward
 
-- **fd identity for stdio**: fds 0–2 are still serviced by the supervisor's
-  identically-numbered fds. True only because the sandbox inherits exactly
-  those; a future stage should route stdio through explicit entries.
+- **fd identity for stdio**: fds 0–2 are the supervisor's identically-numbered
+  fds; identity reads/writes CONTINUE, and dup'd stdio fds are serviced by
+  the supervisor on the stored host fd. A future stage should route stdio
+  through explicit entries.
 - **Virtual normalization precedes symlink expansion**: `open("link/..")`
   resolves `..` against the link's location, not its target (stock Linux
   does the opposite). Confinement is unaffected (the Gofer's

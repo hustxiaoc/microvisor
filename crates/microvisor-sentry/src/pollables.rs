@@ -65,7 +65,7 @@ pub fn fd_readiness(files: &FdTable, net: &mut Option<NetStack>, fd: i32, events
     let want_out = events & POLLOUT != 0;
     let mut revents = 0u32;
     match files.get(fd) {
-        Some(FdEntry::Stdio { .. }) => {}
+        Some(FdEntry::Stdio { .. }) | Some(FdEntry::Tty { .. }) => {}
         Some(FdEntry::File { .. }) | Some(FdEntry::Dir { .. }) | Some(FdEntry::MemFile(_)) => {
             // Regular files, directories, and Sentry-synthesized files are
             // always ready (POSIX).

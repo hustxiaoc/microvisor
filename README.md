@@ -220,6 +220,7 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 | Multi-process programs | 4 | ✅ passing (fork/exec/wait, signals) |
 | `epoll`-based servers | 4 | ✅ passing (2 concurrent connections) |
 | `busybox sh` smoke suite | 5 | ✅ passing (file ops, pipes, signals, job control, `nc`) |
+| Interactive `busybox sh` (pty, job control, Ctrl-C) | 5 | ✅ passing |
 | Terminal programs (isatty, winsize, raw mode) | 5 | ✅ passing (via pty) |
 | `statx`, `select`, `mremap`, `memfd` | 5 | ✅ passing |
 

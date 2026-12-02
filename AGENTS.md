@@ -46,7 +46,12 @@ preference:
 
 - **Sentry / Gofer separation is inviolable.** The Sentry (syscall dispatcher) must never
   perform file I/O against the host directly; all file operations go through the Gofer
-  via 9P2000.L over a Unix socket.
+  via 9P2000.L over a Unix socket. **One documented exception:** terminals. The stdio
+  identity rule (fds 0–2 are the supervisor's own fds) and `/dev/tty` (opened by the
+  supervisor, `FdEntry::Tty`) are serviced by the Sentry — reads/writes on identity fds
+  are CONTINUE'd so the guest's terminal semantics (SIGTTIN, raw mode) stay real, and
+  terminal ioctls on non-identity fds are performed by the supervisor on the host fd.
+  Files always go through the Gofer; terminals never do.
 - **Syscall interception uses `seccomp` + `SECCOMP_RET_USER_NOTIF`**, not `ptrace`, except
   where an edge case demonstrably requires it.
 - **No async runtime** (no tokio/async-std). Use blocking OS threads with a pool sized to

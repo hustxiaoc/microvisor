@@ -99,8 +99,13 @@ conscious decision, reviewed per stage:
 - **Terminal ioctls on stdio** (Stage 5): the vetted set (`TCGETS`, `TCSETS`,
   `TIOCGWINSZ`, `TIOCGPGRP`, ...) continues to the real fd so a pty behaves
   like a pty. Everything outside the set is `ENOTTY` without touching the
-  kernel. Consequence: guest termios changes mutate the CLI's terminal; the
-  supervisor saves and restores it around interactive runs.
+  kernel. `/dev/tty` is opened by the supervisor and its ioctls are
+  performed supervisor-side on the host fd (the virtual fd number differs,
+  so CONTINUE is impossible). Consequences: guest termios changes mutate
+  the CLI's terminal (saved/restored around interactive runs), and the
+  supervisor puts the sandbox's process group in the terminal's foreground
+  for the duration of the run (restored on exit) so job control and Ctrl-C
+  reach the guest.
 - **fd-based setattr on real fds** (Stage 5): `fchmod`/`fchown`/`ftruncate`/
   `fsync` on stdio or pre-jump fds continue; Gofer-backed fds use 9P.
 - **Advisory no-ops**: `flock`, `fadvise64`, `madvise`, `msync`, `sched_`

@@ -88,6 +88,13 @@ pub fn sys_fchmod(k: &Kernel, t: &Task, fd: u64, mode: u64) -> Response {
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
         FdTarget::Real => Response::Continue,
+        FdTarget::HostFd(host_fd) => {
+            // SAFETY: host_fd is our own /dev/tty handle.
+            if unsafe { libc::fchmod(host_fd, mode as libc::mode_t) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
         FdTarget::Err(e) => Response::ReturnErrno(e),
     }
 }
@@ -146,6 +153,13 @@ pub fn sys_fchown(k: &Kernel, t: &Task, fd: u64, uid: u64, gid: u64) -> Response
             }
         }
         FdTarget::Real => Response::Continue,
+        FdTarget::HostFd(host_fd) => {
+            // SAFETY: host_fd is our own /dev/tty handle; -1 fields unchanged.
+            if unsafe { libc::fchown(host_fd, uid as u32, gid as u32) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
         FdTarget::Err(e) => Response::ReturnErrno(e),
     }
 }
@@ -200,6 +214,14 @@ pub fn sys_ftruncate(k: &Kernel, t: &Task, fd: u64, len: u64) -> Response {
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
         FdTarget::Real => Response::Continue,
+        FdTarget::HostFd(host_fd) => {
+            // SAFETY: host_fd is our own /dev/tty handle (ftruncate on a
+            // terminal fails EINVAL natively, which passes through).
+            if unsafe { libc::ftruncate(host_fd, len as libc::off_t) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
         FdTarget::Err(e) => Response::ReturnErrno(e),
     }
 }
@@ -289,6 +311,19 @@ pub fn sys_fsync(k: &Kernel, t: &Task, fd: u64, datasync: bool) -> Response {
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
         FdTarget::Real => Response::Continue,
+        FdTarget::HostFd(host_fd) => {
+            // SAFETY: host_fd is our own /dev/tty handle (fsync on a
+            // terminal fails EINVAL natively, which passes through).
+            let ret = if datasync {
+                unsafe { libc::fdatasync(host_fd) }
+            } else {
+                unsafe { libc::fsync(host_fd) }
+            };
+            if ret != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
         // Linux answers EINVAL for fsync on pipes/sockets.
         FdTarget::Err(e) => Response::ReturnErrno(e),
     }
@@ -371,8 +406,11 @@ pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: 
 enum FdTarget {
     /// A Gofer fid to operate on.
     Fid(u32),
-    /// A real host fd (stdio/pre-jump): CONTINUE.
+    /// A real host fd with the same number (stdio/pre-jump): CONTINUE.
     Real,
+    /// A supervisor-owned host fd with a different number (`FdEntry::Tty`):
+    /// the operation is performed on the host fd directly.
+    HostFd(i32),
     /// An errno (EBADF for unknown fds, EINVAL for fd kinds that cannot
     /// take this operation — pipes, sockets, anon fds).
     Err(i32),
@@ -385,7 +423,18 @@ fn fid_of_entry(k: &Kernel, t: &Task, fd: u64) -> FdTarget {
     let files = t.proc_.files.lock().unwrap();
     match files.get(fd) {
         Some(FdEntry::File { file }) | Some(FdEntry::Dir { file, .. }) => FdTarget::Fid(file.fid),
-        Some(FdEntry::Stdio { .. }) | Some(FdEntry::RealFd { .. }) => FdTarget::Real,
+        Some(FdEntry::RealFd { .. }) => FdTarget::Real,
+        // Stdio follows the identity rule only while fd == host_fd; a dup
+        // of a stdio fd must be operated on through the stored host fd
+        // (CONTINUE would hit a nonexistent real descriptor).
+        Some(FdEntry::Stdio { host_fd }) => {
+            if *host_fd == fd {
+                FdTarget::Real
+            } else {
+                FdTarget::HostFd(*host_fd)
+            }
+        }
+        Some(FdEntry::Tty { host_fd }) => FdTarget::HostFd(*host_fd),
         Some(_) => FdTarget::Err(errno::EINVAL),
         None => FdTarget::Err(errno::EBADF),
     }
@@ -406,6 +455,8 @@ fn stat_fd(k: &Kernel, t: &Task, fd: i32) -> Result<Vec<u8>, FdErr> {
             k.gofer.lock().unwrap().getattr_fid(file.fid).map_err(|e| FdErr::Errno(errno_of(&e)))
         }
         Some(FdEntry::Stdio { .. }) | Some(FdEntry::RealFd { .. }) => Err(FdErr::Real),
+        // /dev/tty stats like the terminal it is (a character device).
+        Some(FdEntry::Tty { .. }) => Ok(crate::handlers::fake_stat(libc::S_IFCHR, 0)),
         // Synthesized kinds: build the same fake stat fstat would produce.
         Some(FdEntry::Socket(_)) => Ok(crate::handlers::fake_stat(libc::S_IFSOCK, 0)),
         Some(FdEntry::PipeRead { .. }) | Some(FdEntry::PipeWrite { .. }) => {

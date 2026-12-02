@@ -301,6 +301,17 @@ pub enum FdEntry {
         /// false = /dev/null, true = /dev/zero.
         zero: bool,
     },
+    /// The session's controlling terminal, opened through the host
+    /// `/dev/tty` by the supervisor (Stage 5 tty support). Unlike stdio the
+    /// virtual fd number differs from the host fd, so ioctls cannot
+    /// CONTINUE — the supervisor performs them on `host_fd` and copies the
+    /// results (see `crate::ioctl`). This is the terminal half of the stdio
+    /// identity exception to the Sentry/Gofer separation: terminals are
+    /// serviced by the Sentry, files by the Gofer.
+    Tty {
+        /// The supervisor-side fd for the host `/dev/tty`.
+        host_fd: i32,
+    },
 }
 
 /// One slot of the fd table: the entry plus the descriptor-level flags
@@ -462,9 +473,14 @@ impl FdTable {
         }
     }
 
+    /// Iterate over every entry in the table (e.g. to find remaining
+    /// references to a shared host fd before closing it).
+    pub fn table_values(&self) -> impl Iterator<Item = &FdEntry> {
+        self.table.values().map(|slot| &slot.entry)
+    }
+
     /// Every fd with `cloexec` set, for exec's table sweep.
-    pub fn cloexec_fds(&self) -> Vec<i32> {
-        self.table
+    pub fn cloexec_fds(&self) -> Vec<i32> {        self.table
             .iter()
             .filter(|(_, s)| s.cloexec)
             .map(|(&fd, _)| fd)
