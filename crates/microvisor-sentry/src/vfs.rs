@@ -1,0 +1,293 @@
+//! The VFS layer (Stage 8): a mount table and component-wise path resolution.
+//!
+//! **Native mechanism.** Linux resolves a path one component at a time
+//! (`fs/namei.c:link_path_walk`): each component is looked up in the
+//! filesystem of the directory reached so far, symlinks are expanded in
+//! place (a relative target is interpreted against the *containing*
+//! directory, an absolute one against the root), `..` returns to the parent
+//! dentry — crossing mount points upward — and the final component is
+//! followed only when the caller asks. More than 40 symlink hops is `ELOOP`.
+//!
+//! **gVisor's approach.** `pkg/sentry/vfs` models this directly: a mount
+//! namespace of `Mount`s, a `Dentry` tree per filesystem, and `Inode`
+//! identity shared by hard links. Every filesystem (the gofer-backed host
+//! fs, procfs, devpts, tmpfs) implements the same operations, so resolution
+//! never special-cases a path prefix.
+//!
+//! **Our approach.** A [`Vfs`] is a longest-prefix mount table plus a
+//! component-wise resolver with exactly the native walk semantics. The
+//! mounts are the Gofer-backed host rootfs (confined by `RESOLVE_IN_ROOT`),
+//! synthetic procfs/sysfs/devfs, and Sentry-side tmpfs instances. What we
+//! deliberately skip: a dentry cache (every host component check is a 9P
+//! round trip — correct but unhurried, fine for a learning sandbox) and
+//! per-mount namespace cloning (one mount table per sandbox, like a
+//! container).
+//!
+//! The resolver replaces Stage 2's string normalization, whose documented
+//! divergence was `open("link/..")` resolving `..` against the link's
+//! location instead of its target. Walking components fixes that: the
+//! symlink is expanded first, and `..` applies to the resolved directory.
+
+use std::collections::VecDeque;
+
+use microvisor_abi::errno;
+
+use crate::handlers::Kernel;
+use crate::task::Task;
+
+/// A mounted filesystem kind.
+#[derive(Debug, Clone)]
+pub enum MountKind {
+    /// The Gofer-backed host rootfs (confined by `RESOLVE_IN_ROOT`).
+    Host,
+    /// Synthetic procfs (Stage 4 stubs, enumerable since Stage 8).
+    Proc,
+    /// Synthetic sysfs.
+    Sys,
+    /// The device filesystem: /dev/null, /dev/zero, /dev/tty.
+    Dev,
+    /// A Sentry-side tmpfs instance (Stage 8).
+    Tmpfs(std::sync::Arc<crate::tmpfs::Tmpfs>),
+}
+
+/// One entry of the mount table.
+#[derive(Debug)]
+pub struct Mount {
+    /// Mount point as a root-relative path ("" = the root itself).
+    pub point: String,
+    /// What filesystem lives here.
+    pub kind: MountKind,
+}
+
+/// The result of resolving a path: which mount it landed in, and the path
+/// relative to that mount's point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// Index into the VFS mount table.
+    pub mount: usize,
+    /// Mount-relative path ("" = the mount root).
+    pub rel: String,
+}
+
+/// The sandbox's mount table, longest mount point first so `locate` is a
+/// linear longest-prefix scan.
+#[derive(Debug)]
+pub struct Vfs {
+    /// The mounts, ordered for longest-prefix matching.
+    mounts: Vec<Mount>,
+}
+
+impl Vfs {
+    /// The default sandbox layout: synthetic /proc, /sys, /dev over the
+    /// Gofer-backed host rootfs.
+    pub fn new() -> Self {
+        Self {
+            mounts: vec![
+                Mount { point: "proc".into(), kind: MountKind::Proc },
+                Mount { point: "sys".into(), kind: MountKind::Sys },
+                Mount { point: "dev".into(), kind: MountKind::Dev },
+                Mount { point: String::new(), kind: MountKind::Host },
+            ],
+        }
+    }
+
+    /// Which mount contains `path` (root-relative), and the path relative
+    /// to its point. The host mount (empty point) matches everything.
+    pub fn locate(&self, path: &str) -> (usize, String) {
+        for (i, m) in self.mounts.iter().enumerate() {
+            if m.point.is_empty() {
+                continue;
+            }
+            if path == m.point {
+                return (i, String::new());
+            }
+            if let Some(rest) = path.strip_prefix(&m.point)
+                && let Some(rel) = rest.strip_prefix('/')
+            {
+                return (i, rel.to_string());
+            }
+        }
+        let host = self.mounts.len() - 1;
+        (host, path.to_string())
+    }
+
+    /// The mount kind at `index`.
+    pub fn kind(&self, index: usize) -> &MountKind {
+        &self.mounts[index].kind
+    }
+
+    /// The root-relative form of a resolved path (mount point + rel).
+    pub fn full_path(&self, r: &Resolved) -> String {
+        let point = &self.mounts[r.mount].point;
+        if point.is_empty() {
+            r.rel.clone()
+        } else if r.rel.is_empty() {
+            point.clone()
+        } else {
+            format!("{point}/{}", r.rel)
+        }
+    }
+
+    /// Mount `kind` at `point` (root-relative). The point must not already
+    /// be a mount point; the table stays longest-prefix sorted.
+    ///
+    /// # Errors
+    /// `EBUSY` when `point` is already a mount point.
+    pub fn mount(&mut self, point: String, kind: MountKind) -> Result<(), i32> {
+        if self.mounts.iter().any(|m| m.point == point) {
+            return Err(errno::EBUSY);
+        }
+        self.mounts.push(Mount { point, kind });
+        // Longest point first; the host root ("") always sorts last.
+        self.mounts.sort_by_key(|m| std::cmp::Reverse(m.point.len()));
+        Ok(())
+    }
+
+    /// Unmount the filesystem at `point` (exact match, non-root).
+    ///
+    /// # Errors
+    /// `EINVAL` (no such mount, or a built-in mount).
+    pub fn umount(&mut self, point: &str) -> Result<MountKind, i32> {
+        let Some(index) = self.mounts.iter().position(|m| m.point == point) else {
+            return Err(errno::EINVAL);
+        };
+        if !matches!(self.mounts[index].kind, MountKind::Tmpfs(_)) {
+            return Err(errno::EINVAL); // built-ins never unmount
+        }
+        Ok(self.mounts.remove(index).kind)
+    }
+
+    /// Resolve `path` against `base` (a root-relative directory) with full
+    /// native walk semantics: `.` and `..` handling, per-mount symlink
+    /// expansion, `ELOOP` after 40 hops, and a follow-final flag (`false`
+    /// for `lstat`/`readlink`/`unlink` — the final symlink is left intact).
+    ///
+    /// # Errors
+    /// `ELOOP` (too many hops), `ENOENT` (a readlink target vanished),
+    /// `EIO` (Gofer failure), `ENOMEM` (path too long after expansion).
+    pub fn resolve(
+        &self,
+        k: &Kernel,
+        t: &Task,
+        base: &str,
+        path: &str,
+        follow_final: bool,
+    ) -> Result<Resolved, i32> {
+        let mut queue: VecDeque<String> = path.split('/').map(str::to_string).collect();
+        let mut cur = if path.starts_with('/') { String::new() } else { base.to_string() };
+        let mut hops = 0;
+        while let Some(comp) = queue.pop_front() {
+            match comp.as_str() {
+                "" | "." => continue,
+                ".." => {
+                    cur = parent_of(&cur);
+                }
+                name => {
+                    let next = if cur.is_empty() { name.to_string() } else { format!("{cur}/{name}") };
+                    let (mount, rel) = self.locate(&next);
+                    let follow = !queue.is_empty() || follow_final;
+                    if follow && self.is_symlink(k, t, mount, &rel)? {
+                        hops += 1;
+                        if hops > 40 {
+                            return Err(errno::ELOOP);
+                        }
+                        let target = self.readlink(k, t, mount, &rel)?;
+                        if target.len() + cur.len() + queue.iter().map(|c| c.len() + 1).sum::<usize>() > 4096 {
+                            return Err(errno::ENAMETOOLONG);
+                        }
+                        if target.starts_with('/') {
+                            // Absolute target: restart from the root.
+                            cur = String::new();
+                        }
+                        // Relative target: `cur` stays at the containing
+                        // directory; the target's components are walked next.
+                        for c in target.split('/').rev() {
+                            queue.push_front(c.to_string());
+                        }
+                        continue;
+                    }
+                    cur = next;
+                }
+            }
+        }
+        let (mount, rel) = self.locate(&cur);
+        Ok(Resolved { mount, rel })
+    }
+
+    /// Is the mount-relative path a symlink in its mount? Errors from the
+    /// underlying filesystem (e.g. ENOENT for a not-yet-created final
+    /// component) mean "not a symlink" — the walk continues and the
+    /// operation's own error surfaces later, matching Linux.
+    fn is_symlink(&self, k: &Kernel, _t: &Task, mount: usize, rel: &str) -> Result<bool, i32> {
+        if rel.is_empty() {
+            return Ok(false); // a mount root is a directory
+        }
+        match self.kind(mount) {
+            MountKind::Host => {
+                let stat = k.gofer.lock().unwrap().getattr_path(rel, true);
+                let Ok(stat) = stat else {
+                    // ENOENT (a not-yet-created component) and friends mean
+                    // "not a symlink"; the operation's own error surfaces
+                    // later, matching Linux.
+                    return Ok(false);
+                };
+                // x86_64 struct stat: st_mode (u32) at byte offset 24.
+                let mode = stat
+                    .get(24..28)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                    .unwrap_or(0);
+                Ok(mode & libc::S_IFMT == libc::S_IFLNK)
+            }
+            MountKind::Proc => Ok(rel == "self/exe" || rel.ends_with("/exe")),
+            MountKind::Tmpfs(fs) => {
+                let node = fs.lookup(rel)?;
+                Ok(matches!(
+                    node.as_ref().map(|n| &n.kind),
+                    Some(crate::tmpfs::TmpfsKind::Symlink(_))
+                ))
+            }
+            MountKind::Sys | MountKind::Dev => Ok(false),
+        }
+    }
+
+    /// Read a symlink's target within its mount.
+    fn readlink(&self, k: &Kernel, t: &Task, mount: usize, rel: &str) -> Result<String, i32> {
+        match self.kind(mount) {
+            MountKind::Host => k
+                .gofer
+                .lock()
+                .unwrap()
+                .readlink(rel)
+                .map_err(|e| crate::handlers::errno_of(&e)),
+            MountKind::Proc => {
+                if rel == "self/exe" || rel.ends_with("/exe") {
+                    Ok(t.proc_.exe.lock().unwrap().clone())
+                } else {
+                    Err(errno::ENOENT)
+                }
+            }
+            MountKind::Tmpfs(fs) => {
+                let node = fs.lookup(rel)?.ok_or(errno::ENOENT)?;
+                match &node.kind {
+                    crate::tmpfs::TmpfsKind::Symlink(target) => Ok(target.clone()),
+                    _ => Err(errno::EINVAL),
+                }
+            }
+            MountKind::Sys | MountKind::Dev => Err(errno::ENOENT),
+        }
+    }
+}
+
+impl Default for Vfs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The parent of a root-relative path ("" stays at the root).
+fn parent_of(path: &str) -> String {
+    match path.rfind('/') {
+        Some(0) | None => String::new(),
+        Some(i) => path[..i].to_string(),
+    }
+}

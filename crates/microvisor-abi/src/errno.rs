@@ -39,6 +39,8 @@ pub const ERANGE: i32 = 34;
 pub const ENOSYS: i32 = 38;
 pub const ENOTEMPTY: i32 = 39;
 pub const ELOOP: i32 = 40;
+/// Name too long (path or expansion exceeded 4096).
+pub const ENAMETOOLONG: i32 = 36;
 pub const ENOLCK: i32 = 37;
 // Socket errnos (`asm-generic/errno.h`).
 pub const ENOTSOCK: i32 = 88;

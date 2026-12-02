@@ -337,6 +337,51 @@ reaped without shutdown stalls.
 
 ---
 
+## Stage 8 — A Real VFS Layer
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-8-vfs.md`](stages/stage-8-vfs.md).
+
+Replace string-based path normalization with a component-wise virtual
+filesystem: a mount table, per-mount symlink resolution, enumerable
+synthetic filesystems, and a Sentry-side tmpfs behind a virtualized
+`mount(2)`.
+
+**Concepts to learn**
+- Linux path resolution: component-wise lookup, symlink expansion relative
+  to the containing directory, `..` across mount points, ELOOP.
+- The mount namespace as a longest-prefix table; mount crossing during
+  resolution.
+- gVisor's `pkg/sentry/vfs` (Mount/Dentry/Inode) and what a minimal
+  learning VFS needs from it.
+- tmpfs as a proof of the abstraction: a second real filesystem with no
+  host backing.
+
+**Implementation tasks**
+- [x] `vfs` module: mount table + component-wise resolver (`.`, `..`,
+      symlinks with ELOOP at 40, follow-final flag), host readlink via the
+      Gofer.
+- [x] Enumerable synthetic mounts: `/proc`, `/sys`, `/dev` directories with
+      `getdents64` records; `/dev/{null,zero,tty}` as devfs entries.
+- [x] tmpfs: Sentry-side inode tree (file/dir/symlink, shared per-inode
+      content, per-description offsets); `mount`/`umount2` virtualization.
+- [x] Rewire path handlers (open/stat/mkdir/unlink/rename/symlink/link/
+      chmod/truncate/readlink/getdents) through the VFS.
+- [x] busybox milestone: `mount -t tmpfs none /mnt && echo hi > /mnt/f &&
+      cat /mnt/f && umount /mnt`; `ls /proc`, `ls /dev`; symlink/`..`
+      semantics compared with native.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — the busybox tmpfs round-trip
+works (mount → write → read → umount, with EBUSY while a file is open),
+`/proc` and `/dev` enumerate, and `link/..` resolution matches native.
+
+**Study material**
+- `man 2 mount`, `man 2 openat` (path resolution), `man 7 path_resolution`
+- Linux `fs/namei.c` (`link_path_walk`), `fs/dcache.c`
+- gVisor: `pkg/sentry/vfs/`, `pkg/sentry/fsimpl/tmpfs/`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

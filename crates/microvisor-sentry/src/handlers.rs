@@ -84,6 +84,9 @@ pub struct Kernel {
     pub(crate) clocks: crate::time::Clocks,
     /// The sandbox's PRNG, seeded once from the host at spawn (Stage 5).
     pub(crate) rng: Mutex<crate::time::Rng>,
+    /// The mount table and path resolver (Stage 8). RwLock: path resolution
+    /// reads; mount/umount write.
+    pub(crate) vfs: std::sync::RwLock<crate::vfs::Vfs>,
 }
 
 impl Kernel {
@@ -98,6 +101,7 @@ impl Kernel {
             net: Mutex::new(net),
             clocks: crate::time::Clocks::snapshot(),
             rng: Mutex::new(crate::time::Rng::seeded_from_host()),
+            vfs: std::sync::RwLock::new(crate::vfs::Vfs::new()),
         }
     }
 
@@ -425,9 +429,10 @@ impl Kernel {
             // Memory/file advice: no-ops. msync has nothing to flush (arena
             // pages are anonymous), madvise/fadvise are hints we ignore.
             SYS_MSYNC | SYS_MADVISE | SYS_FADVISE64 => Response::ReturnValue(0),
-            // mount/umount2: EPERM, the native answer for an unprivileged
-            // caller (gVisor virtualizes tmpfs; we deliberately do not).
-            SYS_MOUNT | SYS_UMOUNT2 => Response::ReturnErrno(errno::EPERM),
+            // mount/umount2: Stage 8 virtualizes tmpfs (Sentry-side); other
+            // filesystem types are ENODEV. Built-in mounts never unmount.
+            SYS_MOUNT => fsops::sys_mount(self, &t, a[0], a[1], a[2], a[3], a[4]),
+            SYS_UMOUNT2 => fsops::sys_umount2(self, &t, a[0], a[1]),
             // Namespaces are the one thing a user-space kernel cannot fake:
             // ENOSYS by design (clone3's namespace flags are refused the
             // same way).
@@ -456,16 +461,72 @@ impl Kernel {
     /// Read a path argument out of the child and resolve it against `dirfd`.
     /// Returns the root-relative path or an errno.
     fn resolve_path(&self, t: &Task, dirfd: u64, path_ptr: u64) -> Result<String, i32> {
+        self.resolve_path_ex(t, dirfd, path_ptr, true)
+    }
+
+    /// [`Kernel::resolve_path`] with an explicit follow-final flag: `false`
+    /// leaves a final symlink intact (`lstat`, `readlink`, `unlink`,
+    /// `rename`, `symlink`, `link`, and the `AT_SYMLINK_NOFOLLOW` forms).
+    pub(crate) fn resolve_path_ex(
+        &self,
+        t: &Task,
+        dirfd: u64,
+        path_ptr: u64,
+        follow_final: bool,
+    ) -> Result<String, i32> {
         let path = child_mem::read_cstr(t.mem_pid(), path_ptr, 4096).map_err(|e| errno_of(&e))?;
         // The dirfd is a C int: decode at 32-bit width (see sys_mmap's note).
         let dirfd = dirfd as u32 as i32;
-        t.proc_.files.lock().unwrap().resolve_at(dirfd, &path)
+        let base = {
+            let fs = t.proc_.files.lock().unwrap();
+            if path.starts_with('/') {
+                String::new()
+            } else if dirfd == microvisor_abi::AT_FDCWD {
+                fs.cwd().to_string()
+            } else {
+                match fs.get(dirfd) {
+                    Some(FdEntry::Dir { path, .. }) => path.clone(),
+                    Some(_) => return Err(errno::ENOTDIR),
+                    None => return Err(errno::EBADF),
+                }
+            }
+        };
+        // Stage 8: component-wise VFS resolution (symlinks expand in place,
+        // `..` applies to the resolved directory, ELOOP after 40 hops).
+        let vfs = self.vfs.read().unwrap();
+        let resolved = vfs.resolve(self, t, &base, &path, follow_final)?;
+        Ok(vfs.full_path(&resolved))
     }
 
     /// [`Kernel::resolve_path`] with public visibility for the sibling
     /// handler modules (`crate::pollables`, `crate::process`, ...).
     pub(crate) fn resolve_path_pub(&self, t: &Task, dirfd: u64, path_ptr: u64) -> Result<String, i32> {
         self.resolve_path(t, dirfd, path_ptr)
+    }
+
+    /// The synthetic mount kind and mount-relative path of a resolved path,
+    /// or None when it lives in the Gofer-backed host mount.
+    pub(crate) fn synth_of(&self, resolved: &str) -> Option<(crate::fs::SynthKind, String)> {
+        let vfs = self.vfs.read().unwrap();
+        let (mi, rel) = vfs.locate(resolved);
+        let kind = match vfs.kind(mi) {
+            crate::vfs::MountKind::Proc => crate::fs::SynthKind::Proc,
+            crate::vfs::MountKind::Sys => crate::fs::SynthKind::Sys,
+            crate::vfs::MountKind::Dev => crate::fs::SynthKind::Dev,
+            crate::vfs::MountKind::Host | crate::vfs::MountKind::Tmpfs(_) => return None,
+        };
+        Some((kind, rel))
+    }
+
+    /// The tmpfs instance and mount-relative path of a resolved path, or
+    /// None when it lives elsewhere.
+    pub(crate) fn tmpfs_of(&self, resolved: &str) -> Option<(std::sync::Arc<crate::tmpfs::Tmpfs>, String)> {
+        let vfs = self.vfs.read().unwrap();
+        let (mi, rel) = vfs.locate(resolved);
+        match vfs.kind(mi) {
+            crate::vfs::MountKind::Tmpfs(fs) => Some((fs.clone(), rel)),
+            _ => None,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -537,6 +598,11 @@ impl Kernel {
                 drop(fs);
                 pollables::read_fd(self, t, fd, buf, count)
             }
+            Some(FdEntry::TmpfsFile { node, desc, .. }) => {
+                let (node, desc) = (node.clone(), desc.clone());
+                drop(fs);
+                crate::tmpfs::read(t, &node, &desc, buf, count)
+            }
             _ => Response::ReturnErrno(errno::EBADF),
         }
     }
@@ -590,6 +656,11 @@ impl Kernel {
             | Some(FdEntry::NullDev { .. }) => {
                 drop(fs);
                 pollables::write_fd(self, t, fd, &data)
+            }
+            Some(FdEntry::TmpfsFile { node, desc, .. }) => {
+                let (node, desc) = (node.clone(), desc.clone());
+                drop(fs);
+                crate::tmpfs::write(t, &node, &desc, &data)
             }
             _ => Response::ReturnErrno(errno::EBADF),
         }
@@ -909,6 +980,27 @@ impl Kernel {
                 st.offset = new as u64;
                 Response::ReturnValue(new)
             }
+            Some(FdEntry::TmpfsFile { node, desc, .. }) => {
+                let (node, desc) = (node.clone(), desc.clone());
+                drop(fs);
+                let crate::tmpfs::TmpfsKind::File(content) = &node.kind else {
+                    return Response::ReturnErrno(errno::ESPIPE);
+                };
+                let size = content.lock().unwrap().len() as i64;
+                let mut offset_guard = desc.lock().unwrap();
+                let base = match whence as i32 {
+                    libc::SEEK_SET => 0,
+                    libc::SEEK_CUR => *offset_guard as i64,
+                    libc::SEEK_END => size,
+                    _ => return Response::ReturnErrno(errno::EINVAL),
+                };
+                let new = base.saturating_add(offset);
+                if new < 0 {
+                    return Response::ReturnErrno(errno::EINVAL);
+                }
+                *offset_guard = new as u64;
+                Response::ReturnValue(new)
+            }
             Some(FdEntry::Stdio { .. })
             | Some(FdEntry::Tty { .. })
             | Some(FdEntry::PipeRead { .. })
@@ -967,6 +1059,15 @@ impl Kernel {
                     drop(fs);
                     fake_stat(libc::S_IFREG, size)
                 }
+                Some(FdEntry::TmpfsFile { node, .. }) | Some(FdEntry::TmpfsDir { node, .. }) => {
+                    let bytes = crate::tmpfs::stat_of(node);
+                    drop(fs);
+                    bytes
+                }
+                Some(FdEntry::SynthDir { .. }) => {
+                    drop(fs);
+                    fake_stat(libc::S_IFDIR, 0)
+                }
                 Some(FdEntry::EventFd(_))
                 | Some(FdEntry::TimerFd(_))
                 | Some(FdEntry::SignalFd(_))
@@ -998,15 +1099,24 @@ impl Kernel {
         if flags & microvisor_abi::AT_EMPTY_PATH != 0 && path_str.is_empty() {
             return self.sys_fstat(t, dirfd, statbuf);
         }
-        let dirfd = dirfd as u32 as i32;
-        let resolved = match t.proc_.files.lock().unwrap().resolve_at(dirfd, &path_str) {
+        let nofollow = flags & microvisor_abi::AT_SYMLINK_NOFOLLOW != 0;
+        let resolved = match self.resolve_path_ex(t, dirfd, path, !nofollow) {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
-        if procfs::is_virtual(&resolved) {
-            return procfs::stat_path(t, &resolved, statbuf);
+        if let Some((kind, rel)) = self.synth_of(&resolved) {
+            return procfs::stat_path(t, kind, &rel, statbuf);
         }
-        let nofollow = flags & microvisor_abi::AT_SYMLINK_NOFOLLOW != 0;
+        if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
+            return match fs.lookup(&rel) {
+                Ok(Some(node)) => match child_mem::write(t.mem_pid(), statbuf, &crate::tmpfs::stat_of(&node)) {
+                    Ok(()) => Response::ReturnValue(0),
+                    Err(e) => Response::ReturnErrno(errno_of(&e)),
+                },
+                Ok(None) => Response::ReturnErrno(errno::ENOENT),
+                Err(e) => Response::ReturnErrno(e),
+            };
+        }
         let stat_bytes = match self.gofer.lock().unwrap().getattr_path(&resolved, nofollow) {
             Ok(s) => s,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
@@ -1041,48 +1151,11 @@ impl Kernel {
         let status = flags & (microvisor_abi::poll::O_NONBLOCK | microvisor_abi::poll::O_APPEND);
         let gofer_flags = flags & !(O_CLOEXEC | microvisor_abi::poll::O_NONBLOCK | microvisor_abi::poll::O_APPEND);
 
-        if procfs::is_virtual(&resolved) {
-            return procfs::open_path(self, t, &resolved, flags, statbuf_of(mode));
+        if let Some((kind, rel)) = self.synth_of(&resolved) {
+            return self.open_synth(t, kind, &rel, flags, gofer_flags);
         }
-
-        // The virtual device nodes: shells redirect background jobs from
-        // /dev/null and allocators read /dev/zero; no host node is needed.
-        if resolved == "dev/null" || resolved == "dev/zero" {
-            let entry = FdEntry::NullDev { zero: resolved == "dev/zero" };
-            let fd = t
-                .proc_
-                .files
-                .lock()
-                .unwrap()
-                .install_flags(entry, cloexec, status);
-            trace!("openat({resolved:?}) -> fd {fd} (virtual device)");
-            return Response::ReturnValue(i64::from(fd));
-        }
-
-        // /dev/tty: the session's controlling terminal. The supervisor opens
-        // the host /dev/tty (the sandbox shares the CLI's session, so it is
-        // the same terminal) and services the fd itself — the terminal half
-        // of the stdio identity exception (see FdEntry::Tty). When the CLI
-        // has no controlling terminal the host open fails ENXIO, which is
-        // exactly what a terminal-less native session gets.
-        if resolved == "dev/tty" {
-            let host_flags = (gofer_flags & (libc::O_ACCMODE as u32)) | libc::O_NOCTTY as u32;
-            // SAFETY: a plain open of the host /dev/tty; the returned fd is
-            // owned by the new fd-table entry.
-            let host_fd = unsafe {
-                libc::open(c"/dev/tty".as_ptr(), host_flags as i32)
-            };
-            if host_fd < 0 {
-                return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
-            }
-            let fd = t
-                .proc_
-                .files
-                .lock()
-                .unwrap()
-                .install_flags(FdEntry::Tty { host_fd }, cloexec, status);
-            trace!("openat(/dev/tty) -> fd {fd} (host fd {host_fd})");
-            return Response::ReturnValue(i64::from(fd));
+        if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
+            return crate::tmpfs::open(self, t, fs, &rel, flags, statbuf_of(mode));
         }
 
         // The umask applies to created files (O_CREAT/O_TMPFILE).
@@ -1115,14 +1188,113 @@ impl Kernel {
         Response::ReturnValue(i64::from(fd))
     }
 
+    /// Open a path that landed in a synthetic mount (Stage 8): directories
+    /// become enumerable `SynthDir`s; /proc and /sys files are generated
+    /// `MemFile`s; /dev nodes are the virtual devices.
+    fn open_synth(&self, t: &Task, kind: crate::fs::SynthKind, rel: &str, flags: u32, gofer_flags: u32) -> Response {
+        let cloexec = flags & O_CLOEXEC != 0;
+        let status = flags & (microvisor_abi::poll::O_NONBLOCK | microvisor_abi::poll::O_APPEND);
+        if procfs::is_dir(kind, rel) {
+            let fd = t
+                .proc_
+                .files
+                .lock()
+                .unwrap()
+                .install_flags(
+                    FdEntry::SynthDir { kind, rel: rel.to_string(), offset: std::sync::Arc::new(std::sync::Mutex::new(0)) },
+                    cloexec,
+                    status,
+                );
+            trace!("openat({kind:?}/{rel}) -> fd {fd} (synthetic dir)");
+            return Response::ReturnValue(i64::from(fd));
+        }
+        match kind {
+            crate::fs::SynthKind::Proc | crate::fs::SynthKind::Sys => {
+                procfs::open_path(self, t, kind, rel, flags, 0)
+            }
+            crate::fs::SynthKind::Dev => match rel {
+                // /dev/null and /dev/zero: virtual devices, no host node.
+                "null" | "zero" => {
+                    let entry = FdEntry::NullDev { zero: rel == "zero" };
+                    let fd = t
+                        .proc_
+                        .files
+                        .lock()
+                        .unwrap()
+                        .install_flags(entry, cloexec, status);
+                    trace!("openat(/dev/{rel}) -> fd {fd} (virtual device)");
+                    Response::ReturnValue(i64::from(fd))
+                }
+                // /dev/tty: the session's controlling terminal, opened on
+                // the host by the supervisor (see FdEntry::Tty). ENXIO when
+                // the CLI has no controlling terminal, like a native session.
+                "tty" => {
+                    let host_flags = (gofer_flags & (libc::O_ACCMODE as u32)) | libc::O_NOCTTY as u32;
+                    // SAFETY: a plain open of the host /dev/tty; the returned
+                    // fd is owned by the new fd-table entry.
+                    let host_fd = unsafe { libc::open(c"/dev/tty".as_ptr(), host_flags as i32) };
+                    if host_fd < 0 {
+                        return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+                    }
+                    let fd = t
+                        .proc_
+                        .files
+                        .lock()
+                        .unwrap()
+                        .install_flags(FdEntry::Tty { host_fd }, cloexec, status);
+                    trace!("openat(/dev/tty) -> fd {fd} (host fd {host_fd})");
+                    Response::ReturnValue(i64::from(fd))
+                }
+                _ => Response::ReturnErrno(errno::ENOENT),
+            },
+        }
+    }
+
     /// `getdents64(fd, dirp, count)` — `man 2 getdents64`.
     ///
     /// The Gofer returns raw host `linux_dirent64` records (already the
     /// child's ABI); the Sentry tracks the resume cookie (`d_off` of the
-    /// last record) per fd and copies the batch into the child.
+    /// last record) per fd and copies the batch into the child. Synthetic
+    /// directories (Stage 8) generate their records in-Sentry.
     fn sys_getdents64(&self, t: &Task, fd: u64, buf: u64, count: u64) -> Response {
         let fd = fd as u32 as i32;
         let fs = t.proc_.files.lock().unwrap();
+        if let Some(FdEntry::SynthDir { kind, rel, offset }) = fs.get(fd) {
+            let (kind, rel, offset) = (*kind, rel.clone(), offset.clone());
+            drop(fs);
+            let entries = match procfs::dir_entries(t, kind, &rel) {
+                Ok(e) => e,
+                Err(e) => return Response::ReturnErrno(e),
+            };
+            let mut cookie = offset.lock().unwrap();
+            let data = procfs::dirent_records(&entries, &mut cookie, count as usize);
+            drop(cookie);
+            if data.is_empty() {
+                return Response::ReturnValue(0); // end of directory
+            }
+            return match child_mem::write(t.mem_pid(), buf, &data) {
+                Ok(()) => Response::ReturnValue(data.len() as i64),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            };
+        }
+        if let Some(FdEntry::TmpfsDir { node, desc, .. }) = fs.get(fd) {
+            let (node, desc) = (node.clone(), desc.clone());
+            drop(fs);
+            let entries = match crate::tmpfs::readdir_node(&node) {
+                Ok(e) => e,
+                Err(e) => return Response::ReturnErrno(e),
+            };
+            let mut cookie = desc.lock().unwrap();
+            let data = procfs::dirent_records(&entries, &mut cookie, count as usize);
+            drop(cookie);
+            if data.is_empty() {
+                return Response::ReturnValue(0);
+            }
+            return match child_mem::write(t.mem_pid(), buf, &data) {
+                Ok(()) => Response::ReturnValue(data.len() as i64),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            };
+        }
         let file = match fs.get(fd) {
             Some(FdEntry::Dir { file, .. }) => file,
             Some(_) => return Response::ReturnErrno(errno::ENOTDIR),
@@ -1162,12 +1334,28 @@ impl Kernel {
 
     /// `readlinkat(dirfd, path, buf, bufsiz)` — `man 2 readlinkat`.
     fn sys_readlinkat(&self, t: &Task, dirfd: u64, path: u64, buf: u64, bufsiz: u64) -> Response {
-        let resolved = match self.resolve_path(t, dirfd, path) {
+        // No final follow: the caller wants the link itself.
+        let resolved = match self.resolve_path_ex(t, dirfd, path, false) {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
-        if procfs::is_virtual(&resolved) {
-            return procfs::readlink_path(t, &resolved, buf, bufsiz);
+        if let Some((kind, rel)) = self.synth_of(&resolved) {
+            return procfs::readlink_path(t, kind, &rel, buf, bufsiz);
+        }
+        if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
+            let target = match fs.lookup(&rel) {
+                Ok(Some(node)) => match &node.kind {
+                    crate::tmpfs::TmpfsKind::Symlink(target) => target.clone(),
+                    _ => return Response::ReturnErrno(errno::EINVAL),
+                },
+                Ok(None) => return Response::ReturnErrno(errno::ENOENT),
+                Err(e) => return Response::ReturnErrno(e),
+            };
+            let n = target.len().min(bufsiz as usize);
+            return match child_mem::write(t.mem_pid(), buf, &target.as_bytes()[..n]) {
+                Ok(()) => Response::ReturnValue(n as i64),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            };
         }
         let target = match self.gofer.lock().unwrap().readlink(&resolved) {
             Ok(t) => t,
@@ -1206,6 +1394,12 @@ impl Kernel {
             return Response::ReturnErrno(errno::EEXIST);
         }
         let mode = statbuf_of(mode) & !*t.proc_.umask.lock().unwrap();
+        if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
+            return match fs.mkdir(&rel, mode) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(e),
+            };
+        }
         match self.gofer.lock().unwrap().mkdir(&resolved, mode) {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -1215,10 +1409,17 @@ impl Kernel {
     /// `unlinkat(dirfd, path, flags)` — `man 2 unlinkat` (also `rmdir` via
     /// `AT_REMOVEDIR`).
     fn sys_unlinkat(&self, t: &Task, dirfd: u64, path: u64, flags: u64) -> Response {
-        let resolved = match self.resolve_path(t, dirfd, path) {
+        // No final follow: unlink removes the link, not its target.
+        let resolved = match self.resolve_path_ex(t, dirfd, path, false) {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
+        if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
+            return match fs.unlink(&rel, flags & 0x200 != 0) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(e),
+            };
+        }
         match self
             .gofer
             .lock()

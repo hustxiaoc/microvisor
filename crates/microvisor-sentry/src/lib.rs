@@ -45,6 +45,8 @@ pub mod sock;
 pub mod supervisor;
 pub mod task;
 pub mod time;
+pub mod tmpfs;
+pub mod vfs;
 
 /// Trace logging, enabled when `RUST_LOG` contains `trace` or `debug`
 /// (matching the README's `RUST_LOG=microvisor=trace` invocation). Kept

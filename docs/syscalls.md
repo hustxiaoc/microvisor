@@ -14,6 +14,16 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 8 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `mount` | 165 | 🟡 | tmpfs only (Sentry-side instance); the mount point must be an existing directory; other types `ENODEV`. |
+| `umount2` | 166 | 🟡 | Detaches a tmpfs mount; `EBUSY` while any fd references the instance; built-ins `EINVAL`. |
+| path resolution | (all path syscalls) | ✅ | Component-wise VFS walk: per-mount symlink expansion (ELOOP at 40), `..` against the resolved directory, follow-final flag honored. |
+| `/proc`, `/sys`, `/dev` | via `openat`/`getdents64` | ✅ | Enumerable synthetic directories (`SynthDir`); `/proc/self` aliases the caller's pid; `/proc/*/exe` is a real symlink. |
+| tmpfs files/dirs | via `openat` et al. | ✅ | Sentry-side inode tree: shared content per inode, per-description offsets, hard links as node clones, rename/symlink/link/truncate inside the instance; `EXDEV` across instances. |
+
 ## Stage 7 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -151,11 +161,9 @@ Legend:
   fds; identity reads/writes CONTINUE, and dup'd stdio fds are serviced by
   the supervisor on the stored host fd. A future stage should route stdio
   through explicit entries.
-- **Virtual normalization precedes symlink expansion**: `open("link/..")`
-  resolves `..` against the link's location, not its target (stock Linux
-  does the opposite). Confinement is unaffected (the Gofer's
-  `RESOLVE_IN_ROOT` is the enforcement layer); full component-wise walking
-  arrives with the real VFS.
+- **Virtual normalization precedes symlink expansion**: RESOLVED in Stage 8 —
+  the VFS walks components and expands symlinks before `..` applies
+  (`open("link/..")` now matches Linux).
 - **The Gofer process is not itself sandboxed** (no chroot/namespaces —
   unprivileged Microvisor can't). Its attack surface is one file; gVisor
   strips its gofer's mount namespace via the privileged `runsc`. See

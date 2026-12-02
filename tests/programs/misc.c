@@ -174,9 +174,18 @@ int main(void) {
         if (buf[i] != 0) return 66;
     close(dz);
 
-    // 15. by-design refusals.
-    if (mount("none", "/tmp", "tmpfs", 0, NULL) != -1 || errno != EPERM) return 67;
-    if (unshare(CLONE_NEWNS) != -1 || errno != ENOSYS) return 68;
+    // 15. tmpfs is virtualized (Stage 8): mount, write, EBUSY while a file
+    // is open, umount after close; other fs types are ENODEV; unshare stays
+    // ENOSYS by design.
+    mkdir("/tmp", 0777);
+    if (mount("none", "/tmp", "tmpfs", 0, NULL) != 0) return 67;
+    int tf = open("/tmp/stage8", O_CREAT | O_WRONLY, 0644);
+    if (tf < 0 || write(tf, "x", 1) != 1) return 68;
+    if (umount2("/tmp", 0) != -1 || errno != EBUSY) return 69; // open fd
+    close(tf);
+    if (umount2("/tmp", 0) != 0) return 70; // closed: detaches
+    if (mount("none", "/tmp", "proc", 0, NULL) != -1 || errno != ENODEV) return 71;
+    if (unshare(CLONE_NEWNS) != -1 || errno != ENOSYS) return 72;
 
     puts("misc ok");
     return 0;

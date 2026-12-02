@@ -312,6 +312,49 @@ pub enum FdEntry {
         /// The supervisor-side fd for the host `/dev/tty`.
         host_fd: i32,
     },
+    /// A synthetic directory (Stage 8): /proc, /proc/<pid>, /sys,
+    /// /sys/kernel, or /dev. `getdents64` enumerates the generated entries;
+    /// `read` is EISDIR; stat reports a directory.
+    SynthDir {
+        /// Which synthetic filesystem.
+        kind: SynthKind,
+        /// Mount-relative path ("" = the mount root).
+        rel: String,
+        /// `getdents64` resume cookie (index of the next entry); shared by
+        /// dup/fork copies via the `Arc`.
+        offset: Arc<Mutex<u64>>,
+    },
+    /// A regular file in a tmpfs instance (Stage 8). The node `Arc` is the
+    /// inode (content shared by every opener); `desc` is the per-open-
+    /// description offset (dup/fork share it, matching Linux).
+    TmpfsFile {
+        /// Owning instance id (for the umount EBUSY check).
+        fs_id: u64,
+        /// The inode.
+        node: Arc<crate::tmpfs::TmpfsNode>,
+        /// Per-open-description file offset.
+        desc: Arc<Mutex<u64>>,
+    },
+    /// A directory in a tmpfs instance (Stage 8).
+    TmpfsDir {
+        /// Owning instance id (for the umount EBUSY check).
+        fs_id: u64,
+        /// The directory inode.
+        node: Arc<crate::tmpfs::TmpfsNode>,
+        /// `getdents64` resume cookie, shared per open description.
+        desc: Arc<Mutex<u64>>,
+    },
+}
+
+/// The synthetic filesystems behind the VFS's Proc/Sys/Dev mounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynthKind {
+    /// procfs.
+    Proc,
+    /// sysfs.
+    Sys,
+    /// The device filesystem.
+    Dev,
 }
 
 /// One slot of the fd table: the entry plus the descriptor-level flags

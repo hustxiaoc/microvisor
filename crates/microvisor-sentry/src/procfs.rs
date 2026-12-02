@@ -22,22 +22,19 @@ use std::sync::{Arc, Mutex};
 use microvisor_abi::errno;
 
 use crate::child_mem;
-use crate::fs::{FdEntry, MemFileState};
+use crate::fs::{FdEntry, MemFileState, SynthKind};
 use crate::handlers::{errno_of, Kernel};
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
 
-/// Whether a root-relative path is a synthetic /proc or /sys file (or dir).
-pub fn is_virtual(resolved: &str) -> bool {
-    resolved == "proc" || resolved.starts_with("proc/") || resolved == "sys" || resolved.starts_with("sys/")
-}
-
-/// `openat` on a synthetic path: generate the content and install a MemFile.
+/// `openat` on a synthetic FILE: generate the content and install a MemFile.
+/// (Directories are installed as `FdEntry::SynthDir` by the caller.)
 pub fn open_path(
     k: &Kernel,
     t: &Task,
-    resolved: &str,
+    kind: SynthKind,
+    rel: &str,
     flags: u32,
     _mode: u32,
 ) -> Response {
@@ -45,10 +42,10 @@ pub fn open_path(
     // Writes to /proc are refused (EACCES); O_TRUNC is a no-op on stubs.
     let accmode = flags & 0o3;
     if accmode != libc::O_RDONLY as u32 && accmode != (libc::O_PATH as u32) {
-        trace!("open({resolved}): /proc,/sys stubs are read-only -> EACCES");
+        trace!("open({kind:?}/{rel}): /proc,/sys stubs are read-only -> EACCES");
         return Response::ReturnErrno(errno::EACCES);
     }
-    let content = match generate(t, resolved) {
+    let content = match generate(t, kind, rel) {
         Ok(c) => c,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -61,32 +58,36 @@ pub fn open_path(
     Response::ReturnValue(i64::from(fd))
 }
 
-/// `newfstatat` on a synthetic path: fabricate a regular-file stat.
-pub fn stat_path(t: &Task, resolved: &str, statbuf: u64) -> Response {
-    // The bare mount points are directories (their enumeration is the
-    // documented-unsupported part; stat must still succeed so `ls /` works).
-    if resolved == "proc" || resolved == "sys" {
-        // SAFETY: zeroed stat is a valid value to fill fields of.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        st.st_mode = libc::S_IFDIR as libc::mode_t | 0o555;
-        st.st_nlink = 2;
-        let bytes = unsafe {
-            std::slice::from_raw_parts(&st as *const libc::stat as *const u8, size_of::<libc::stat>())
-        };
-        return match child_mem::write(t.mem_pid(), statbuf, bytes) {
-            Ok(()) => Response::ReturnValue(0),
-            Err(e) => Response::ReturnErrno(errno_of(&e)),
-        };
-    }
-    let content = match generate(t, resolved) {
-        Ok(c) => c,
-        Err(e) => return Response::ReturnErrno(e),
-    };
+/// `newfstatat` on a synthetic path: a directory stat for directories, a
+/// regular-file stat for files, a char-device stat for /dev nodes.
+pub fn stat_path(t: &Task, kind: SynthKind, rel: &str, statbuf: u64) -> Response {
     // SAFETY: zeroed stat is a valid value to fill fields of.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    st.st_mode = libc::S_IFREG as libc::mode_t | 0o444;
-    st.st_size = content.len() as i64;
-    st.st_nlink = 1;
+    if is_dir(kind, rel) {
+        st.st_mode = libc::S_IFDIR as libc::mode_t | 0o555;
+        st.st_nlink = 2;
+    } else if kind == SynthKind::Proc && rel.ends_with("/exe") {
+        // /proc/*/exe is a symlink; lstat reports the link itself (stat
+        // follows it earlier, in the VFS resolver).
+        st.st_mode = libc::S_IFLNK as libc::mode_t | 0o777;
+        st.st_nlink = 1;
+        st.st_size = t.proc_.exe.lock().unwrap().len() as i64;
+    } else if kind == SynthKind::Dev {
+        // /dev/null, /dev/zero, /dev/tty are character devices.
+        if !matches!(rel, "null" | "zero" | "tty") {
+            return Response::ReturnErrno(errno::ENOENT);
+        }
+        st.st_mode = libc::S_IFCHR as libc::mode_t | 0o666;
+        st.st_nlink = 1;
+    } else {
+        let content = match generate(t, kind, rel) {
+            Ok(c) => c,
+            Err(e) => return Response::ReturnErrno(e),
+        };
+        st.st_mode = libc::S_IFREG as libc::mode_t | 0o444;
+        st.st_size = content.len() as i64;
+        st.st_nlink = 1;
+    }
     let bytes = unsafe {
         std::slice::from_raw_parts(&st as *const libc::stat as *const u8, size_of::<libc::stat>())
     };
@@ -97,8 +98,10 @@ pub fn stat_path(t: &Task, resolved: &str, statbuf: u64) -> Response {
 }
 
 /// `readlinkat` on a synthetic path (only `/proc/*/exe` is a link).
-pub fn readlink_path(t: &Task, resolved: &str, buf: u64, bufsiz: u64) -> Response {
-    if let Some(target) = exe_link_target(t, resolved) {
+pub fn readlink_path(t: &Task, kind: SynthKind, rel: &str, buf: u64, bufsiz: u64) -> Response {
+    if kind == SynthKind::Proc
+        && let Some(target) = exe_link_target(t, rel)
+    {
         let n = target.len().min(bufsiz as usize);
         return match child_mem::write(t.mem_pid(), buf, &target.as_bytes()[..n]) {
             Ok(()) => Response::ReturnValue(n as i64),
@@ -108,11 +111,10 @@ pub fn readlink_path(t: &Task, resolved: &str, buf: u64, bufsiz: u64) -> Respons
     Response::ReturnErrno(errno::EINVAL)
 }
 
-/// If `resolved` is `/proc/<x>/exe` (self or a sandbox pid), the target is
-/// the task's virtual executable path.
-fn exe_link_target(t: &Task, resolved: &str) -> Option<String> {
-    let rest = resolved.strip_prefix("proc/")?;
-    let name = rest.strip_suffix("/exe")?;
+/// If `rel` is `<x>/exe` (self or a sandbox pid), the target is the task's
+/// virtual executable path.
+fn exe_link_target(t: &Task, rel: &str) -> Option<String> {
+    let name = rel.strip_suffix("/exe")?;
     if name == "self" {
         let exe = t.proc_.exe.lock().unwrap().clone();
         return (!exe.is_empty()).then_some(format!("/{exe}"));
@@ -123,23 +125,16 @@ fn exe_link_target(t: &Task, resolved: &str) -> Option<String> {
 
 /// Generate the content of a synthetic file. `Err` carries the errno
 /// (ENOENT for unsupported names — mirroring a kernel without that entry).
-fn generate(t: &Task, resolved: &str) -> Result<Vec<u8>, i32> {
-    // /proc/self → the requesting task; /proc/<pid> → that sandbox task (we
-    // only know our own — anything else is ESRCH-ish ENOENT).
-    let (is_sys, body) = if let Some(b) = resolved.strip_prefix("sys/") {
-        (true, b)
-    } else if let Some(b) = resolved.strip_prefix("proc/") {
-        (false, b)
-    } else {
+fn generate(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<u8>, i32> {
+    if kind == SynthKind::Sys {
+        return sys_generate(rel);
+    }
+    if kind != SynthKind::Proc {
         return Err(errno::ENOENT);
-    };
-
-    if is_sys {
-        return sys_generate(body);
     }
 
     // Machine-wide entries report the toy sandbox model, not host details.
-    match body {
+    match rel {
         "meminfo" => return Ok(format!(
             "MemTotal:       {} kB\n",
             t.proc_.mem.lock().unwrap().brk.arena().len / 1024
@@ -149,14 +144,10 @@ fn generate(t: &Task, resolved: &str) -> Result<Vec<u8>, i32> {
         _ => {}
     }
 
-    // Split "/proc/<who>/<what>".
-    let (who, what) = match body.split_once('/') {
+    // Split "<who>/<what>".
+    let (who, what) = match rel.split_once('/') {
         Some((w, rest)) => (w, rest),
-        None => {
-            // Directory opens (opendir("/proc")) are not supported: the
-            // stub set is file-oriented; ls /proc is beyond the milestone.
-            return Err(errno::EISDIR);
-        }
+        None => return Err(errno::ENOENT),
     };
     if who != "self" {
         let pid: i32 = who.parse().map_err(|_| errno::ENOENT)?;
@@ -256,4 +247,127 @@ fn host_pgid(tid: i32) -> Option<i32> {
     let _state = fields.next()?;
     let _ppid = fields.next()?;
     fields.next()?.parse().ok()
+}
+
+// ---------------------------------------------------------------------------
+// Stage 8: enumerable synthetic directories
+// ---------------------------------------------------------------------------
+
+/// The kind of one directory entry, for `d_type` in getdents64 records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Dir,
+    /// A symlink.
+    Link,
+    /// A character device.
+    Chr,
+}
+
+impl EntryKind {
+    /// The `d_type` byte (`linux_dirent64.d_type`, DT_* from dirent.h).
+    pub fn d_type(self) -> u8 {
+        match self {
+            EntryKind::File => 8,  // DT_REG
+            EntryKind::Dir => 4,   // DT_DIR
+            EntryKind::Link => 10, // DT_LNK
+            EntryKind::Chr => 2,   // DT_CHR
+        }
+    }
+}
+
+/// Serialize directory entries as `linux_dirent64` records starting at the
+/// resume cookie `*offset` (the index of the next entry), updating it past
+/// the last emitted record. Records: d_ino u64, d_off i64, d_reclen u16,
+/// d_type u8, d_name NUL-padded to an 8-byte boundary.
+pub fn dirent_records(
+    entries: &[(String, EntryKind)],
+    offset: &mut u64,
+    _count: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut idx = *offset as usize;
+    while idx < entries.len() {
+        let (name, kind) = &entries[idx];
+        let reclen = (19 + name.len() + 1 + 7) & !7;
+        let mut rec = vec![0u8; reclen];
+        // d_ino: a stable fake (index + 1); d_off: the next cookie.
+        rec[0..8].copy_from_slice(&((idx + 1) as u64).to_le_bytes());
+        rec[8..16].copy_from_slice(&((idx + 2) as i64).to_le_bytes());
+        rec[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        rec[18] = kind.d_type();
+        rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
+        out.extend_from_slice(&rec);
+        idx += 1;
+    }
+    *offset = idx as u64;
+    out
+}
+
+/// Is the mount-relative path a synthetic DIRECTORY in this filesystem?
+pub fn is_dir(kind: SynthKind, rel: &str) -> bool {
+    match kind {
+        SynthKind::Proc => {
+            rel.is_empty() || rel == "self" || rel.parse::<i32>().is_ok()
+        }
+        SynthKind::Sys => rel.is_empty() || rel == "kernel",
+        SynthKind::Dev => rel.is_empty(),
+    }
+}
+
+/// The entries of one synthetic directory (for `getdents64`). `self` in
+/// /proc aliases the calling task's pid directory, like Linux.
+///
+/// # Errors
+/// `ENOENT` for paths that are not directories (or do not exist).
+pub fn dir_entries(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<(String, EntryKind)>, i32> {
+    match kind {
+        SynthKind::Proc => {
+            if rel.is_empty() {
+                return Ok(vec![
+                    ("cpuinfo".into(), EntryKind::File),
+                    ("meminfo".into(), EntryKind::File),
+                    ("mounts".into(), EntryKind::File),
+                    ("self".into(), EntryKind::Dir),
+                    (t.real_tgid.to_string(), EntryKind::Dir),
+                ]);
+            }
+            let who = if rel == "self" { t.real_tgid.to_string() } else { rel.to_string() };
+            if who.parse::<i32>().map_err(|_| errno::ENOENT)? != t.real_tgid {
+                return Err(errno::ENOENT); // other host processes are invisible
+            }
+            Ok(vec![
+                ("status".into(), EntryKind::File),
+                ("stat".into(), EntryKind::File),
+                ("cmdline".into(), EntryKind::File),
+                ("exe".into(), EntryKind::Link),
+            ])
+        }
+        SynthKind::Sys => {
+            if rel.is_empty() {
+                return Ok(vec![("kernel".into(), EntryKind::Dir)]);
+            }
+            if rel == "kernel" {
+                return Ok(vec![
+                    ("ostype".into(), EntryKind::File),
+                    ("osrelease".into(), EntryKind::File),
+                    ("version".into(), EntryKind::File),
+                    ("hostname".into(), EntryKind::File),
+                ]);
+            }
+            Err(errno::ENOENT)
+        }
+        SynthKind::Dev => {
+            if rel.is_empty() {
+                return Ok(vec![
+                    ("null".into(), EntryKind::Chr),
+                    ("zero".into(), EntryKind::Chr),
+                    ("tty".into(), EntryKind::Chr),
+                ]);
+            }
+            Err(errno::ENOENT)
+        }
+    }
 }

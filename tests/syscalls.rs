@@ -879,7 +879,7 @@ fn busybox_root(bb: &Path) -> PathBuf {
     for applet in [
         "sh", "cat", "echo", "ls", "mkdir", "rm", "rmdir", "ln", "mv", "chmod", "uname", "pwd",
         "true", "false", "sleep", "kill", "test", "wc", "tr", "head", "sync", "date", "cp",
-        "touch", "jobs", "wait", "grep", "cut", "seq", "printf", "nc",
+        "touch", "jobs", "wait", "grep", "cut", "seq", "printf", "nc", "mount", "umount",
     ] {
         std::os::unix::fs::symlink("busybox", bin.join(applet)).unwrap();
     }
@@ -992,12 +992,77 @@ fn stage7_threads_share_virtual_state() {
     assert!(out.contains("threads ok"), "unexpected stdout: {out}");
 }
 
+/// Stage 8: component-wise VFS resolution matches native Linux — `link/..`
+/// resolves against the link's target, symlink chains work, self-loops are
+/// ELOOP. The fixture runs natively (cwd = tree) and in the sandbox
+/// (--root = tree); outputs must match.
+#[test]
+fn stage8_vfs_symlink_semantics() {
+    let Some(bin) = build_fixture("vfs") else { return };
+    let root = std::env::temp_dir().join(format!("mv-vfs-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("dir/sub")).unwrap();
+    std::fs::create_dir_all(root.join("other")).unwrap();
+    std::fs::write(root.join("dir/marker"), "in-dir\n").unwrap();
+    std::fs::write(root.join("file"), "chained\n").unwrap();
+    std::fs::write(root.join("other/marker2"), "other\n").unwrap();
+    std::os::unix::fs::symlink("dir/sub", root.join("link")).unwrap();
+    std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+    std::os::unix::fs::symlink("c", root.join("b")).unwrap();
+    std::os::unix::fs::symlink("file", root.join("c")).unwrap();
+    std::os::unix::fs::symlink("selfloop", root.join("selfloop")).unwrap();
+    std::os::unix::fs::symlink("../other", root.join("dir/link2")).unwrap();
+
+    let native = Command::new(&bin)
+        .current_dir(&root)
+        .output()
+        .expect("run vfs fixture natively");
+    let native_out = String::from_utf8_lossy(&native.stdout).into_owned();
+
+    let bin = stage_in_root(&root, &bin);
+    let (out, err, code) = run_mv(&bin, Some(&root), &[]);
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(code, 0, "vfs fixture failed: {err}");
+    assert_eq!(out, native_out, "sandbox vs native resolution differ");
+    assert!(out.contains("vfs ok"), "unexpected stdout: {out}");
+}
+
+/// Stage 8 milestone: a Sentry-side tmpfs mounted by busybox — mount, write,
+/// read, enumerate, unmount — plus enumerable /proc and /dev.
+#[test]
+fn stage8_busybox_tmpfs_and_enumerable_synth() {
+    let Some(bb) = busybox() else {
+        eprintln!("MICROVISOR_BUSYBOX not set; skipping stage8 busybox test");
+        return;
+    };
+    let root = busybox_root(&bb);
+    let script = r#"
+set -e
+mkdir -p /mnt
+mount -t tmpfs none /mnt
+echo hello > /mnt/f
+[ "$(cat /mnt/f)" = "hello" ]
+mkdir /mnt/sub
+ln -s f /mnt/l
+[ "$(cat /mnt/l)" = "hello" ]
+ls /mnt | grep -q f
+ls /mnt | grep -q sub
+umount /mnt
+! test -f /mnt/f
+ls /proc | grep -q cpuinfo
+ls /dev | grep -q null
+echo STAGE8-OK
+"#;
+    let (out, err, code) = run_mv_path(Path::new("/bin/busybox"), &root, &["sh", "-c", script]);
+    assert_eq!(code, 0, "stage8 busybox failed; stderr:\n{err}\nstdout:\n{out}");
+    assert!(out.contains("STAGE8-OK"), "script did not complete: {out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// Stage 7 stretch: Python 3.11's `threading` module under full supervision
 /// (dynamic loading from Stage 6 + threads from Stage 7). Skips without a
 /// host python3.
 #[test]
-fn stage7_python_threading() {
-    let python = ["/usr/bin/python3.11", "/usr/bin/python3"]
+fn stage7_python_threading() {    let python = ["/usr/bin/python3.11", "/usr/bin/python3"]
         .iter()
         .find(|p| Path::new(p).exists());
     let Some(python) = python else {

@@ -59,11 +59,21 @@ pub fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64, flag
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let resolved = match k.resolve_path_pub(t, dirfd, path) {
+    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0) {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
     // umask does NOT apply to chmod (man 2 chmod); the mode is taken as-is.
+    if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
+        return match fs.lookup(&rel) {
+            Ok(Some(node)) => {
+                node.mode.store(mode as u32, std::sync::atomic::Ordering::Relaxed);
+                Response::ReturnValue(0)
+            }
+            Ok(None) => Response::ReturnErrno(errno::ENOENT),
+            Err(e) => Response::ReturnErrno(e),
+        };
+    }
     let attrs = crate::p9client::PathSetattr {
         nofollow: flags & AT_SYMLINK_NOFOLLOW != 0,
         mask: SETATTR_MODE,
@@ -114,12 +124,27 @@ pub fn sys_fchownat(
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let resolved = match k.resolve_path_pub(t, dirfd, path) {
+    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0) {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
     let (uid, gid) = (uid as u32, gid as u32);
     let mask = if uid as i32 != -1 { SETATTR_UID } else { 0 } | if gid as i32 != -1 { SETATTR_GID } else { 0 };
+    if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
+        return match fs.lookup(&rel) {
+            Ok(Some(node)) => {
+                if mask & SETATTR_UID != 0 {
+                    node.uid.store(uid, std::sync::atomic::Ordering::Relaxed);
+                }
+                if mask & SETATTR_GID != 0 {
+                    node.gid.store(gid, std::sync::atomic::Ordering::Relaxed);
+                }
+                Response::ReturnValue(0)
+            }
+            Ok(None) => Response::ReturnErrno(errno::ENOENT),
+            Err(e) => Response::ReturnErrno(e),
+        };
+    }
     if mask == 0 {
         // Both fields "unchanged": the call still validates the path.
         return match access_check(k, &resolved, flags) {
@@ -176,6 +201,19 @@ pub fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
+        return match fs.lookup(&rel) {
+            Ok(Some(node)) => {
+                let crate::tmpfs::TmpfsKind::File(content) = &node.kind else {
+                    return Response::ReturnErrno(errno::EISDIR);
+                };
+                content.lock().unwrap().resize(len as usize, 0);
+                Response::ReturnValue(0)
+            }
+            Ok(None) => Response::ReturnErrno(errno::ENOENT),
+            Err(e) => Response::ReturnErrno(e),
+        };
+    }
     let attrs = crate::p9client::PathSetattr {
         mask: SETATTR_SIZE,
         size: len,
@@ -245,14 +283,25 @@ pub fn sys_renameat2(
     if flags as u32 & !RENAME_ALLOWED != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let old = match k.resolve_path_pub(t, oldfd, old) {
+    // Neither path's final component is followed: rename moves the name
+    // itself (a symlink is renamed, not its target).
+    let old = match k.resolve_path_ex(t, oldfd, old, false) {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
-    let new = match k.resolve_path_pub(t, newfd, new) {
+    let new = match k.resolve_path_ex(t, newfd, new, false) {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    if let (Some((ofs, orel)), Some((nfs, nrel))) = (k.tmpfs_of(&old), k.tmpfs_of(&new)) {
+        if !std::sync::Arc::ptr_eq(&ofs, &nfs) {
+            return Response::ReturnErrno(errno::EXDEV); // cross-filesystem rename
+        }
+        return match ofs.rename(&orel, &nrel) {
+            Ok(()) => Response::ReturnValue(0),
+            Err(e) => Response::ReturnErrno(e),
+        };
+    }
     match k.gofer.lock().unwrap().rename(&old, &new, flags as u32) {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -267,10 +316,16 @@ pub fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: u64) -
         Ok(s) => s,
         Err(e) => return Response::ReturnErrno(errno_of(&e)),
     };
-    let resolved = match k.resolve_path_pub(t, dirfd, path) {
+    let resolved = match k.resolve_path_ex(t, dirfd, path, false) {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
+        return match fs.symlink(&target, &rel) {
+            Ok(()) => Response::ReturnValue(0),
+            Err(e) => Response::ReturnErrno(e),
+        };
+    }
     match k.gofer.lock().unwrap().symlink(&target, &resolved) {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -285,14 +340,25 @@ pub fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u
     if flags != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let old = match k.resolve_path_pub(t, oldfd, old) {
+    // linkat's default: the existing path's final symlink is not
+    // dereferenced; the new name is not followed either.
+    let old = match k.resolve_path_ex(t, oldfd, old, false) {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
-    let new = match k.resolve_path_pub(t, newfd, new) {
+    let new = match k.resolve_path_ex(t, newfd, new, false) {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    if let (Some((ofs, orel)), Some((nfs, nrel))) = (k.tmpfs_of(&old), k.tmpfs_of(&new)) {
+        if !std::sync::Arc::ptr_eq(&ofs, &nfs) {
+            return Response::ReturnErrno(errno::EXDEV);
+        }
+        return match ofs.link(&orel, &nrel) {
+            Ok(()) => Response::ReturnValue(0),
+            Err(e) => Response::ReturnErrno(e),
+        };
+    }
     match k.gofer.lock().unwrap().link(&old, &new) {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -302,6 +368,105 @@ pub fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u
 // ---------------------------------------------------------------------------
 // fsync family
 // ---------------------------------------------------------------------------
+
+/// `mount(source, target, fstype, flags, data)` — Stage 8: tmpfs only.
+///
+/// The target must be an existing directory; the new instance is an empty
+/// Sentry-side tmpfs (the previous contents of the mount point are hidden,
+/// like Linux). Other filesystem types are `ENODEV` (gVisor virtualizes
+/// more; we document the subset).
+pub fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> Response {
+    let fstype = match child_mem::read_cstr(t.mem_pid(), fstype, 64) {
+        Ok(s) => s,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    if fstype != "tmpfs" {
+        trace!("mount fstype={fstype:?} -> ENODEV (only tmpfs is virtualized)");
+        return Response::ReturnErrno(errno::ENODEV);
+    }
+    let resolved = match k.resolve_path_ex(t, microvisor_abi::AT_FDCWD as u64, target, true) {
+        Ok(r) => r,
+        Err(e) => return Response::ReturnErrno(e),
+    };
+    // The mount point must be an existing directory in whatever mount
+    // currently owns it.
+    let is_dir = if let Some((kind, rel)) = k.synth_of(&resolved) {
+        crate::procfs::is_dir(kind, &rel)
+    } else if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
+        matches!(fs.lookup(&rel), Ok(Some(n)) if matches!(n.kind, crate::tmpfs::TmpfsKind::Dir(_)))
+    } else {
+        match k.gofer.lock().unwrap().getattr_path(&resolved, false) {
+            Ok(stat) => {
+                stat.get(24..28)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
+                    .unwrap_or(false)
+            }
+            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        }
+    };
+    if !is_dir {
+        return Response::ReturnErrno(errno::ENOTDIR);
+    }
+    let fs = crate::tmpfs::Tmpfs::new();
+    match k
+        .vfs
+        .write()
+        .unwrap()
+        .mount(resolved.clone(), crate::vfs::MountKind::Tmpfs(fs))
+    {
+        Ok(()) => {
+            trace!("mount tmpfs at /{resolved}");
+            Response::ReturnValue(0)
+        }
+        Err(e) => Response::ReturnErrno(e),
+    }
+}
+
+/// `umount2(target, flags)` — Stage 8: detach a tmpfs mount. `EBUSY` while
+/// any fd references the instance (like Linux); built-in mounts are `EINVAL`.
+pub fn sys_umount2(k: &Kernel, t: &Task, target: u64, _flags: u64) -> Response {
+    let resolved = match k.resolve_path_ex(t, microvisor_abi::AT_FDCWD as u64, target, true) {
+        Ok(r) => r,
+        Err(e) => return Response::ReturnErrno(e),
+    };
+    let fs_id = {
+        let vfs = k.vfs.read().unwrap();
+        let (mi, rel) = vfs.locate(&resolved);
+        if !rel.is_empty() {
+            return Response::ReturnErrno(errno::EINVAL); // not a mount point
+        }
+        match vfs.kind(mi) {
+            crate::vfs::MountKind::Tmpfs(fs) => fs.id,
+            _ => return Response::ReturnErrno(errno::EINVAL),
+        }
+    };
+    // EBUSY while any fd in any sandbox task references this instance.
+    let busy = {
+        let tasks = k.tasks.lock().unwrap();
+        tasks.tids().iter().any(|tid| {
+            tasks.get(*tid).is_some_and(|task| {
+                let files = task.proc_.files.lock().unwrap();
+                files.table_values().any(|e| {
+                    matches!(
+                        e,
+                        FdEntry::TmpfsFile { fs_id: id, .. } | FdEntry::TmpfsDir { fs_id: id, .. }
+                            if *id == fs_id
+                    )
+                })
+            })
+        })
+    };
+    if busy {
+        return Response::ReturnErrno(errno::EBUSY);
+    }
+    match k.vfs.write().unwrap().umount(&resolved) {
+        Ok(_) => {
+            trace!("umount /{resolved}");
+            Response::ReturnValue(0)
+        }
+        Err(e) => Response::ReturnErrno(e),
+    }
+}
 
 /// `fsync(fd)` / `fdatasync(fd)` — fid-based; stdio/pre-jump CONTINUE.
 pub fn sys_fsync(k: &Kernel, t: &Task, fd: u64, datasync: bool) -> Response {
@@ -374,10 +539,24 @@ pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: 
     } else if empty_path {
         return Response::ReturnErrno(errno::ENOENT);
     } else {
-        let resolved = match k.resolve_path_pub(t, dirfd, path) {
+        let follow = flags as u32 & AT_SYMLINK_NOFOLLOW == 0;
+        let resolved = match k.resolve_path_ex(t, dirfd, path, follow) {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
+        if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
+            return match fs.lookup(&rel) {
+                Ok(Some(node)) => {
+                    let statx = statx_of_stat(&crate::tmpfs::stat_of(&node));
+                    match child_mem::write(t.mem_pid(), out, &statx) {
+                        Ok(()) => Response::ReturnValue(0),
+                        Err(e) => Response::ReturnErrno(errno_of(&e)),
+                    }
+                }
+                Ok(None) => Response::ReturnErrno(errno::ENOENT),
+                Err(e) => Response::ReturnErrno(e),
+            };
+        }
         match k
             .gofer
             .lock()
@@ -472,6 +651,12 @@ fn stat_fd(k: &Kernel, t: &Task, fd: i32) -> Result<Vec<u8>, FdErr> {
         | Some(FdEntry::EpollFd(_)) => Ok(crate::handlers::fake_stat(libc::S_IFIFO, 0)),
         // /dev/null and /dev/zero are character devices.
         Some(FdEntry::NullDev { .. }) => Ok(crate::handlers::fake_stat(libc::S_IFCHR, 0)),
+        // Synthetic directories stat as directories.
+        Some(FdEntry::SynthDir { .. }) => Ok(crate::handlers::fake_stat(libc::S_IFDIR, 0)),
+        // tmpfs nodes stat from the inode.
+        Some(FdEntry::TmpfsFile { node, .. }) | Some(FdEntry::TmpfsDir { node, .. }) => {
+            Ok(crate::tmpfs::stat_of(node))
+        }
         None => Err(FdErr::Errno(errno::EBADF)),
     }
 }

@@ -76,6 +76,21 @@ pub fn fd_readiness(files: &FdTable, net: &mut Option<NetStack>, fd: i32, events
                 revents |= POLLOUT;
             }
         }
+        Some(FdEntry::SynthDir { .. }) => {
+            // Synthetic directories are always readable.
+            if want_in {
+                revents |= POLLIN;
+            }
+        }
+        Some(FdEntry::TmpfsFile { .. }) | Some(FdEntry::TmpfsDir { .. }) => {
+            // tmpfs files and directories are always ready.
+            if want_in {
+                revents |= POLLIN;
+            }
+            if want_out {
+                revents |= POLLOUT;
+            }
+        }
         Some(FdEntry::NullDev { .. }) => {
             // /dev/null and /dev/zero never block in either direction.
             if want_in {
