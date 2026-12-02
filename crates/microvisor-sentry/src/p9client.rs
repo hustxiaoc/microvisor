@@ -319,6 +319,32 @@ impl P9Client {
         }
     }
 
+    /// Read a whole root-relative file through the Gofer (positioned reads
+    /// in 1 MiB chunks, clunk on the way out). `max` bounds the allocation —
+    /// a hostile or mistaken path must not make the Sentry read unbounded
+    /// memory. Used by exec (the new image) and by the supervisor's
+    /// container-style program loading (the initial binary and its
+    /// interpreter resolve inside the root, never on the host).
+    pub fn read_whole_file(&mut self, path: &str, max: u64) -> io::Result<Vec<u8>> {
+        let (fid, _qid) = self.lopen(path, libc::O_RDONLY as u32, 0)?;
+        let mut out = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let chunk = self.read(fid, offset, 1024 * 1024)?;
+            if chunk.is_empty() {
+                break;
+            }
+            offset += chunk.len() as u64;
+            out.extend_from_slice(&chunk);
+            if out.len() as u64 > max {
+                let _ = self.clunk(fid);
+                return Err(io::Error::other(format!("file {path:?} too large")));
+            }
+        }
+        let _ = self.clunk(fid);
+        Ok(out)
+    }
+
     /// Close the socket explicitly (used at sandbox shutdown so the Gofer
     /// sees EOF and exits; Drop would do it, but shutdown wants ordering).
     pub fn close(&mut self) {

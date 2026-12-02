@@ -267,12 +267,16 @@ cargo build --release
 # (build one: cc -static -O2 -o hello tests/programs/hello.c)
 cargo run --release -p microvisor-cli -- run ./hello
 
+# With a container root, the binary path resolves INSIDE --root (like runsc):
+# absolute symlinks stay confined, and PT_INTERP is loaded from the rootfs.
+cargo run --release -p microvisor-cli -- run --root /path/to/rootfs /bin/sh
+
 # Stage 0 milestone demo (faked getpid)
 cargo run --release -p microvisor-cli -- demo-getpid
 ```
 
-Dynamic binaries are rejected until a later stage adds an interpreter; the
-loader error says so explicitly.
+Dynamic binaries are supported: the loader reads `PT_INTERP` from the
+sandbox root and runs the interpreter first (glibc and musl both work).
 
 ### Networking without sudo
 

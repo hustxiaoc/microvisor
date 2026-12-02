@@ -155,9 +155,21 @@ impl Kernel {
             SYS_CLOSE => self.sys_close(&t, a[0]),
             SYS_LSEEK => self.sys_lseek(&t, a[0], a[1], a[2]),
             SYS_FSTAT => self.sys_fstat(&t, a[0], a[1]),
+            SYS_STAT => self.sys_newfstatat(&t, microvisor_abi::AT_FDCWD as u64, a[0], a[1], 0),
+            SYS_LSTAT => {
+                self.sys_newfstatat(&t, microvisor_abi::AT_FDCWD as u64, a[0], a[1], 0x100)
+            }
             SYS_NEWFSTATAT => self.sys_newfstatat(&t, a[0], a[1], a[2], a[3]),
 
             // -- Virtualized: the file system (Stage 2) ----------------------
+            SYS_OPEN => self.sys_openat(&t, microvisor_abi::AT_FDCWD as u64, a[0], a[1], a[2]),
+            SYS_CREAT => self.sys_openat(
+                &t,
+                microvisor_abi::AT_FDCWD as u64,
+                a[0],
+                (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u64,
+                a[1],
+            ),
             SYS_OPENAT => self.sys_openat(&t, a[0], a[1], a[2], a[3]),
             SYS_GETDENTS64 => self.sys_getdents64(&t, a[0], a[1], a[2]),
             SYS_READLINK => self.sys_readlinkat(&t, microvisor_abi::AT_FDCWD as u64, a[0], a[1], a[2]),
@@ -1470,6 +1482,8 @@ fn syscall_name(nr: i32) -> String {
         SYS_CLOSE => "close",
         SYS_LSEEK => "lseek",
         SYS_FSTAT => "fstat",
+        SYS_STAT => "stat",
+        SYS_LSTAT => "lstat",
         SYS_MMAP => "mmap",
         SYS_MPROTECT => "mprotect",
         SYS_MUNMAP => "munmap",
@@ -1506,6 +1520,8 @@ fn syscall_name(nr: i32) -> String {
         SYS_GETTID => "gettid",
         SYS_GETDENTS64 => "getdents64",
         SYS_EXIT_GROUP => "exit_group",
+        SYS_OPEN => "open",
+        SYS_CREAT => "creat",
         SYS_OPENAT => "openat",
         SYS_MKDIRAT => "mkdirat",
         SYS_NEWFSTATAT => "newfstatat",

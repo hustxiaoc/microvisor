@@ -63,6 +63,21 @@ pub fn open_path(
 
 /// `newfstatat` on a synthetic path: fabricate a regular-file stat.
 pub fn stat_path(t: &Task, resolved: &str, statbuf: u64) -> Response {
+    // The bare mount points are directories (their enumeration is the
+    // documented-unsupported part; stat must still succeed so `ls /` works).
+    if resolved == "proc" || resolved == "sys" {
+        // SAFETY: zeroed stat is a valid value to fill fields of.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_mode = libc::S_IFDIR as libc::mode_t | 0o555;
+        st.st_nlink = 2;
+        let bytes = unsafe {
+            std::slice::from_raw_parts(&st as *const libc::stat as *const u8, size_of::<libc::stat>())
+        };
+        return match child_mem::write(t.mem_pid(), statbuf, bytes) {
+            Ok(()) => Response::ReturnValue(0),
+            Err(e) => Response::ReturnErrno(errno_of(&e)),
+        };
+    }
     let content = match generate(t, resolved) {
         Ok(c) => c,
         Err(e) => return Response::ReturnErrno(e),

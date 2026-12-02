@@ -101,9 +101,9 @@ $BIN run /tmp/exec_chain /tmp/second
 ```
 
 The shell pipeline (fork + pipe + dup2 + execve together) needs a sandbox
-root holding every program the script resolves through `PATH`. The shell
-itself is passed as an absolute host path (the initial binary is opened
-before the root applies); the programs it execs are found inside the root:
+root holding every program the script resolves through `PATH` — including
+the shell itself, because the initial binary is resolved INSIDE `--root`
+(container semantics, like runsc):
 
 ```sh
 cc -static -O2 -o /tmp/minish tests/programs/minish.c
@@ -111,8 +111,8 @@ cc -static -O2 -o /tmp/cat    tests/programs/cat.c
 cc -static -O2 -o /tmp/tr     tests/programs/tr.c
 
 mkdir -p /tmp/mvroot/bin && echo hello > /tmp/mvroot/file
-cp /tmp/cat /tmp/tr /tmp/mvroot/bin/
-./target/debug/microvisor run --root /tmp/mvroot /tmp/minish -c 'cat file | tr a-z A-Z > out'
+cp /tmp/minish /tmp/cat /tmp/tr /tmp/mvroot/bin/
+./target/debug/microvisor run --root /tmp/mvroot /bin/minish -c 'cat file | tr a-z A-Z > out'
 cat /tmp/mvroot/out    # expect: HELLO
 ```
 

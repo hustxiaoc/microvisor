@@ -658,31 +658,7 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
 
 /// Read a whole file through the Gofer (positioned reads in 1 MiB chunks).
 fn read_via_gofer(k: &Kernel, resolved: &str) -> io::Result<Vec<u8>> {
-    let (fid, _qid) = k.gofer.lock().unwrap().lopen(resolved, libc::O_RDONLY as u32, 0)?;
-    let mut out = Vec::new();
-    let mut offset = 0u64;
-    loop {
-        let chunk = {
-            let mut g = k.gofer.lock().unwrap();
-            let r = g.read(fid, offset, 1024 * 1024);
-            drop(g);
-            r?
-        };
-        if chunk.is_empty() {
-            break;
-        }
-        offset += chunk.len() as u64;
-        out.extend_from_slice(&chunk);
-        if out.len() as u64 > STAGING_LEN / 2 {
-            let mut g = k.gofer.lock().unwrap();
-            let _ = g.clunk(fid);
-            return Err(io::Error::other("exec file too large"));
-        }
-    }
-    let mut g = k.gofer.lock().unwrap();
-    let _ = g.clunk(fid);
-    drop(g);
-    Ok(out)
+    k.gofer.lock().unwrap().read_whole_file(resolved, STAGING_LEN / 2)
 }
 
 /// Read a NULL-terminated `char **`-style argv/envp vector from the child.

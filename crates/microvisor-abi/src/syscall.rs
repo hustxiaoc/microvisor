@@ -8,6 +8,16 @@
 /// `read(fd, buf, count)` — virtualized in Stage 2 (Gofer `Tread` for files,
 /// supervisor's own fd for inherited stdio).
 pub const SYS_READ: i32 = 0;
+/// `stat(path, struct stat *)` — legacy form of `newfstatat(AT_FDCWD, ...)`;
+/// musl's `stat(3)` lands here.
+pub const SYS_STAT: i32 = 4;
+/// `lstat(path, struct stat *)` — legacy `newfstatat` with NOFOLLOW.
+pub const SYS_LSTAT: i32 = 6;
+/// `open(path, flags, mode)` — legacy form of `openat(AT_FDCWD, ...)`;
+/// musl's `open(3)` lands here.
+pub const SYS_OPEN: i32 = 2;
+/// `creat(path, mode)` — `open(path, O_WRONLY|O_CREAT|O_TRUNC, mode)`.
+pub const SYS_CREAT: i32 = 85;
 /// `write(fd, buf, count)`
 pub const SYS_WRITE: i32 = 1;
 /// `close(fd)` — virtualized in Stage 2 (Gofer `Tclunk` for Gofer-backed fds).

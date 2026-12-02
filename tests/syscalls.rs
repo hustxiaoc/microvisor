@@ -242,12 +242,24 @@ fn build_rootfs() -> &'static Path {
     })
 }
 
+/// Copy a fixture binary into the sandbox root and return its container
+/// path. The program path is resolved INSIDE --root (container semantics),
+/// so tests that run with a root must place the binary there first.
+fn stage_in_root(root: &Path, bin: &Path) -> PathBuf {
+    let name = bin.file_name().unwrap();
+    let dir = root.join("bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(bin, dir.join(name)).unwrap();
+    Path::new("/bin").join(name)
+}
+
 /// The Stage 2 milestone: `cat /etc/hostname` inside the sandbox reads the
 /// file from the sandbox root, matching native `cat` on the same file.
 #[test]
 fn cat_reads_file_through_gofer() {
     let Some(cat) = build_fixture("cat") else { return };
     let root = build_rootfs();
+    let cat = stage_in_root(root, &cat);
 
     let (out, _err, code) = run_mv(&cat, Some(root), &["/etc/hostname"]);
     assert_eq!(code, 0);
@@ -266,6 +278,7 @@ fn cat_reads_file_through_gofer() {
 fn ls_lists_sandbox_root() {
     let Some(ls) = build_fixture("ls") else { return };
     let root = build_rootfs();
+    let ls = stage_in_root(root, &ls);
 
     let (out, _err, code) = run_mv(&ls, Some(root), &["/"]);
     assert_eq!(code, 0);
@@ -279,6 +292,7 @@ fn ls_lists_sandbox_root() {
 fn dotdot_cannot_escape_root() {
     let Some(cat) = build_fixture("cat") else { return };
     let root = build_rootfs();
+    let cat = stage_in_root(root, &cat);
 
     let (out, _err, code) = run_mv(&cat, Some(root), &["../../../../etc/passwd"]);
     assert_ne!(code, 0, "escaping via .. must fail");
@@ -292,6 +306,7 @@ fn dotdot_cannot_escape_root() {
 fn absolute_symlink_cannot_escape_root() {
     let Some(cat) = build_fixture("cat") else { return };
     let root = build_rootfs();
+    let cat = stage_in_root(root, &cat);
 
     let (out, _err, code) = run_mv(&cat, Some(root), &["/evil/passwd"]);
     assert_ne!(code, 0, "escaping via absolute symlink must fail");
@@ -307,6 +322,7 @@ fn absolute_symlink_cannot_escape_root() {
 fn relative_paths_resolve_from_virtual_cwd() {
     let Some(cat) = build_fixture("cat") else { return };
     let root = build_rootfs();
+    let cat = stage_in_root(root, &cat);
 
     let (out, _err, code) = run_mv(&cat, Some(root), &["etc/motd"]);
     assert_eq!(code, 0);
@@ -566,6 +582,7 @@ fn stage4_shell_pipeline() {
         .output()
         .unwrap();
     assert!(native.status.success());
+    let shell = stage_in_root(&root, &shell);
     let (_, err, code) = run_mv(&shell, Some(&root), &["-c", "cat file | tr a-z A-Z > out"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(std::fs::read(root.join("out")).unwrap(), std::fs::read(root.join("native")).unwrap());
@@ -801,6 +818,7 @@ fn stage5_mutating_file_surface() {
     let Some(bin) = build_fixture("fs_mut") else { return };
     let root = std::env::temp_dir().join(format!("mv-fsmut-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    let bin = stage_in_root(&root, &bin);
     let (_, err, code) = run_mv(&bin, Some(&root), &[]);
     assert_eq!(code, 0, "fs_mut failed: {err}");
 
@@ -830,6 +848,7 @@ fn stage5_misc_sweep() {
     // A scratch root: the fixture creates files in its cwd.
     let root = std::env::temp_dir().join(format!("mv-misc-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    let bin = stage_in_root(&root, &bin);
     let (out, err, code) = run_mv(&bin, Some(&root), &[]);
     std::fs::remove_dir_all(&root).ok();
     assert_eq!(code, 0, "misc fixture failed: {err}");
@@ -913,7 +932,7 @@ sleep 0.2 & jobs | grep -q Running; wait
 rm -rf /t
 echo SMOKE-OK
 "#;
-    let (out, err, code) = run_mv_path(&root.join("bin/busybox"), &root, &["sh", "-c", script]);
+    let (out, err, code) = run_mv_path(Path::new("/bin/busybox"), &root, &["sh", "-c", script]);
     assert_eq!(code, 0, "busybox smoke failed; stderr:\n{err}\nstdout:\n{out}");
     assert!(out.contains("SMOKE-OK"), "script did not complete: {out}");
     std::fs::remove_dir_all(&root).ok();
@@ -942,7 +961,7 @@ fn stage5_busybox_net_client() {
     let port_arg = "19077".to_string();
     let host_arg = "10.200.9.1".to_string();
     let (out, err, code) = run_mv_net_root(
-        &root.join("bin/busybox"),
+        Path::new("/bin/busybox"),
         &pair.net_spec(),
         &["sh", "-c", &format!("echo ping | /bin/nc {host_arg} {port_arg}")],
         true,
@@ -986,7 +1005,7 @@ fn stage5_busybox_interactive_job_control() {
     cmd.arg("run")
         .arg("--root")
         .arg(&root)
-        .arg(root.join("bin/busybox"))
+        .arg("/bin/busybox")
         .arg("sh")
         .env("PATH", "/bin")
         .stdin(Stdio::from(slave))

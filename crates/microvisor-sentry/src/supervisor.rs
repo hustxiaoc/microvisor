@@ -173,23 +173,71 @@ pub fn spawn(
     root: &Path,
     net: Option<&NetConfig>,
 ) -> io::Result<Sandbox> {
-    // 1. Launcher duty: read and plan the ELF. (Sandbox-*initiated* file I/O
-    //    goes through the Gofer; this read is the equivalent of runsc
-    //    opening the binary.)
-    let file_bytes = std::fs::read(program)?;
+    // 1. The Gofer comes first: the container's file environment must exist
+    //    before anything is loaded, because the program and its interpreter
+    //    are read THROUGH it. Container semantics (like runsc): the binary
+    //    path resolves inside --root, never on the host — an absolute
+    //    symlink such as bin/sh -> /bin/busybox stays inside the rootfs, and
+    //    the PT_INTERP interpreter is confined the same way.
+    let (gofer_pid, gofer_sock) = spawn_gofer(root)?;
+    // On any failure past this point the Gofer must not outlive the error.
+    let kill_gofer = |gofer_pid: libc::pid_t| {
+        // SAFETY: kill/waitpid on our own child.
+        unsafe {
+            libc::kill(gofer_pid, libc::SIGKILL);
+            let mut status = 0;
+            libc::waitpid(gofer_pid, &mut status, 0);
+        }
+    };
+    let mut client = match P9Client::connect(gofer_sock) {
+        Ok(c) => c,
+        Err(e) => {
+            kill_gofer(gofer_pid);
+            return Err(e);
+        }
+    };
+    // Relative program paths resolve against the launcher's cwd first (so
+    // `microvisor run ./hello` works with the default root /); the result
+    // is then interpreted inside --root like every container path.
+    let absolute = if std::path::Path::new(program).is_absolute() {
+        program.to_string()
+    } else {
+        std::env::current_dir()?.join(program).to_string_lossy().into_owned()
+    };
+    let container_path = crate::fs::normalize(&absolute);
+    if container_path.is_empty() {
+        kill_gofer(gofer_pid);
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    const MAX_ELF: u64 = 256 * 1024 * 1024;
+    let file_bytes = match client.read_whole_file(&container_path, MAX_ELF) {
+        Ok(b) => b,
+        Err(e) => {
+            kill_gofer(gofer_pid);
+            return Err(io::Error::new(
+                e.kind(),
+                format!("cannot load {program:?} inside root {}: {e}", root.display()),
+            ));
+        }
+    };
     let image = elf::parse(&file_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut plan = loader::plan(&image)?;
-    let interpreter_bytes = if let Some(interpreter) = plan.interpreter_path.as_deref() {
+    if let Some(interpreter) = plan.interpreter_path.as_deref() {
         let relative = interpreter.strip_prefix('/').unwrap_or(interpreter);
-        Some(std::fs::read(root.join(relative))?)
-    } else {
-        None
-    };
-    if let Some(bytes) = interpreter_bytes.as_deref() {
-        let interpreter = elf::parse(bytes)
+        let bytes = match client.read_whole_file(relative, MAX_ELF) {
+            Ok(b) => b,
+            Err(e) => {
+                kill_gofer(gofer_pid);
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot load interpreter {interpreter:?} inside root {}: {e}", root.display()),
+                ));
+            }
+        };
+        let interpreter_image = elf::parse(&bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        loader::attach_interpreter(&mut plan, &interpreter)?;
+        loader::attach_interpreter(&mut plan, &interpreter_image)?;
     }
 
     // 2. The netstack, if requested. Created before the sandbox fork, so the
@@ -231,12 +279,9 @@ pub fn spawn(
         (*handoff).ready.store(0, Ordering::Relaxed);
     }
 
-    // 3. The Gofer, before the sandbox (the sandbox must never hold the 9P
-    //    socket, so the pair exists before its fork and it closes its
-    //    inherited copy pre-filter).
-    let (gofer_pid, gofer_sock) = spawn_gofer(root)?;
-
-    // 4. Fork the sandbox.
+    // 3. Fork the sandbox. (The Gofer already runs — spawned in step 1 so
+    //    the program could be read through it; the sandbox must never hold
+    //    the 9P socket, so it closes its inherited copy pre-filter.)
     // SAFETY: single-threaded at this point; the child path uses only
     // async-signal-safe calls plus allocations made safe by the absence of
     // other threads, and ends in jump_to_entry or _exit.
@@ -247,9 +292,9 @@ pub fn spawn(
     if child < 0 {
         let err = io::Error::last_os_error();
         unsafe {
-            libc::close(gofer_sock);
             libc::munmap(page, microvisor_abi::PAGE_SIZE as usize);
         }
+        kill_gofer(gofer_pid);
         return Err(err);
     }
 
@@ -332,14 +377,13 @@ pub fn spawn(
     let (notify_raw, child_notify_num) = match result {
         Ok(v) => v,
         Err(e) => {
+            // SAFETY: kill/waitpid on our own children.
             unsafe {
-                libc::close(gofer_sock);
                 libc::kill(child, libc::SIGKILL);
-                libc::kill(gofer_pid, libc::SIGKILL);
                 let mut status = 0;
                 libc::waitpid(child, &mut status, 0);
-                libc::waitpid(gofer_pid, &mut status, 0);
             }
+            kill_gofer(gofer_pid);
             return Err(e);
         }
     };
@@ -350,7 +394,6 @@ pub fn spawn(
     //    fork-snapshot protocol (see crate::task).
     let notify = unsafe { NotifyFd::from_raw(notify_raw) };
     let fs = FdTable::new(&[child_notify_num]);
-    let client = P9Client::connect(gofer_sock)?;
     let proc_ = Process::from_plan(&plan, fs, program.to_string(), argv.to_vec());
     let init_task = Arc::new(Task {
         real_tid: child,

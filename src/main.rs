@@ -43,7 +43,10 @@ fn print_usage() {
          USAGE:\n\
          \x20   microvisor run [--root DIR] [--net IFACE=CIDR[,GW]] <binary> [args...]\n\
          \x20                                   run an x86_64 binary in the sandbox\n\
-         \x20                                     --root DIR      sandbox file-system root (default /)\n\
+         \x20                                     --root DIR      sandbox file-system root (default /);\n\
+         \x20                                                     the binary path resolves INSIDE it\n\
+         \x20                                                     (container semantics: /bin/sh is the\n\
+         \x20                                                     rootfs's bin/sh, symlinks stay confined)\n\
          \x20                                     --net I=C[,GW]  bridge IFACE; sandbox address CIDR\n\
          \x20                                                     (e.g. --net mv1=10.0.0.2/30,10.0.0.1)\n\
          \x20                                                     requires CAP_NET_RAW (e.g. sudo)\n\
