@@ -14,6 +14,19 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 7 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `futex` | 202 | 🔁 | CONTINUE: threads are real kernel threads in a real shared address space, so the kernel's wait/wake/timeout/PI/robust-list semantics are preserved exactly. Virtual signals cannot interrupt a futex wait (documented). |
+| `clone` with `CLONE_THREAD` | 56 | 🟡 | Threads share the Process (fd table, memory tracker, signals) via tgid-matched snapshot claiming; exec from a multithreaded process is not de-threaded (documented). |
+
+## Stage 6 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `PT_INTERP` / file `mmap` | via `execve`, 9 | 🟡 | Interpreter loaded from the rootfs with its own bias; Gofer-backed private and read-only shared file mappings with eager snapshots (not a coherent page cache). |
+
 ## Stage 5 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |

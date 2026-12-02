@@ -222,14 +222,14 @@ impl TaskTable {
             return Arc::clone(t);
         }
         let ppid = parent_of(tid).unwrap_or(1);
-        let proc_ = match self.claim_snapshot(ppid) {
+        let tgid = tgid_of(tid).unwrap_or(tid);
+        let proc_ = match self.claim_snapshot(ppid, tgid) {
             Some(snapshot) => snapshot,
             None => {
                 crate::trace!("task {tid}: no fork snapshot from ppid {ppid}; fallback process");
                 Process::fallback()
             }
         };
-        let tgid = tgid_of(tid).unwrap_or(tid);
         let task = Arc::new(Task {
             real_tid: tid,
             real_tgid: tgid,
@@ -241,8 +241,24 @@ impl TaskTable {
         task
     }
 
-    fn claim_snapshot(&mut self, ppid: i32) -> Option<Arc<Process>> {
-        let index = self.pending.iter().position(|(parent, _)| *parent == ppid)?;
+    /// Claim the snapshot queued for a new task. Two shapes:
+    ///
+    /// - **fork/vfork**: `/proc/<tid>/stat`'s ppid IS the forking task's tid
+    ///   — an exact match.
+    /// - **CLONE_THREAD**: `/proc` reports the thread GROUP's parent (the
+    ///   group leader's ppid), never the creating thread's tid, so an exact
+    ///   match can never succeed. Match instead a pending snapshot whose
+    ///   creator shares the child's thread group. Two threads created
+    ///   concurrently by the same group may claim each other's snapshot —
+    ///   harmless, because CLONE_THREAD snapshots are `Arc::clone`s of the
+    ///   same shared Process.
+    fn claim_snapshot(&mut self, ppid: i32, child_tgid: i32) -> Option<Arc<Process>> {
+        if let Some(index) = self.pending.iter().position(|(parent, _)| *parent == ppid) {
+            return self.pending.remove(index).map(|(_, snapshot)| snapshot);
+        }
+        let index = self.pending.iter().position(|(parent, _)| {
+            self.tasks.get(parent).is_some_and(|p| p.real_tgid == child_tgid)
+        })?;
         self.pending.remove(index).map(|(_, snapshot)| snapshot)
     }
 

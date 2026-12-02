@@ -298,6 +298,45 @@ supervision.
 
 ---
 
+## Stage 7 — Threads and Futexes
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-7-threads.md`](stages/stage-7-threads.md).
+
+Run multithreaded programs (pthread, Python `threading`) under full syscall
+supervision, with threads sharing the process's virtual state.
+
+**Concepts learned**
+- `CLONE_THREAD` semantics: one thread group (tgid), shared VM, fd table,
+  and signal dispositions — and how that maps onto the Task/Process model.
+- Why `/proc/<tid>/stat`'s ppid can never identify a thread's creator (it
+  reports the group leader's parent), and claiming fork snapshots by shared
+  thread group instead.
+- Why futexes need no virtualization at all when the sandbox's threads are
+  real kernel threads in a real shared address space (CONTINUE preserves
+  atomic wait/wake, timeouts, PI, and robust-list death notification).
+- The global exec/signal staging lock serializing concurrent deliveries.
+
+**Implementation tasks**
+- [x] Claim CLONE_THREAD snapshots by shared thread group (the fallback-
+      process bug: threads ran with a private fd table and memory tracker).
+- [x] `futex(2)` CONTINUE (landed with Stage 6's dynamic-loading work).
+- [x] Thread fixture: mutex/condvar counter, thread-created pipe and mmap
+      visible to the main thread, clean shutdown via the reaper's liveness
+      sweep.
+- [x] Stretch: Python 3.11 `threading` (4 threads, Lock, join) passes.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — the pthread fixture and Python
+`threading` both run correctly under full supervision; dead threads are
+reaped without shutdown stalls.
+
+**Study material**
+- `man 2 clone`, `man 2 futex`, `man 7 futex`
+- glibc `nptl/pthread_create.c`, `nptl/lowlevellock-futex.h`
+- gVisor: `pkg/sentry/kernel/thread.go`, `pkg/sentry/futex/`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

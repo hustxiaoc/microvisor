@@ -975,6 +975,51 @@ fn stage5_busybox_net_client() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Stage 7: threads share the process's virtual state — a thread-created
+/// pipe and mmap are visible to the main thread (CLONE_THREAD snapshot
+/// claiming matches by shared thread group), futex-backed mutex/condvar
+/// synchronization works, and dead threads are swept so the sandbox exits
+/// cleanly.
+#[test]
+fn stage7_threads_share_virtual_state() {
+    let Some(bin) = build_fixture("threads") else { return };
+    let root = std::env::temp_dir().join(format!("mv-thr-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let bin = stage_in_root(&root, &bin);
+    let (out, err, code) = run_mv(&bin, Some(&root), &[]);
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(code, 0, "threads fixture failed: {err}");
+    assert!(out.contains("threads ok"), "unexpected stdout: {out}");
+}
+
+/// Stage 7 stretch: Python 3.11's `threading` module under full supervision
+/// (dynamic loading from Stage 6 + threads from Stage 7). Skips without a
+/// host python3.
+#[test]
+fn stage7_python_threading() {
+    let python = ["/usr/bin/python3.11", "/usr/bin/python3"]
+        .iter()
+        .find(|p| Path::new(p).exists());
+    let Some(python) = python else {
+        eprintln!("no host python3; skipping");
+        return;
+    };
+    let script = "import threading\n\
+                  def w(n):\n\
+                  \x20   global c\n\
+                  \x20   for _ in range(1000):\n\
+                  \x20       with lock: c += 1\n\
+                  c = 0\n\
+                  lock = threading.Lock()\n\
+                  ts = [threading.Thread(target=w, args=(i,)) for i in range(4)]\n\
+                  [t.start() for t in ts]\n\
+                  [t.join() for t in ts]\n\
+                  print('python-threads', c)\n";
+    let (out, err, code) = run_mv(Path::new(python), None, &["-c", script]);
+    assert_eq!(code, 0, "python threading failed: {err}");
+    assert!(out.contains("python-threads 4000"), "unexpected stdout: {out}");
+}
+
 /// Stage 5 tty support: an interactive busybox sh on a pty (as its
 /// controlling terminal) gets job control — no "can't access tty", `jobs`
 /// reports background jobs, Ctrl-C kills the foreground job while the shell
