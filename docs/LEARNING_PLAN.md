@@ -474,7 +474,7 @@ full suite (33/33) green.
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-12-pending-syscall-reactor.md`](stages/stage-12-pending-syscall-reactor.md).
-> The commit link is added after this stage is committed.
+> ([commit `fa825d4`](https://github.com/hustxiaoc/microvisor/commit/fa825d4))
 
 Park blocking guest syscalls without parking syscall-worker threads, while
 keeping the implementation explicit and free of an async runtime.

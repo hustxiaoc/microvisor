@@ -78,5 +78,5 @@ The trace shows all sleeper threads parked concurrently in
 - Deferred operations are discarded during sandbox shutdown because their
   tasks are being terminated.
 
-**History:** the stage commit is linked from `docs/LEARNING_PLAN.md` after the
-change is committed.
+**History:** this stage was implemented in
+[`fa825d4`](https://github.com/hustxiaoc/microvisor/commit/fa825d4).
