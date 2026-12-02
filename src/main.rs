@@ -2,10 +2,9 @@
 //!
 //! Subcommands:
 //!
-//! * `run <binary> [args…]` — Stage 1: load a static x86_64 ELF into a
-//!   sandboxed child and supervise every syscall it makes (see
-//!   `docs/LEARNING_PLAN.md`, Stage 1). The process exit code is the
-//!   sandbox's exit code.
+//! * `run <binary> [args…]` — load a static or dynamically linked x86_64 ELF
+//!   into a sandboxed child and supervise every syscall it makes. The process
+//!   exit code is the sandbox's exit code.
 //! * `demo-getpid` — the Stage 0 milestone, kept as a regression demo: a
 //!   child's `getpid` returns a supervisor-invented value
 //!   (`docs/stages/stage-0-foundations.md`).
@@ -43,7 +42,7 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \x20   microvisor run [--root DIR] [--net IFACE=CIDR[,GW]] <binary> [args...]\n\
-         \x20                                   run a static x86_64 binary in the sandbox\n\
+         \x20                                   run an x86_64 binary in the sandbox\n\
          \x20                                     --root DIR      sandbox file-system root (default /)\n\
          \x20                                     --net I=C[,GW]  bridge IFACE; sandbox address CIDR\n\
          \x20                                                     (e.g. --net mv1=10.0.0.2/30,10.0.0.1)\n\

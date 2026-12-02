@@ -9,8 +9,8 @@
 //! it jumps to the program entry (see [`crate::loader`]):
 //!
 //! - the **brk arena**, right after the program's BSS — backs `brk(2)`;
-//! - the **mmap arena**, at a fixed high address — backs anonymous
-//!   `mmap(2)`.
+//! - the **mmap arena**, at a fixed high address — backs anonymous and
+//!   Stage 6 snapshot-based file `mmap(2)`.
 //!
 //! Because the pages are already mapped (read/write, `MAP_NORESERVE`), the
 //! sentry can satisfy `brk`/`mmap` purely in software: it decides *which*
@@ -24,7 +24,10 @@
 //! - First-fit free list over the mmap arena, with coalescing on free.
 //! - `munmap` inside the arena only updates the free list; pages stay mapped
 //!   (no memory is returned to the kernel — fine at this scale).
-//! - No demand paging, no page-level tracking, no `mprotect` bookkeeping.
+//! - No demand paging or coherent page cache. File mappings are eager
+//!   snapshots populated by the trusted child trampoline.
+//! - No page-level protection bookkeeping; mappings are rematerialized when
+//!   an arena range is reused so stale protections and contents cannot leak.
 //! - All state is behind one `Mutex` in the supervisor; correctness over speed.
 
 use std::collections::BTreeMap;
@@ -200,7 +203,7 @@ impl Arena {
 pub struct ToyMemory {
     /// The program break, backed by the pre-mapped brk arena.
     pub brk: BrkTracker,
-    /// The anonymous-mmap free list, backed by the pre-mapped mmap arena.
+    /// The anonymous and file-mmap free list, backed by the pre-mapped arena.
     pub mmap_arena: Arena,
 }
 

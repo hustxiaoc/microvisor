@@ -1,4 +1,5 @@
-//! The ELF loader: turns a static x86_64 binary into a running sandbox.
+//! The ELF loader: turns an x86_64 ELF and its optional interpreter into a
+//! running sandbox.
 //!
 //! Mirrors gVisor's [`pkg/sentry/loader`](https://github.com/google/gvisor/tree/master/pkg/sentry/loader),
 //! with one structural difference: gVisor's Sentry loads the application into
@@ -28,7 +29,8 @@
 //! - Segments are first mapped RW for the copy, then `mprotect`ed to their
 //!   ELF permissions; overlapping boundary pages get the last segment's
 //!   permissions (standard toy-loader wart).
-//! - `PT_INTERP` (dynamic linking) is rejected: static binaries only.
+//! - Stage 6 loads `PT_INTERP` at a fixed bias. The interpreter then maps
+//!   shared libraries through the virtual file-backed `mmap(2)` path.
 //! - The loader reads the ELF file in the *parent* before fork — a launcher
 //!   responsibility. Sandbox-*initiated* file I/O goes through the Gofer from
 //!   Stage 2 on; this read is the equivalent of `runsc` opening the binary.
@@ -45,6 +47,9 @@ use crate::mem::{BrkTracker, Range};
 /// satisfy any `p_align` a compiler emits; low enough to leave the mmap arena
 /// and the PIE/stack regions of the loader itself far away.
 pub const DYN_LOAD_BASE: u64 = 0x1000_0000;
+/// Load bias for the ELF interpreter. It is deliberately separate from the
+/// main PIE bias so their `PT_LOAD` spans cannot collide.
+pub const INTERP_LOAD_BASE: u64 = 0x2000_0000;
 
 /// The mmap arena: 256 MiB at a fixed high address, pre-mapped by the child
 /// and carved up by the sentry's toy allocator (see [`crate::mem`]).
@@ -66,10 +71,9 @@ const MAP_FIXED_NOREPLACE: i32 = 0x100000;
 pub struct SegmentPlan {
     /// Absolute virtual address of the segment start (page-unaligned).
     pub vaddr: u64,
-    /// File offset of the segment bytes.
-    pub file_off: u64,
-    /// Bytes to copy from the file.
-    pub filesz: u64,
+    /// File bytes copied to `vaddr`; owning them lets one load plan combine
+    /// segments from the main executable and its interpreter.
+    pub data: Vec<u8>,
     /// Bytes occupied in memory (tail beyond `filesz` stays zero = .bss).
     pub memsz: u64,
     /// Final `PROT_*` permissions, translated from `PF_*`.
@@ -81,12 +85,23 @@ pub struct SegmentPlan {
 /// memory allocator, so both sides agree on the address-space map.
 #[derive(Debug)]
 pub struct LoadPlan {
-    /// Absolute entry point (`e_entry + load_bias`).
+    /// Entry point that receives control: the interpreter for dynamic
+    /// binaries, otherwise the executable's own entry.
     pub entry: u64,
+    /// Executable entry reported through `AT_ENTRY`.
+    pub program_entry: u64,
+    /// Interpreter load bias reported through `AT_BASE`, or zero.
+    pub interpreter_base: u64,
+    /// Guest-absolute interpreter path from `PT_INTERP`, if present.
+    pub interpreter_path: Option<String>,
     /// Segments to map and copy.
     pub segments: Vec<SegmentPlan>,
     /// Page-aligned union of all segments (the initial mapping).
     pub span: Range,
+    /// Independently mapped image spans. A dynamic executable has two: the
+    /// main ELF and its interpreter. Mapping a span rather than each segment
+    /// preserves bytes where adjacent ELF segments share a boundary page.
+    pub image_spans: Vec<Range>,
     /// `AT_PHDR` value: where the program headers live in memory, if they
     /// are covered by a PT_LOAD (they almost always are). `None` means the
     /// auxv omits AT_PHDR — glibc tolerates that for static binaries.
@@ -104,9 +119,17 @@ pub struct LoadPlan {
 /// # Errors
 /// `EINVAL` if the image has no PT_LOAD segments or overlaps the arenas.
 pub fn plan(image: &ElfImage) -> io::Result<LoadPlan> {
+    plan_at(image, DYN_LOAD_BASE)
+}
+
+/// Compute a load plan using `dyn_base` as the bias for an `ET_DYN` image.
+///
+/// This is used for the interpreter, which must not share the main PIE's
+/// address range.
+fn plan_at(image: &ElfImage, dyn_base: u64) -> io::Result<LoadPlan> {
     let bias = match image.elf_type {
         elf::ET_EXEC => 0,
-        elf::ET_DYN => DYN_LOAD_BASE,
+        elf::ET_DYN => dyn_base,
         // parse() already rejects other types; unreachable but explicit.
         t => return Err(io::Error::other(format!("unsupported ELF type {t}"))),
     };
@@ -118,20 +141,12 @@ pub fn plan(image: &ElfImage) -> io::Result<LoadPlan> {
 
     for ph in &image.phdrs {
         if ph.p_type != elf::PT_LOAD || ph.p_memsz == 0 {
-            // PT_INTERP would mean dynamic linking, which Stage 1 rejects.
-            if ph.p_type == 3 {
-                // PT_INTERP
-                return Err(io::Error::other(
-                    "dynamic binaries (PT_INTERP) are not supported in Stage 1; link statically",
-                ));
-            }
             continue;
         }
         let vaddr = ph.p_vaddr + bias;
         let seg = SegmentPlan {
             vaddr,
-            file_off: ph.p_offset,
-            filesz: ph.p_filesz,
+            data: image.bytes[ph.p_offset as usize..(ph.p_offset + ph.p_filesz) as usize].to_vec(),
             memsz: ph.p_memsz,
             prot: elf::pf_to_prot(ph.p_flags) as i32,
         };
@@ -172,13 +187,47 @@ pub fn plan(image: &ElfImage) -> io::Result<LoadPlan> {
 
     Ok(LoadPlan {
         entry: image.entry + bias,
+        program_entry: image.entry + bias,
+        interpreter_base: 0,
+        interpreter_path: image
+            .interpreter()
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+            .map(str::to_owned),
         segments,
         span,
+        image_spans: vec![span],
         phdr_vaddr,
         phnum: image.phdrs.len() as u64,
         brk,
         mmap_arena,
     })
+}
+
+/// Add a parsed ELF interpreter to an executable plan.
+///
+/// Linux starts a dynamic executable at the interpreter's entry while
+/// preserving the executable's entry in `AT_ENTRY` and publishing the
+/// interpreter bias in `AT_BASE` (`man 5 elf`, `man 3 getauxval`).
+///
+/// # Errors
+/// Returns `EINVAL` if the interpreter is not `ET_DYN` or overlaps the main
+/// image or either pre-mapped memory arena.
+pub fn attach_interpreter(plan: &mut LoadPlan, interpreter: &ElfImage) -> io::Result<()> {
+    if interpreter.elf_type != elf::ET_DYN {
+        return Err(io::Error::other("ELF interpreter must be ET_DYN"));
+    }
+    let interpreter_plan = plan_at(interpreter, INTERP_LOAD_BASE)?;
+    if interpreter_plan.span.overlaps(&plan.span)
+        || interpreter_plan.span.overlaps(&plan.brk.arena())
+        || interpreter_plan.span.overlaps(&plan.mmap_arena)
+    {
+        return Err(io::Error::other("ELF interpreter overlaps the executable or a Microvisor arena"));
+    }
+    plan.entry = interpreter_plan.entry;
+    plan.interpreter_base = INTERP_LOAD_BASE;
+    plan.segments.extend(interpreter_plan.segments);
+    plan.image_spans.extend(interpreter_plan.image_spans);
+    Ok(())
 }
 
 /// What [`load`] hands back: where to jump and with which stack.
@@ -229,23 +278,26 @@ unsafe fn map_fixed(range: Range, prot: i32) -> io::Result<()> {
 ///   and [`jump_to_entry`]: the process's original Rust/glibc state is still
 ///   mapped but must be treated as dead.
 pub unsafe fn load(
-    image: &ElfImage,
     plan: &LoadPlan,
     argv: &[String],
     envp: &[String],
 ) -> io::Result<LoadedImage> {
-    // 1. The program image: one RW span, then per-segment copies + perms.
-    // SAFETY: plan.span was checked against the arenas; NOREPLACE guards the rest.
-    unsafe { map_fixed(plan.span, libc::PROT_READ | libc::PROT_WRITE) }?;
+    // 1. The executable and optional interpreter images: one RW span per
+    // ELF, then per-segment copies + permissions.
+    for span in &plan.image_spans {
+        // SAFETY: every span was checked against the arenas and the other
+        // image; NOREPLACE guards the loader's remaining address space.
+        unsafe { map_fixed(*span, libc::PROT_READ | libc::PROT_WRITE) }?;
+    }
     for seg in &plan.segments {
         let dst = seg.vaddr as *mut u8;
-        let src = image.bytes.as_ptr().wrapping_add(seg.file_off as usize);
+        let src = seg.data.as_ptr();
         // SAFETY: dst is inside the span we just mapped (span was computed
         // from these very segments); src is filesz bytes inside the file
         // buffer (parse() bounds-checked p_offset + p_filesz). The ranges
         // cannot overlap: one is file bytes, the other fresh anonymous pages.
         unsafe {
-            std::ptr::copy_nonoverlapping(src, dst, seg.filesz as usize);
+            std::ptr::copy_nonoverlapping(src, dst, seg.data.len());
         }
         // Apply the segment's real permissions (page-granular).
         // SAFETY: the range is within our span.
@@ -359,9 +411,9 @@ pub fn build_stack_image(plan: &LoadPlan, argv: &[String], envp: &[String]) -> i
         (AT_PAGESZ, PAGE_SIZE, false),
         (AT_PHENT, 56, false),
         (AT_PHNUM, plan.phnum, false),
-        (AT_BASE, 0, false),
+        (AT_BASE, plan.interpreter_base, false),
         (AT_FLAGS, 0, false),
-        (AT_ENTRY, plan.entry, false),
+        (AT_ENTRY, plan.program_entry, false),
         (AT_UID, unsafe { libc::getuid() } as u64, false),
         (AT_EUID, unsafe { libc::geteuid() } as u64, false),
         (AT_GID, unsafe { libc::getgid() } as u64, false),

@@ -53,6 +53,20 @@ use crate::task::{Task, TaskTable};
 use crate::time;
 use crate::trace;
 
+/// Decoded x86_64 `mmap(2)` arguments.
+///
+/// Keeping the six-argument syscall ABI together makes the distinction
+/// between anonymous and file-backed mapping paths explicit.
+#[derive(Clone, Copy)]
+struct MmapRequest {
+    address: u64,
+    length: u64,
+    protection: u32,
+    flags: u32,
+    fd: i32,
+    offset: u64,
+}
+
 /// The Stage 4 kernel: everything needed to answer one notification for any
 /// task of the sandbox.
 ///
@@ -264,9 +278,24 @@ impl Kernel {
 
             // -- Virtualized: memory (Stage 1) -------------------------------
             SYS_BRK => self.sys_brk(&t, a[0]),
-            SYS_MMAP => self.sys_mmap(&t, a[0], a[1], a[2], a[3], a[4]),
+            SYS_MMAP => self.sys_mmap(
+                &t,
+                MmapRequest {
+                    address: a[0],
+                    length: a[1],
+                    protection: a[2] as u32,
+                    flags: a[3] as u32,
+                    fd: a[4] as u32 as i32,
+                    offset: a[5],
+                },
+            ),
             SYS_MUNMAP => self.sys_munmap(&t, a[0], a[1]),
             SYS_MPROTECT => self.sys_mprotect(&t, a[0], a[1], a[2]),
+            // Sandbox tasks are real host tasks, and their futex words live
+            // in their real shared address space. Continuing preserves the
+            // kernel's atomic wait/wake, timeout, PI, and robust-list
+            // semantics without exposing any host file or capability.
+            SYS_FUTEX => Response::Continue,
 
             // -- Virtualized: processes (Stage 4, crate::process) ------------
             SYS_CLONE => process::sys_clone(self, &t, a[0] as i32),
@@ -1206,21 +1235,26 @@ impl Kernel {
 
     /// `mmap(addr, len, prot, flags, fd, offset)` — `man 2 mmap`.
     ///
-    /// Stage 2 supports anonymous private mappings from the arena. File
-    /// mappings arrive with a later stage (`ENODEV` for now); `PROT_EXEC` is
-    /// denied (W^X policy); `MAP_FIXED` works only inside the arena.
-    fn sys_mmap(&self, t: &Task, addr: u64, len: u64, prot: u64, flags: u64, fd: u64) -> Response {
-        let prot = prot as u32;
-        let flags = flags as u32;
-        // The fd argument is a C `int`: only the low 32 bits are meaningful
-        // (glibc passes -1 zero-extended from some call sites).
-        let fd = fd as u32 as i32;
+    /// Anonymous mappings are allocated from the pre-mapped arena. Stage 6
+    /// file mappings snapshot Gofer bytes into pages materialized by the
+    /// child-side trusted trampoline; no host file descriptor enters the
+    /// sandbox. Writable `MAP_SHARED` is refused because snapshots cannot
+    /// propagate dirty pages back to the Gofer.
+    fn sys_mmap(&self, t: &Task, request: MmapRequest) -> Response {
+        let MmapRequest {
+            address: addr,
+            length: len,
+            protection: prot,
+            flags,
+            fd,
+            offset: _,
+        } = request;
         if len == 0 {
             return Response::ReturnErrno(errno::EINVAL);
         }
-        if flags & microvisor_abi::MAP_ANONYMOUS == 0 || fd != -1 {
-            trace!("mmap: file mapping not supported yet (fd={fd}) -> ENODEV");
-            return Response::ReturnErrno(errno::ENODEV);
+        let anonymous = flags & microvisor_abi::MAP_ANONYMOUS != 0;
+        if !anonymous || fd != -1 {
+            return self.sys_file_mmap(t, request);
         }
         if prot & microvisor_abi::PROT_EXEC != 0 {
             trace!("mmap: PROT_EXEC denied by the arena W^X policy -> EPERM");
@@ -1229,23 +1263,141 @@ impl Kernel {
         let mut mem = t.proc_.mem.lock().unwrap();
         if flags & microvisor_abi::MAP_FIXED != 0 {
             let range = crate::mem::Range { start: addr, len };
-            if mem.mmap_arena.alloc_at(range) {
-                trace!("mmap MAP_FIXED({addr:#x}, {len:#x}) -> {addr:#x}");
-                return Response::ReturnValue(addr as i64);
+            if !mem.mmap_arena.contains(&range) {
+                trace!("mmap MAP_FIXED({addr:#x}, {len:#x}) outside arena -> ENOMEM");
+                return Response::ReturnErrno(errno::ENOMEM);
             }
-            trace!("mmap MAP_FIXED({addr:#x}, {len:#x}) outside arena -> ENOMEM");
-            return Response::ReturnErrno(errno::ENOMEM);
+            if !mem.mmap_arena.is_allocated(&range) && !mem.mmap_arena.alloc_at(range) {
+                return Response::ReturnErrno(errno::ENOMEM);
+            }
+            drop(mem);
+            // MAP_FIXED anonymous mappings replace old contents with zero
+            // pages. ld.so uses this for the BSS tail of a shared object.
+            trace!("mmap anonymous MAP_FIXED({addr:#x}, {len:#x}) -> staged zero mapping");
+            return crate::exec::stage_file_mmap(
+                t,
+                addr,
+                microvisor_abi::page_ceil(len),
+                prot,
+                &[],
+            );
         }
         match mem.mmap_arena.alloc(len) {
             Some(base) => {
-                trace!("mmap(len={len:#x}, prot={prot:#x}) -> {base:#x}");
-                Response::ReturnValue(base as i64)
+                drop(mem);
+                // A virtual munmap leaves the arena's host VMA in place, so
+                // a reused range may still contain old bytes or read-only
+                // protections from a file mapping. Linux MAP_ANONYMOUS must
+                // return fresh zero pages with exactly `prot`; rematerialize
+                // the range through the child trampoline on every allocation.
+                trace!("mmap anonymous(len={len:#x}, prot={prot:#x}) -> staged {base:#x}");
+                crate::exec::stage_file_mmap(
+                    t,
+                    base,
+                    microvisor_abi::page_ceil(len),
+                    prot,
+                    &[],
+                )
             }
             None => {
                 trace!("mmap(len={len:#x}): arena exhausted -> ENOMEM");
                 Response::ReturnErrno(errno::ENOMEM)
             }
         }
+    }
+
+    /// Materialize a Gofer-backed file mapping through the reserved-signal
+    /// trampoline. This mirrors Linux `mmap(2)` address/offset validation,
+    /// but implements file contents as a point-in-time snapshot.
+    fn sys_file_mmap(&self, t: &Task, request: MmapRequest) -> Response {
+        let MmapRequest {
+            address: addr,
+            length: len,
+            protection: prot,
+            flags,
+            fd,
+            offset,
+        } = request;
+        if !offset.is_multiple_of(microvisor_abi::PAGE_SIZE) {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        let private = flags & microvisor_abi::MAP_PRIVATE != 0;
+        let shared = flags & microvisor_abi::MAP_SHARED != 0;
+        if private == shared {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        if shared && prot & microvisor_abi::PROT_WRITE != 0 {
+            return Response::ReturnErrno(errno::EACCES);
+        }
+        let file = {
+            let files = t.proc_.files.lock().unwrap();
+            match files.get(fd) {
+                Some(FdEntry::File { file }) => std::sync::Arc::clone(file),
+                Some(FdEntry::Dir { .. }) => return Response::ReturnErrno(errno::EACCES),
+                Some(_) => return Response::ReturnErrno(errno::ENODEV),
+                None => return Response::ReturnErrno(errno::EBADF),
+            }
+        };
+
+        let mapped_len = microvisor_abi::page_ceil(len);
+        if mapped_len > crate::exec::STAGING_LEN - crate::exec::DATA_OFF {
+            return Response::ReturnErrno(errno::ENOMEM);
+        }
+        let fixed = flags & microvisor_abi::MAP_FIXED != 0;
+        let mapped_address = {
+            let mut memory = t.proc_.mem.lock().unwrap();
+            if fixed {
+                if !addr.is_multiple_of(microvisor_abi::PAGE_SIZE) {
+                    return Response::ReturnErrno(errno::EINVAL);
+                }
+                let range = crate::mem::Range {
+                    start: addr,
+                    len: mapped_len,
+                };
+                if !memory.mmap_arena.contains(&range) {
+                    return Response::ReturnErrno(errno::ENOMEM);
+                }
+                // ld.so overlays segment mappings onto a previously reserved
+                // file span. If the range was free, claim it; if it was
+                // already allocated, MAP_FIXED intentionally replaces it.
+                if !memory.mmap_arena.is_allocated(&range) && !memory.mmap_arena.alloc_at(range) {
+                    return Response::ReturnErrno(errno::ENOMEM);
+                }
+                addr
+            } else {
+                match memory.mmap_arena.alloc(mapped_len) {
+                    Some(address) => address,
+                    None => return Response::ReturnErrno(errno::ENOMEM),
+                }
+            }
+        };
+
+        let mut data = Vec::with_capacity(len as usize);
+        let mut cursor = 0u64;
+        while cursor < len {
+            let count = (len - cursor).min(1024 * 1024) as u32;
+            match self.gofer.lock().unwrap().read(file.fid, offset + cursor, count) {
+                Ok(chunk) => {
+                    let chunk_len = chunk.len() as u64;
+                    data.extend_from_slice(&chunk);
+                    cursor += chunk_len;
+                    // 9P's negotiated message size may make a successful
+                    // Tread shorter than `count`; only an empty reply is EOF.
+                    if chunk_len == 0 {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    t.proc_.mem.lock().unwrap().mmap_arena.free(crate::mem::Range {
+                        start: mapped_address,
+                        len: mapped_len,
+                    });
+                    return Response::ReturnErrno(errno_of(&error));
+                }
+            }
+        }
+
+        crate::exec::stage_file_mmap(t, mapped_address, mapped_len, prot, &data)
     }
 
     /// `munmap(addr, len)` — `man 2 munmap`. Arena ranges are virtual frees;

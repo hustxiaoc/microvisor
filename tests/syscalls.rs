@@ -57,6 +57,35 @@ fn build_fixture(name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Compile a dynamically linked fixture so Stage 6 exercises `PT_INTERP`
+/// and the file-backed `mmap(2)` sequence used by the system dynamic loader.
+fn build_dynamic_fixture(name: &str) -> Option<PathBuf> {
+    if Command::new("cc")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("SKIP: no `cc` available to build dynamic fixture {name}");
+        return None;
+    }
+    static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let unique = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/programs")
+        .join(format!("{name}.c"));
+    let output = fixture_dir().join(format!("{name}-dynamic-{unique}"));
+    let status = Command::new("cc")
+        .args(["-O2", "-o"])
+        .arg(&output)
+        .arg(&source)
+        .status()
+        .expect("run cc");
+    assert!(status.success(), "cc failed for dynamic fixture {name}");
+    Some(output)
+}
+
 /// Run `microvisor run [--root DIR] <binary> [args…]` with a timeout;
 /// returns (stdout, stderr, exit code).
 fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String, i32) {
@@ -169,6 +198,23 @@ fn loader_rejects_garbage() -> io::Result<()> {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("error"), "expected an error, got: {stderr}");
     Ok(())
+}
+
+/// Stage 6 milestone: the loader follows `PT_INTERP`, and `ld.so` maps libc
+/// through Gofer-backed file snapshots before the program reaches `main`.
+#[test]
+fn dynamic_hello_loads_interpreter_and_libc() {
+    let Some(binary) = build_dynamic_fixture("dynamic_hello") else {
+        return;
+    };
+
+    let (native_out, native_code) = run_natively(&binary);
+    let (sandbox_out, sandbox_code) = run_in_sandbox(&binary);
+
+    assert_eq!(sandbox_out, native_out, "stdout must match native execution");
+    assert_eq!(sandbox_code, native_code, "exit code must match native execution");
+    assert_eq!(sandbox_out, "dynamic hello\n");
+    assert_eq!(sandbox_code, 23);
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +515,24 @@ fn stage4_exec_replaces_image() {
     let native = Command::new(&first).arg(second).output().unwrap();
     let (out, err, code) = run_mv(&first, None, &[second]);
     assert_eq!(code, 42, "{err}");
+    assert_eq!(Some(code), native.status.code());
+    assert_eq!(out.as_bytes(), native.stdout);
+}
+
+/// Stage 6 also covers the in-process exec trampoline: the new image can be
+/// dynamic even when the old image is the static Stage 4 fixture.
+#[test]
+fn dynamic_exec_loads_interpreter_and_libc() {
+    let Some(first) = build_fixture("exec_chain") else {
+        return;
+    };
+    let Some(second) = build_dynamic_fixture("dynamic_hello") else {
+        return;
+    };
+    let second = second.to_str().unwrap();
+    let native = Command::new(&first).arg(second).output().unwrap();
+    let (out, err, code) = run_mv(&first, None, &[second]);
+    assert_eq!(code, 23, "{err}");
     assert_eq!(Some(code), native.status.code());
     assert_eq!(out.as_bytes(), native.stdout);
 }
@@ -1012,4 +1076,3 @@ fn stage5_busybox_interactive_job_control() {
     assert_eq!(status.code(), Some(0), "interactive session exit: {status:?}");
     std::fs::remove_dir_all(&root).ok();
 }
-

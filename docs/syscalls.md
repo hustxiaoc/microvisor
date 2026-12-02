@@ -103,7 +103,7 @@ Legend:
 | `access`, `faccessat`, `faccessat2` | 21, 269, 439 | ✅ | Gofer `Taccess` via `faccessat2` on an `O_PATH` handle (`faccessat2`'s flag argument is ignored for now — documented). |
 | `mkdirat` | 258 | ✅ | Confine-the-parent: `openat2(O_PATH|O_DIRECTORY)` on the parent, then `mkdirat(basename)`. |
 | `unlinkat` | 263 | ✅ | Same pattern; `AT_REMOVEDIR` honored (rmdir). |
-| file `mmap` | 9 | ⬜ | Still `ENODEV` — file mappings need page-cache design, a later stage. |
+| file `mmap` | 9 | 🟡 | Stage 6 eager Gofer snapshot in the mmap arena; private and read-only shared mappings work, writable shared mappings are `EACCES`; no coherent page cache. |
 | `statx` | 332 | ⬜ | Default `ENOSYS` arm. |
 
 ## Stage 1 coverage
@@ -115,9 +115,10 @@ Legend:
 | `fstat` | 5 | ✅ | Supervisor `fstat`s its own fd (0–2) and copies the 144-byte `struct stat` into the child. Landed early because glibc stdio requires it. |
 | `newfstatat` | 262 | 🟡 | Only `AT_EMPTY_PATH` with an empty path (= `fstat`). Path resolution is Stage 2. |
 | `brk` | 12 | ✅ | Virtualized by the `BrkTracker` over the pre-mapped brk arena; follows the kernel contract (returns current break on failure, never errno). |
-| `mmap` | 9 | 🟡 | Anonymous private mappings served from the pre-mapped arena (first-fit free list). File mappings → `ENODEV` (Stage 2); `PROT_EXEC` → `EPERM` (W^X policy); `MAP_FIXED` only inside the arena. |
+| `mmap` | 9 | 🟡 | Anonymous mappings and Gofer-backed file snapshots use the pre-mapped arena. `MAP_FIXED` overlays and executable file segments work through a trusted child trampoline; anonymous executable mappings remain denied. |
 | `munmap` | 11 | 🟡 | Arena ranges: virtual free (coalescing free list). Non-arena ranges: 🔁 CONTINUE. Partial arena overlaps → `EINVAL`. |
 | `mprotect` | 10 | 🟡 | 🔁 CONTINUE, but adding `PROT_EXEC` to arena pages is denied (W^X policy). |
+| `futex` | 202 | 🔁 | Native wait/wake on the sandbox tasks' real shared address space; required by dynamically linked glibc startup. |
 | `exit`, `exit_group` | 60, 231 | 🔁 | Must end the calling thread/process; CONTINUE. Stage 4 keeps CONTINUE but adds exit-status virtualization. |
 | `arch_prctl` | 158 | 🔁 | `ARCH_SET_FS` installs TLS in the calling thread — cannot be done remotely. |
 | `set_tid_address` | 218 | 🔁 | Per-thread kernel bookkeeping. Stage 4 virtualizes with the thread model. |

@@ -203,6 +203,15 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 - [ ] Static `/proc` and `/sys` stubs, then dynamic generation
 - **Milestone:** a multi-process shell script and a simple `epoll` server run
 
+### Phase 6 — Dynamic binaries and file-backed mappings
+- [x] Parse and load `PT_INTERP`
+- [x] Publish correct `AT_BASE` and `AT_ENTRY` auxiliary-vector values
+- [x] Gofer-backed snapshot `mmap` with `MAP_FIXED` segment overlays
+- [x] Dynamic startup and dynamic `execve` integration tests
+- [x] Real `/bin/echo` and `/usr/bin/python3.11` smoke tests
+- **Milestone:** dynamically linked glibc programs load their interpreter and
+  shared libraries without giving the sandbox a host file descriptor
+
 ---
 
 ## Compatibility
@@ -210,6 +219,9 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 | Scenario | Phase | Status |
 | :--- | :--- | :--- |
 | Static "hello world" | 1 | ✅ passing |
+| Dynamic "hello world" | 6 | ✅ passing (startup and `execve`) |
+| System `/bin/echo` | 6 | ✅ passing |
+| System Python 3.11 | 6 | ✅ passing (`-c` smoke test) |
 | Static memory exerciser (brk/mmap/munmap) | 1 | ✅ passing |
 | `echo`, `true`, `false` (static builds) | 1 | 🟡 works for static binaries |
 | `cat`, `ls`, `head` | 2 | ✅ passing (cat, ls) |

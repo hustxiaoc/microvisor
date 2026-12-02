@@ -86,8 +86,7 @@ pub const AT_PHDR: u64 = 3;
 pub const AT_PHENT: u64 = 4;
 /// Number of program header entries.
 pub const AT_PHNUM: u64 = 5;
-/// Base address of the interpreter (ld.so). 0 for static binaries, which is
-/// all Stage 1 supports.
+/// Load bias of the interpreter (`ld.so`), or 0 for static binaries.
 pub const AT_BASE: u64 = 7;
 /// Flags (unused, always 0).
 pub const AT_FLAGS: u64 = 8;

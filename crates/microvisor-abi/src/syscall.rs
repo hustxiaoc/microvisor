@@ -101,6 +101,9 @@ pub const SYS_FACCESSAT: i32 = 269;
 pub const SYS_SET_TID_ADDRESS: i32 = 218;
 /// `set_robust_list(head, len)` — per-thread futex death notification list.
 pub const SYS_SET_ROBUST_LIST: i32 = 273;
+/// `futex(uaddr, op, val, timeout, uaddr2, val3)` — synchronization on a
+/// user-space word (`man 2 futex`).
+pub const SYS_FUTEX: i32 = 202;
 /// `rseq(area, len, flags, sig)` — restartable-sequences registration; glibc
 /// ≥ 2.35 performs it during startup.
 pub const SYS_RSEQ: i32 = 334;

@@ -179,7 +179,18 @@ pub fn spawn(
     let file_bytes = std::fs::read(program)?;
     let image = elf::parse(&file_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let plan = loader::plan(&image)?;
+    let mut plan = loader::plan(&image)?;
+    let interpreter_bytes = if let Some(interpreter) = plan.interpreter_path.as_deref() {
+        let relative = interpreter.strip_prefix('/').unwrap_or(interpreter);
+        Some(std::fs::read(root.join(relative))?)
+    } else {
+        None
+    };
+    if let Some(bytes) = interpreter_bytes.as_deref() {
+        let interpreter = elf::parse(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        loader::attach_interpreter(&mut plan, &interpreter)?;
+    }
 
     // 2. The netstack, if requested. Created before the sandbox fork, so the
     //    child must close its inherited copy of the AF_PACKET fd (a sandbox
@@ -262,7 +273,7 @@ pub fn spawn(
             }
         }
         // This branch never returns; every failure exits the process.
-        let err = child_main(gofer_sock, net_fd, handoff, &image, &plan, argv, envp);
+        let err = child_main(gofer_sock, net_fd, handoff, &plan, argv, envp);
         // child_main returns only on failure.
         let msg = format!("microvisor-child: {err}\n");
         // SAFETY: msg is valid for its length; stderr is inherited.
@@ -366,7 +377,6 @@ fn child_main(
     gofer_sock: RawFd,
     net_fd: Option<RawFd>,
     handoff: *mut HandoffPage,
-    image: &elf::ElfImage,
     plan: &loader::LoadPlan,
     argv: &[String],
     envp: &[String],
@@ -386,7 +396,7 @@ fn child_main(
     // ordinary syscalls still work.
     // SAFETY: plan was computed from this very image; after this call the
     // process's old runtime state is dead (we only filter + jump next).
-    let loaded = match unsafe { loader::load(image, plan, argv, envp) } {
+    let loaded = match unsafe { loader::load(plan, argv, envp) } {
         Ok(l) => l,
         Err(e) => return format!("loader failed: {e}"),
     };

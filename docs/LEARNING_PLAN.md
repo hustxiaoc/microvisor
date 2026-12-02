@@ -257,6 +257,48 @@ stretch target was not attempted; busybox covers the milestone.
 
 ---
 
+## Stage 6 — Dynamic Loading and File-Backed Memory Maps
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-6-dynamic-loading.md`](stages/stage-6-dynamic-loading.md).
+> The GitHub commit link is pending because the stage changes are not yet
+> committed.
+
+Run ordinary dynamically linked distribution binaries without giving the
+sandbox host file descriptors for its interpreter or shared libraries.
+
+**Concepts learned**
+- ELF `PT_INTERP`, interpreter load bias, and the distinct meanings of
+  `AT_BASE`, `AT_ENTRY`, and the initial instruction pointer.
+- The shared-object mapping sequence: span reservation, `MAP_FIXED` segment
+  overlays, anonymous BSS, and final RELRO protections.
+- Why seccomp user notification cannot inject memory mappings into a target
+  process.
+- The difference between an eager file snapshot and a coherent demand-paged
+  page cache.
+
+**Implementation tasks**
+- [x] Parse and validate `PT_INTERP`.
+- [x] Load the executable and interpreter with separate biases and correct
+      auxiliary-vector values.
+- [x] Implement Gofer-backed private and read-only shared file mappings.
+- [x] Support executable and `MAP_FIXED` shared-object segment overlays.
+- [x] Support dynamic startup and virtual dynamic `execve(2)`.
+- [x] Compare a dynamic fixture with native execution and smoke-test system
+      `/bin/echo` and Python 3.11.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — dynamically linked hello-world
+passes through both startup and virtual exec, `/bin/echo` runs normally, and
+`/usr/bin/python3.11 -c 'print(...)'` completes under full syscall
+supervision.
+
+**Study material**
+- `man 5 elf`, `man 2 mmap`, `man 3 getauxval`
+- glibc `elf/rtld.c` and `elf/dl-map-segments.h`
+- gVisor: `pkg/sentry/loader/`, `pkg/sentry/mm/`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

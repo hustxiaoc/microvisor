@@ -54,6 +54,17 @@
 //! stays held until the trampoline has finished reading the payload.
 //! Unlike [gVisor's loader](https://github.com/google/gvisor/tree/master/pkg/sentry/loader),
 //! this trampoline must run inside the application's native address space.
+//!
+//! ## Stage 6 file mappings
+//!
+//! The same reserved signal solves another seccomp-notify limitation:
+//! a supervisor cannot inject `mmap(2)` into a stopped child. For a
+//! file-backed mapping, the Sentry reads a snapshot through the Gofer,
+//! publishes it in staging, and signals the target. The trampoline creates
+//! anonymous pages at the arena address, copies the snapshot, applies the
+//! requested protection, and patches the interrupted syscall result in its
+//! `ucontext`. This mirrors gVisor's Sentry-owned mappings conceptually but
+//! deliberately omits a coherent page cache and writable shared mappings.
 
 use std::io;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -88,6 +99,8 @@ pub const SIGNAL_OFF: u64 = 4096;
 pub(crate) enum StagingKind {
     Exec = 1,
     Signal = 2,
+    /// One file-backed `mmap(2)` transaction.
+    FileMmap = 3,
 }
 
 fn staging_owner() -> &'static AtomicI32 {
@@ -115,6 +128,15 @@ const E_BLOB_LEN: usize = 11;
 const E_RSP_OFF: usize = 12;
 const E_N_RELOCS: usize = 13;
 const E_RELOCS_OFF: usize = 14;
+// File-mmap payload. The trampoline maps anonymous pages at M_ADDR, copies
+// M_DATA_LEN snapshot bytes from staging, applies M_PROT, then patches the
+// interrupted syscall's saved RAX to M_ADDR before returning through
+// rt_sigreturn.
+const MM_ADDR: usize = 2;
+const MM_LEN: usize = 3;
+const MM_PROT: usize = 4;
+const MM_DATA_OFF: usize = 5;
+const MM_DATA_LEN: usize = 6;
 // One mapping record = 6 words: map_vaddr, map_len, prot, data_off,
 // copy_dst, copy_len. Map ranges are page-aligned (MAP_FIXED demands it);
 // the copy may start mid-page at the segment's raw vaddr.
@@ -166,13 +188,21 @@ pub fn install_trampoline() -> io::Result<()> {
     }
     const SA_SIGINFO: u64 = 4;
     const SA_RESTORER: u64 = 0x0400_0000;
+    const SA_NODEFER: u64 = 0x4000_0000;
     // Cast through the fn-item's pointer type to keep the address-of-code
     // explicit (direct fn-item-as-usize casts are flagged by the compiler).
-    let trampoline_addr = exec_trampoline as unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::ucontext_t) -> ! as usize;
+    let trampoline_addr =
+        exec_trampoline as unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::ucontext_t)
+            as usize;
     let restorer_addr = restorer_stub as extern "C" fn() -> ! as usize;
     let act = KernelSigAction {
         handler: trampoline_addr as u64,
-        flags: SA_SIGINFO | SA_RESTORER,
+        // Exec deliberately jumps out of this handler instead of returning
+        // through rt_sigreturn. Without SA_NODEFER the kernel-added SIGUSR2
+        // mask would therefore survive forever, preventing later file-mmap
+        // transactions after an in-process exec. The staging gate already
+        // serializes transactions, so re-entrant delivery is not possible.
+        flags: SA_SIGINFO | SA_RESTORER | SA_NODEFER,
         restorer: restorer_addr as u64,
         mask: 0,
     };
@@ -215,7 +245,7 @@ unsafe extern "C" fn exec_trampoline(
     _sig: i32,
     info: *mut libc::siginfo_t,
     uctx: *mut libc::ucontext_t,
-) -> ! {
+) {
     let hdr = STAGING_BASE as *const u64;
     // Acquire pairs with publish_staging: the target owns the payload until
     // it has copied every byte it needs.
@@ -224,6 +254,9 @@ unsafe extern "C" fn exec_trampoline(
         kind if kind == StagingKind::Exec as u64 => unsafe { trampoline_exec(hdr) },
         // SAFETY: pointers were supplied by the kernel for this signal frame.
         kind if kind == StagingKind::Signal as u64 => unsafe { crate::signal::trampoline_deliver(info, uctx) },
+        // SAFETY: the published mapping payload and ucontext belong to this
+        // interrupted mmap syscall.
+        kind if kind == StagingKind::FileMmap as u64 => unsafe { trampoline_file_mmap(hdr, uctx) },
         _ => {
             // Stale/unknown payload: cannot happen (the Sentry only signals
             // with a fresh payload); die rather than run the wrong program.
@@ -231,6 +264,72 @@ unsafe extern "C" fn exec_trampoline(
             unsafe { libc::_exit(127) }
         }
     }
+}
+
+/// Materialize one Gofer file snapshot in the target task.
+///
+/// The seccomp user-notification API cannot inject an `mmap(2)` into another
+/// process. The reserved signal temporarily enters this trusted trampoline
+/// in the child, where a real anonymous `MAP_FIXED` plus `mprotect(2)` can
+/// establish the requested mapping. The bytes still came exclusively
+/// through the Gofer; the child never receives a host file descriptor.
+///
+/// # Safety
+/// `hdr` and `uctx` are the staging payload and live signal context selected
+/// by [`StagingKind::FileMmap`]. All payload bounds were checked before
+/// publication.
+unsafe fn trampoline_file_mmap(hdr: *const u64, uctx: *mut libc::ucontext_t) {
+    // SAFETY: fixed header words were published before the signal.
+    let address = unsafe { *hdr.add(MM_ADDR) };
+    let length = unsafe { *hdr.add(MM_LEN) } as usize;
+    let protection = unsafe { *hdr.add(MM_PROT) } as i32;
+    let data_offset = unsafe { *hdr.add(MM_DATA_OFF) };
+    let data_length = unsafe { *hdr.add(MM_DATA_LEN) } as usize;
+
+    // Map writable pages first because process_vm_writev cannot populate an
+    // execute-only or read-only target. MAP_FIXED is safe here: the Sentry's
+    // arena allocator reserved this exact range for the guest mapping.
+    let mapped = unsafe {
+        libc::mmap(
+            address as *mut libc::c_void,
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    };
+    let result = if mapped == libc::MAP_FAILED || mapped != address as *mut libc::c_void {
+        -(libc::ENOMEM as i64)
+    } else {
+        if data_length != 0 {
+            // SAFETY: source lies in staging and destination in the fresh RW
+            // mapping; the ranges are disjoint.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (STAGING_BASE + data_offset) as *const u8,
+                    address as *mut u8,
+                    data_length,
+                );
+            }
+        }
+        // SAFETY: exact range just mapped above.
+        if unsafe { libc::mprotect(address as *mut libc::c_void, length, protection) } != 0 {
+            -(libc::EACCES as i64)
+        } else {
+            address as i64
+        }
+    };
+
+    // The original trapped mmap was answered EINTR to enter this handler.
+    // Replace that saved result with the mapping address (or a kernel-style
+    // negative errno), then return through rt_sigreturn to the instruction
+    // after the original syscall.
+    // SAFETY: REG_RAX is an in-bounds x86_64 general-register index.
+    unsafe {
+        (*uctx).uc_mcontext.gregs[libc::REG_RAX as usize] = result;
+    }
+    release_staging();
 }
 
 /// The exec half of the trampoline: map the staged image in place, zero the
@@ -400,13 +499,28 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
             return Err(errno::ENOEXEC);
         }
     };
-    let plan = match loader::plan(&image) {
+    let mut plan = match loader::plan(&image) {
         Ok(p) => p,
         Err(e) => {
             trace!("execve({resolved}): plan failed: {e}");
             return Err(errno::ENOEXEC);
         }
     };
+    if let Some(interpreter_path) = plan.interpreter_path.clone() {
+        let interpreter_resolved = crate::fs::normalize(&interpreter_path);
+        let interpreter_bytes = read_via_gofer(k, &interpreter_resolved).map_err(|error| {
+            trace!("execve({resolved}): interpreter {interpreter_path} read failed: {error}");
+            errno_of(&error)
+        })?;
+        let interpreter = microvisor_abi::elf::parse(&interpreter_bytes).map_err(|error| {
+            trace!("execve({resolved}): interpreter parse failed: {error}");
+            errno::ENOEXEC
+        })?;
+        loader::attach_interpreter(&mut plan, &interpreter).map_err(|error| {
+            trace!("execve({resolved}): interpreter plan failed: {error}");
+            errno::ENOEXEC
+        })?;
+    }
     // 3. argv/envp from the child's memory.
     let argv = read_strvec(t, argv_ptr).inspect_err(|err| trace!("execve({resolved}): argv errno {err}"))?;
     let envp = read_strvec(t, envp_ptr).inspect_err(|err| trace!("execve({resolved}): envp errno {err}"))?;
@@ -428,7 +542,7 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
     let seg_bytes: u64 = plan
         .segments
         .iter()
-        .map(|s| microvisor_abi::page_ceil(s.filesz))
+        .map(|segment| microvisor_abi::page_ceil(segment.data.len() as u64))
         .sum();
     let blob_off = seg_data_off + seg_bytes;
     // Every table in the staging region is u64-word addressed; the blob's
@@ -474,16 +588,16 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
             m.add(idx).write(map_start);
             m.add(idx + 1).write(map_end - map_start);
             m.add(idx + 2).write(seg.prot as u32 as u64);
-            m.add(idx + 3).write(if seg.filesz > 0 { cursor } else { 0 });
+            m.add(idx + 3).write(if seg.data.is_empty() { 0 } else { cursor });
             m.add(idx + 4).write(seg.vaddr);
-            m.add(idx + 5).write(seg.filesz);
-            if seg.filesz > 0 {
+            m.add(idx + 5).write(seg.data.len() as u64);
+            if !seg.data.is_empty() {
                 std::ptr::copy_nonoverlapping(
-                    image.bytes.as_ptr().add(seg.file_off as usize),
+                    seg.data.as_ptr(),
                     (STAGING_BASE + cursor) as *mut u8,
-                    seg.filesz as usize,
+                    seg.data.len(),
                 );
-                cursor += microvisor_abi::page_ceil(seg.filesz);
+                cursor += microvisor_abi::page_ceil(seg.data.len() as u64);
             }
         }
         std::ptr::copy_nonoverlapping(
@@ -600,6 +714,63 @@ pub(crate) fn reserve_staging(tgid: i32) {
 /// Publish a complete payload before sending the reserved signal to its owner.
 pub(crate) fn publish_staging(kind: StagingKind) {
     staging_kind().store(kind as u64, Ordering::Release);
+}
+
+/// Publish one materialized mapping and enter the trusted child trampoline.
+///
+/// The caller has already reserved `address..address+length` in the arena
+/// and read `data` through the Gofer. The original `mmap(2)` notification is
+/// answered with `EINTR`; signal delivery replaces that saved result with
+/// the mapping address before returning to user space.
+pub(crate) fn stage_file_mmap(
+    task: &Task,
+    address: u64,
+    length: u64,
+    protection: u32,
+    data: &[u8],
+) -> Response {
+    if data.len() as u64 > length || DATA_OFF + data.len() as u64 > STAGING_LEN {
+        return Response::ReturnErrno(errno::ENOMEM);
+    }
+    reserve_staging(task.real_tgid);
+    // SAFETY: staging is writable for STAGING_LEN and the payload bounds
+    // were checked above.
+    unsafe {
+        let header = STAGING_BASE as *mut u64;
+        header.add(MM_ADDR).write(address);
+        header.add(MM_LEN).write(length);
+        header.add(MM_PROT).write(u64::from(protection));
+        header.add(MM_DATA_OFF).write(DATA_OFF);
+        header.add(MM_DATA_LEN).write(data.len() as u64);
+        std::ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            (STAGING_BASE + DATA_OFF) as *mut u8,
+            data.len(),
+        );
+    }
+    // The trampoline performs one mmap and one mprotect. Both must execute
+    // in the child rather than being virtualized by the syscall dispatcher.
+    task.proc_.exec_steps.store(2, Ordering::Release);
+    publish_staging(StagingKind::FileMmap);
+    // SAFETY: send the reserved signal to this exact sandbox thread.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            task.real_tgid,
+            task.real_tid,
+            microvisor_abi::signal::SIGUSR2,
+        )
+    } != 0
+    {
+        task.proc_.exec_steps.store(0, Ordering::Release);
+        release_staging();
+        return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+    }
+    trace!(
+        "file mmap staged: address={address:#x}, length={length:#x}, bytes={}",
+        data.len()
+    );
+    Response::ReturnErrno(errno::EINTR)
 }
 
 /// Release the gate after the trampoline's final read or a failed send.

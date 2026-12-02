@@ -1,4 +1,4 @@
-//! Minimal ELF64 parser — just enough to load a static x86_64 executable.
+//! Minimal ELF64 parser for static and dynamically linked x86_64 executables.
 //!
 //! An ELF file is a header (`Elf64_Ehdr`) followed by a program-header table
 //! (`Elf64_Phdr[]`); each `PT_LOAD` entry describes one span of the file that
@@ -6,7 +6,9 @@
 //! disk → `p_vaddr`/`p_memsz` in memory, with the `p_memsz - p_filesz` tail
 //! zero-filled — that tail is the `.bss`). `man 5 elf` has the full format;
 //! gVisor's loader (in `pkg/sentry/loader/`) handles many more cases
-//! (interpreters, `PT_TLS`, `PT_GNU_RELRO`, ...), which we add in later stages.
+//! (`PT_TLS`, `PT_GNU_RELRO`, architecture-specific properties, ...).
+//! Microvisor Stage 6 additionally reads `PT_INTERP`, while leaving the
+//! interpreter itself responsible for TLS and dynamic relocations.
 //!
 //! Parsing is pure safe code over a byte slice so it is trivially testable;
 //! mapping the segments into a process is the sentry loader's job.
@@ -29,6 +31,8 @@ pub const ET_DYN: u16 = 3;
 
 /// `p_type`: a loadable segment — the only type Stage 1 acts on.
 pub const PT_LOAD: u32 = 1;
+/// `p_type`: path of the ELF interpreter, normally `ld-linux-x86-64.so.2`.
+pub const PT_INTERP: u32 = 3;
 
 /// `p_flags` bits (note: these are the *ELF* values, not `PROT_*`).
 pub const PF_X: u32 = 0x1;
@@ -82,6 +86,8 @@ pub enum ElfError {
     UnsupportedType(u16),
     /// A program header points outside the file.
     PhdrOutOfBounds,
+    /// `PT_INTERP` is not a non-empty NUL-terminated UTF-8 path.
+    InvalidInterpreter,
 }
 
 impl core::fmt::Display for ElfError {
@@ -91,7 +97,37 @@ impl core::fmt::Display for ElfError {
             Self::NotX86_64Elf => write!(f, "not a 64-bit little-endian x86_64 ELF"),
             Self::UnsupportedType(t) => write!(f, "unsupported ELF type {t} (need ET_EXEC or ET_DYN)"),
             Self::PhdrOutOfBounds => write!(f, "program header extends past end of file"),
+            Self::InvalidInterpreter => write!(f, "PT_INTERP is not a valid NUL-terminated UTF-8 path"),
         }
+    }
+}
+
+impl ElfImage<'_> {
+    /// Return the `PT_INTERP` path requested by a dynamically linked image.
+    ///
+    /// The path is an absolute guest path interpreted relative to the
+    /// sandbox root. Static executables return `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns [`ElfError::InvalidInterpreter`] for an empty, unterminated,
+    /// or non-UTF-8 interpreter field, matching Linux's `ENOEXEC` rejection
+    /// of malformed executable metadata (`man 2 execve`).
+    pub fn interpreter(&self) -> Result<Option<&str>, ElfError> {
+        let Some(header) = self.phdrs.iter().find(|header| header.p_type == PT_INTERP) else {
+            return Ok(None);
+        };
+        let start = header.p_offset as usize;
+        let end = start + header.p_filesz as usize;
+        let field = &self.bytes[start..end];
+        let Some(path) = field.strip_suffix(&[0]) else {
+            return Err(ElfError::InvalidInterpreter);
+        };
+        if path.is_empty() || path.contains(&0) {
+            return Err(ElfError::InvalidInterpreter);
+        }
+        std::str::from_utf8(path)
+            .map(Some)
+            .map_err(|_| ElfError::InvalidInterpreter)
     }
 }
 
@@ -236,6 +272,29 @@ mod tests {
         let mut b = tiny_elf();
         b[0] = 0;
         assert_eq!(parse(&b).unwrap_err(), ElfError::NotX86_64Elf);
+    }
+
+    #[test]
+    fn reads_interpreter_path() {
+        let mut bytes = tiny_elf();
+        let path = b"/lib64/ld-linux-x86-64.so.2\0";
+        let interpreter_offset = bytes.len();
+        bytes.extend_from_slice(path);
+        bytes[56..58].copy_from_slice(&2u16.to_le_bytes());
+        bytes.splice(120..120, std::iter::repeat_n(0, 56));
+
+        let header = 64 + 56;
+        bytes[header..header + 4].copy_from_slice(&PT_INTERP.to_le_bytes());
+        bytes[header + 8..header + 16]
+            .copy_from_slice(&(interpreter_offset as u64 + 56).to_le_bytes());
+        bytes[header + 32..header + 40].copy_from_slice(&(path.len() as u64).to_le_bytes());
+        bytes[header + 40..header + 48].copy_from_slice(&(path.len() as u64).to_le_bytes());
+
+        let image = parse(&bytes).expect("parse dynamic metadata");
+        assert_eq!(
+            image.interpreter().expect("valid PT_INTERP"),
+            Some("/lib64/ld-linux-x86-64.so.2")
+        );
     }
 
     #[test]
