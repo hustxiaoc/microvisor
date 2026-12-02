@@ -9,7 +9,7 @@ path resolution matches native Linux for symlinks and `..`.
 [Stage 2 file confinement](stage-2-file-system.md) and the
 [Stage 4 /proc stubs](stage-4-processes-signals-compatibility.md). This
 stage's commit:
-[`COMMIT_HASH`](https://github.com/hustxiaoc/microvisor/commit/COMMIT_HASH).
+[`28ff051`](https://github.com/hustxiaoc/microvisor/commit/28ff051).
 See the [learning plan](../LEARNING_PLAN.md#stage-8--a-real-vfs-layer) and
 the [design boundaries](../design/stage-8-vfs.md).
 
