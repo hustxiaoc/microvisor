@@ -25,12 +25,11 @@
 //! construction, and the guest cannot observe the host's boot time); CPU
 //! clocks are read from `/proc/<pid>/stat`, so they measure the sandboxed
 //! process itself rather than the Sentry. `nanosleep`/`clock_nanosleep` are
-//! virtualized too: the Sentry performs a sliced host sleep and polls the
-//! task's pending-signal set, so a caught signal interrupts the sleep with
-//! `EINTR` and a filled `rem` — which a plain CONTINUE (the Stage 4 answer)
-//! cannot do, since no notification is in flight while the kernel sleeps the
-//! thread. This occupies a worker thread for the sleep's duration, the same
-//! trade-off `rt_sigsuspend` already makes. `getrandom` is served from a
+//! virtualized too: the handler records a deadline, then the pending-syscall
+//! reactor polls the task's pending-signal set and completes the retained
+//! seccomp notification. A caught signal interrupts the sleep with `EINTR`
+//! and a filled `rem`, without occupying a syscall worker. `getrandom` is
+//! served from a
 //! per-sandbox xoshiro256** generator seeded once from the host `getrandom` at
 //! spawn; `GRND_RANDOM` is answered from the same pool (documented
 //! divergence: Linux draws from a separate `/dev/random` pool), and
@@ -40,6 +39,7 @@ use microvisor_abi::errno;
 
 use crate::child_mem;
 use crate::handlers::Kernel;
+use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
 use crate::task::Task;
 
@@ -116,6 +116,7 @@ fn host_or_zero(clk: libc::clockid_t) -> Timespec {
 /// against which virtual clocks are rebased. Only the uptime-family clocks
 /// need an epoch; CLOCK_REALTIME passes the wall clock through untouched,
 /// so there is nothing to store for it.
+#[derive(Clone)]
 pub struct Clocks {
     /// Host CLOCK_MONOTONIC when the sandbox spawned; guest MONOTONIC is
     /// host-monotonic minus this, so the guest sees its own uptime.
@@ -358,40 +359,47 @@ pub fn sys_gettimeofday(k: &Kernel, t: &Task, tv: u64, _tz: u64) -> Response {
     Response::ReturnValue(0)
 }
 
-/// The shared sleep engine: park in short host-sleep slices until the
-/// (virtual-MONOTONIC) deadline passes, polling the pending-signal set so a
-/// caught signal ends the sleep with `EINTR` and a filled `rem`.
+/// State retained by the pending-syscall reactor for one sleep.
 ///
-/// Why slices instead of one host sleep until the deadline: while this
-/// worker sleeps, the task has no notification in flight, so the only way a
-/// sandbox signal (recorded in the virtual pending set by `kill(2)`) can
-/// interrupt us is if we look for it. 2ms slices keep the added latency
-/// below what a guest `nanosleep` can reliably measure, and the host sleep
-/// still does the actual waiting. The polling loop touches only the signals
-/// mutex, so lock order (tasks → files → gofer, signals leaf) is respected.
-fn sleep_until(t: &Task, clocks: &Clocks, deadline: i128, rem_ptr: u64) -> Response {
-    loop {
-        if crate::signal::deliverable_pending(t) {
-            if rem_ptr != 0 {
-                let rem = Timespec::from_total_ns(deadline - clocks.uptime_ns());
-                if let Err(e) = write_timespec(t, rem_ptr, &rem) {
-                    return Response::ReturnErrno(e);
+/// The task keeps the virtual signal state and target address space alive;
+/// `deadline` is in the sandbox uptime domain, and `rem_ptr` is written only
+/// for an interrupted relative sleep, matching `nanosleep(2)`.
+pub struct PendingSleep {
+    task: std::sync::Arc<Task>,
+    clocks: Clocks,
+    deadline: i128,
+    rem_ptr: u64,
+}
+
+impl PendingSleep {
+    /// Return the real task ID used by reactor cancellation on reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check the deadline and virtual-signal interruption condition.
+    ///
+    /// `None` keeps the seccomp notification parked. `Some` is already
+    /// wrapped by the normal signal-delivery path and must be sent exactly
+    /// once by the reactor.
+    pub fn poll(&self) -> Option<Response> {
+        let response = if crate::signal::deliverable_pending(&self.task) {
+            if self.rem_ptr != 0 {
+                let rem = Timespec::from_total_ns(self.deadline - self.clocks.uptime_ns());
+                if let Err(error) = write_timespec(&self.task, self.rem_ptr, &rem) {
+                    return Some(crate::signal::deliver_on_answer(
+                        &self.task,
+                        Response::ReturnErrno(error),
+                    ));
                 }
             }
-            return Response::ReturnErrno(errno::EINTR);
-        }
-        let left = deadline - clocks.uptime_ns();
-        if left <= 0 {
-            return Response::ReturnValue(0);
-        }
-        let slice = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: left.min(2_000_000) as _, // ≤ 2ms polling slice
+            Response::ReturnErrno(errno::EINTR)
+        } else if self.deadline <= self.clocks.uptime_ns() {
+            Response::ReturnValue(0)
+        } else {
+            return None;
         };
-        // SAFETY: `slice` is a valid, non-negative timespec.
-        unsafe {
-            libc::clock_nanosleep(libc::CLOCK_MONOTONIC, 0, &slice, std::ptr::null_mut());
-        }
+        Some(crate::signal::deliver_on_answer(&self.task, response))
     }
 }
 
@@ -406,22 +414,26 @@ fn sleep_until(t: &Task, clocks: &Clocks, deadline: i128, rem_ptr: u64) -> Respo
 /// Supports relative sleeps on REALTIME/MONOTONIC/BOOTTIME and
 /// `TIMER_ABSTIME` against REALTIME or MONOTONIC (BOOTTIME abstime is
 /// folded into the uptime domain, matching how we rebase that clock).
+///
+/// Returns `Ok(Response)` for argument errors that can be answered
+/// immediately, or `Err(PendingSyscall)` after successful validation so the
+/// reactor owns the wait and final seccomp response.
 pub fn sys_clock_nanosleep(
     k: &Kernel,
-    t: &Task,
+    t: std::sync::Arc<Task>,
     clk: u64,
     flags: u64,
     req: u64,
     rem: u64,
-) -> Response {
+) -> Result<Response, PendingSyscall> {
     const TIMER_ABSTIME: u64 = 1;
     if flags & !TIMER_ABSTIME != 0 {
-        return Response::ReturnErrno(errno::EINVAL);
+        return Ok(Response::ReturnErrno(errno::EINVAL));
     }
-    let ts = match read_timespec(t, req) {
+    let ts = match read_timespec(&t, req) {
         Ok(v) if v.valid() => v,
-        Ok(_) => return Response::ReturnErrno(errno::EINVAL),
-        Err(e) => return Response::ReturnErrno(e),
+        Ok(_) => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        Err(e) => return Ok(Response::ReturnErrno(e)),
     };
     let now = k.clocks.uptime_ns();
     let abstime = flags & TIMER_ABSTIME != 0;
@@ -439,11 +451,17 @@ pub fn sys_clock_nanosleep(
         // warped mid-sleep, so we serve it from the monotonic engine).
         (CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME, false) => now + ts.total_ns(),
         (CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM, _) => {
-            return Response::ReturnErrno(errno::EPERM)
+            return Ok(Response::ReturnErrno(errno::EPERM))
         }
-        _ => return Response::ReturnErrno(errno::EINVAL),
+        _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
     };
-    sleep_until(t, &k.clocks, deadline, rem)
+    Err(PendingSyscall::Sleep(PendingSleep {
+        task: t,
+        clocks: k.clocks.clone(),
+        deadline,
+        // Linux ignores `rem` for TIMER_ABSTIME sleeps.
+        rem_ptr: if abstime { 0 } else { rem },
+    }))
 }
 
 /// `getrandom(buf, len, flags)` — serve from the per-sandbox PRNG.

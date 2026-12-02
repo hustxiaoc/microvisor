@@ -470,6 +470,42 @@ full suite (33/33) green.
 
 ---
 
+## Stage 12 — Pending-Syscall Reactor
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-12-pending-syscall-reactor.md`](stages/stage-12-pending-syscall-reactor.md).
+> The commit link is added after this stage is committed.
+
+Park blocking guest syscalls without parking syscall-worker threads, while
+keeping the implementation explicit and free of an async runtime.
+
+**Concepts learned**
+- Linux hrtimer wait queues and gVisor waiter registration.
+- A seccomp notification ID as a suspended syscall continuation token.
+- Exclusive notification ownership, task-death races, and deferred signal
+  delivery.
+- Why a small typed reactor is different from introducing Tokio.
+
+**Implementation tasks**
+- [x] Add immediate-versus-pending dispatch results.
+- [x] Add one reactor thread with registration, cancellation, ID validation,
+      final response delivery, and joined shutdown.
+- [x] Migrate `nanosleep` and `clock_nanosleep` while preserving `EINTR`,
+      `rem`, and staged virtual-signal delivery.
+- [x] Add a starvation regression with more sleepers than the worker pool.
+- [x] Compare the fixture against native execution with `strace`.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — 16 simultaneous sleepers no
+longer exhaust the maximum eight-worker pool; an unrelated trapped
+`clock_gettime` completes before their deadlines.
+
+**Study material**
+- `man 2 seccomp_unotify`, `man 2 clock_nanosleep`
+- Linux `kernel/time/hrtimer.c`
+- gVisor: `pkg/waiter/`, `pkg/sentry/kernel/task_block.go`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

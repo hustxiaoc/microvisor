@@ -565,6 +565,8 @@ impl Sandbox {
         // Serializes poll+RECV across workers; see the module docs.
         let recv_lock = Arc::new(std::sync::Mutex::new(()));
         let finished = Arc::new(AtomicUsize::new(0));
+        let reactor = crate::reactor::Reactor::start(self.notify.raw());
+        let reactor_handle = reactor.handle();
 
         let mut workers = Vec::with_capacity(worker_count);
         for id in 0..worker_count {
@@ -573,8 +575,9 @@ impl Sandbox {
             let shutdown = Arc::clone(&shutdown);
             let recv_lock = Arc::clone(&recv_lock);
             let finished = Arc::clone(&finished);
+            let reactor = reactor_handle.clone();
             workers.push(std::thread::spawn(move || {
-                worker_loop(id, notify_raw, kernel, shutdown, recv_lock);
+                worker_loop(id, notify_raw, kernel, shutdown, recv_lock, reactor);
                 finished.fetch_add(1, Ordering::Relaxed);
             }));
         }
@@ -602,6 +605,7 @@ impl Sandbox {
                     init_exit_at = Some(Instant::now());
                 }
                 self.kernel.tasks.lock().unwrap().remove(r);
+                reactor_handle.cancel_task(r);
                 exec::reap_staging(r);
             }
 
@@ -626,6 +630,7 @@ impl Sandbox {
                 for tid in dead {
                     trace!("task {tid} reaped by its sandbox parent; dropping");
                     table.remove(tid);
+                    reactor_handle.cancel_task(tid);
                     exec::reap_staging(tid);
                 }
             }
@@ -673,6 +678,7 @@ impl Sandbox {
         while finished.load(Ordering::Relaxed) < worker_count && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        reactor.shutdown();
 
         // Shut the Gofer down: closing the 9P socket gives it EOF, and it
         // exits; we reap it so no zombie outlives the sandbox.
@@ -723,6 +729,7 @@ fn worker_loop(
     kernel: Arc<Kernel>,
     shutdown: Arc<AtomicBool>,
     recv_lock: Arc<std::sync::Mutex<()>>,
+    reactor: crate::reactor::ReactorHandle,
 ) {
     trace!("worker {id} started");
     while !shutdown.load(Ordering::Relaxed) {
@@ -749,8 +756,20 @@ fn worker_loop(
             }
         }; // lock released here
         if let Some(notif) = notif {
-            let response = kernel.dispatch(&notif);
-            answer(notify_raw, notif.id, response);
+            match kernel.dispatch(&notif) {
+                crate::reactor::DispatchResult::Immediate(response) => {
+                    answer(notify_raw, notif.id, response);
+                }
+                crate::reactor::DispatchResult::Pending(pending) => {
+                    if reactor.register(notif.id, pending).is_err() {
+                        answer(
+                            notify_raw,
+                            notif.id,
+                            Response::ReturnErrno(microvisor_abi::errno::EINTR),
+                        );
+                    }
+                }
+            }
         }
     }
     trace!("worker {id} stopped");

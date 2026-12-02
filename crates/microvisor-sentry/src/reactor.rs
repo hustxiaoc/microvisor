@@ -1,0 +1,198 @@
+//! Deferred syscall completion for operations that wait without doing work.
+//!
+//! Native Linux parks a task that calls `nanosleep(2)` on an hrtimer wait
+//! queue; the thread entering the syscall does not occupy a separate kernel
+//! worker. gVisor follows the same shape through its waiter subsystem
+//! ([`pkg/waiter`](https://github.com/google/gvisor/tree/master/pkg/waiter)):
+//! syscall implementations register a wait condition, yield the task, and
+//! resume it when a deadline or readiness event fires.
+//!
+//! Microvisor cannot yield and resume Rust call stacks, and seccomp user
+//! notification deliberately keeps the guest task blocked until the Sentry
+//! sends a response. This module therefore owns pending notification IDs on
+//! one ordinary OS thread. Workers register typed [`PendingSyscall`] values
+//! and immediately return to the notification pool; the reactor checks
+//! deadlines and virtual signals, then sends the final seccomp response.
+//! This is not an async runtime: there are no futures, executors, or hidden
+//! blocking pools. The first supported operation is the sleep family.
+
+use std::io;
+use std::os::fd::RawFd;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use crate::seccomp;
+use crate::time::PendingSleep;
+use crate::trace;
+
+/// Maximum delay before the reactor checks whether a virtual signal
+/// interrupted a pending syscall.
+///
+/// Linux wakes an interruptible wait directly from signal delivery. Our
+/// virtual signal set has no kernel wait queue, so a short bounded poll keeps
+/// the existing Stage 5 interruption latency without occupying a worker.
+pub const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// A syscall whose guest task remains blocked after its worker returns.
+///
+/// Each variant contains all state needed to decide completion without
+/// retaining a worker stack. Variants must never perform host filesystem I/O;
+/// Sentry/Gofer separation still applies when readiness operations are added.
+pub enum PendingSyscall {
+    /// A `nanosleep(2)` or `clock_nanosleep(2)` deadline.
+    Sleep(PendingSleep),
+}
+
+impl PendingSyscall {
+    /// Return the real task ID whose notification is pending.
+    pub fn tid(&self) -> i32 {
+        match self {
+            Self::Sleep(sleep) => sleep.tid(),
+        }
+    }
+
+    /// Poll one operation and return its final, signal-wrapped response when
+    /// its deadline or interruption condition has fired.
+    fn poll(&self) -> Option<seccomp::Response> {
+        match self {
+            Self::Sleep(sleep) => sleep.poll(),
+        }
+    }
+}
+
+/// Result of dispatching one seccomp notification.
+///
+/// Immediate responses are sent by the worker that computed them. Pending
+/// responses transfer ownership of the notification ID to [`Reactor`], which
+/// sends exactly one response later.
+pub enum DispatchResult {
+    /// The notification can be answered before the worker accepts more work.
+    Immediate(seccomp::Response),
+    /// The guest remains blocked while the worker returns to the pool.
+    Pending(PendingSyscall),
+}
+
+enum Command {
+    Register {
+        notification_id: u64,
+        syscall: PendingSyscall,
+    },
+    CancelTask(i32),
+    Shutdown,
+}
+
+/// Cloneable command endpoint used by workers and the supervisor reaper.
+#[derive(Clone)]
+pub struct ReactorHandle {
+    sender: Sender<Command>,
+}
+
+impl ReactorHandle {
+    /// Transfer one deferred notification from a worker to the reactor.
+    ///
+    /// An error means the reactor has already stopped; callers must answer
+    /// the still-live notification themselves rather than leave the guest
+    /// blocked forever.
+    pub fn register(&self, notification_id: u64, syscall: PendingSyscall) -> io::Result<()> {
+        self.sender
+            .send(Command::Register {
+                notification_id,
+                syscall,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "syscall reactor stopped"))
+    }
+
+    /// Forget all deferred notifications belonging to a reaped task.
+    ///
+    /// The task is already dead, so no response is required. Explicit
+    /// removal prevents dead notification IDs from accumulating until their
+    /// original deadlines.
+    pub fn cancel_task(&self, tid: i32) {
+        let _ = self.sender.send(Command::CancelTask(tid));
+    }
+}
+
+/// Owner of the pending-syscall reactor thread.
+///
+/// The supervisor must call [`Reactor::shutdown`] before closing the seccomp
+/// listener so the thread never accesses an invalid file descriptor.
+pub struct Reactor {
+    handle: ReactorHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Reactor {
+    /// Start one reactor for a sandbox's seccomp listener.
+    pub fn start(notify_raw: RawFd) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let thread = std::thread::spawn(move || reactor_loop(notify_raw, receiver));
+        Self {
+            handle: ReactorHandle { sender },
+            thread: Some(thread),
+        }
+    }
+
+    /// Return a command endpoint for workers and task-reap paths.
+    pub fn handle(&self) -> ReactorHandle {
+        self.handle.clone()
+    }
+
+    /// Stop the reactor, discard remaining dead-or-shutting-down operations,
+    /// and join its OS thread.
+    pub fn shutdown(mut self) {
+        let _ = self.handle.sender.send(Command::Shutdown);
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            trace!("pending-syscall reactor panicked during shutdown");
+        }
+    }
+}
+
+struct Entry {
+    notification_id: u64,
+    syscall: PendingSyscall,
+}
+
+fn reactor_loop(notify_raw: RawFd, receiver: Receiver<Command>) {
+    trace!("pending-syscall reactor started");
+    let mut pending: Vec<Entry> = Vec::new();
+    loop {
+        match receiver.recv_timeout(SIGNAL_POLL_INTERVAL) {
+            Ok(Command::Register {
+                notification_id,
+                syscall,
+            }) => pending.push(Entry {
+                notification_id,
+                syscall,
+            }),
+            Ok(Command::CancelTask(tid)) => pending.retain(|entry| entry.syscall.tid() != tid),
+            Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        let mut index = 0;
+        while index < pending.len() {
+            let entry = &pending[index];
+            if !seccomp::notification_id_valid(notify_raw, entry.notification_id) {
+                pending.swap_remove(index);
+                continue;
+            }
+            let Some(response) = entry.syscall.poll() else {
+                index += 1;
+                continue;
+            };
+            let entry = pending.swap_remove(index);
+            if let Err(error) = seccomp::respond(notify_raw, entry.notification_id, response)
+                && error.raw_os_error() != Some(libc::ENOENT)
+            {
+                trace!("reactor response failed: {error}");
+            }
+        }
+    }
+    trace!(
+        "pending-syscall reactor stopped; discarded {} pending operations",
+        pending.len()
+    );
+}

@@ -452,9 +452,9 @@ fn has_zombie_child(tid: i32) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Does the task have a signal that would deliver right now (pending and
-/// unblocked)? Shared by the nanosleep engine (`crate::time`), which must
-/// notice interrupts while no notification is in flight, and by
-/// `deliver_on_answer` below.
+/// unblocked)? Shared by the pending-syscall reactor (`crate::reactor`),
+/// which must notice interrupts while a deferred notification is parked,
+/// and by `deliver_on_answer` below.
 pub fn deliverable_pending(t: &Task) -> bool {
     let signals = t.proc_.signals.lock().unwrap();
     signals.pending & !signals.mask != 0

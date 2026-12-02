@@ -47,6 +47,7 @@ use crate::p9client::P9Client;
 use crate::pollables;
 use crate::process;
 use crate::procfs;
+use crate::reactor::DispatchResult;
 use crate::seccomp::{Notification, Response};
 use crate::signal;
 use crate::task::{Task, TaskTable};
@@ -118,9 +119,14 @@ impl Kernel {
         self.gofer.lock().unwrap().close();
     }
 
-    /// Route one trapped syscall to its handler. This `match` is the syscall
+    /// Route one trapped syscall to its handler.
+    ///
+    /// Returns an immediate response for ordinary handlers, or transfers a
+    /// typed wait state to the pending-syscall reactor. The caller must send
+    /// immediate responses itself and must transfer pending responses without
+    /// also answering their notification IDs. This `match` is the syscall
     /// table; keep it explicit and exhaustive per `AGENTS.md`.
-    pub fn dispatch(&self, notif: &Notification) -> Response {
+    pub fn dispatch(&self, notif: &Notification) -> DispatchResult {
         let a = &notif.data.args;
         let nr = notif.data.nr;
         let tid = notif.pid as i32;
@@ -151,12 +157,30 @@ impl Kernel {
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
                 - 1;
             trace!("exec trampoline syscall {} -> CONTINUE ({left} left)", syscall_name(nr));
-            return Response::Continue;
+            return DispatchResult::Immediate(Response::Continue);
         }
 
         // A pending signal must not replace the real frame restore or exit.
         if nr == SYS_RT_SIGRETURN {
-            return Response::Continue;
+            return DispatchResult::Immediate(Response::Continue);
+        }
+
+        // Stage 12: a sleep retains the seccomp notification in the reactor
+        // rather than retaining this worker's call stack. Validation errors
+        // are still immediate and pass through the ordinary signal-delivery
+        // wrapper.
+        if matches!(nr, SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP) {
+            return match time::sys_clock_nanosleep(
+                self,
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
         }
         let response = match nr {
             // -- Virtualized: I/O -------------------------------------------
@@ -375,12 +399,6 @@ impl Kernel {
             SYS_CLOCK_GETRES => time::sys_clock_getres(&t, a[0], a[1]),
             SYS_TIME => time::sys_time(self, &t, a[0]),
             SYS_GETTIMEOFDAY => time::sys_gettimeofday(self, &t, a[0], a[1]),
-            SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP => {
-                // Same four-arg engine: on x86_64 nr 230 (nanosleep) IS the
-                // clock_nanosleep entry in the kernel, and modern glibc
-                // issues it with the full (clk, flags, req, rem) layout.
-                time::sys_clock_nanosleep(self, &t, a[0], a[1], a[2], a[3])
-            }
             SYS_GETRANDOM => time::sys_getrandom(self, &t, a[0], a[1], a[2]),
 
             // -- CONTINUE: must execute in the sandboxed thread --------------
@@ -392,14 +410,14 @@ impl Kernel {
             // -- CONTINUE: process lifecycle the kernel must own -------------
             SYS_EXIT => {
                 self.tasks.lock().unwrap().remove(tid);
-                return Response::Continue;
+                return DispatchResult::Immediate(Response::Continue);
             }
             SYS_EXIT_GROUP => {
                 // Stage 11: write back and release the process's page-cache
                 // extents before the tasks go away.
                 crate::shared::release_all(self, &t);
                 self.tasks.lock().unwrap().remove_tgid(t.real_tgid);
-                return Response::Continue;
+                return DispatchResult::Immediate(Response::Continue);
             }
             // wait4/waitid: the sandbox parent/child relations are REAL (fork
             // is a real kernel fork), so the kernel reaps correctly and the
@@ -462,7 +480,7 @@ impl Kernel {
         // Stage 4 signal delivery: if the task has a deliverable pending
         // signal, the answer is wrapped — the staged frame plus the reserved
         // SIGUSR2 run on the return-to-userspace path instead (see signal.rs).
-        signal::deliver_on_answer(&t, response)
+        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
     }
 
     // -----------------------------------------------------------------------

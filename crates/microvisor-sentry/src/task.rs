@@ -395,9 +395,9 @@ mod tests {
         let second = Process::fallback();
         table.queue_fork_child(100, Arc::clone(&first));
         table.queue_fork_child(100, Arc::clone(&second));
-        assert!(table.claim_snapshot(101).is_none());
-        assert!(Arc::ptr_eq(&table.claim_snapshot(100).unwrap(), &first));
-        assert!(Arc::ptr_eq(&table.claim_snapshot(100).unwrap(), &second));
+        assert!(table.claim_snapshot(101, 101).is_none());
+        assert!(Arc::ptr_eq(&table.claim_snapshot(100, 100).unwrap(), &first));
+        assert!(Arc::ptr_eq(&table.claim_snapshot(100, 100).unwrap(), &second));
         assert!(table.is_empty());
     }
 

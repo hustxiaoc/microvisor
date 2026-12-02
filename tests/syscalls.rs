@@ -774,6 +774,16 @@ fn stage5_time_and_randomness_virtualized() {
     assert!(out.contains("rng ok"), "missing randomness checks: {out}");
 }
 
+/// Stage 12: more pending sleeps than the worker-pool maximum must not delay
+/// an unrelated trapped syscall until a sleeper's deadline.
+#[test]
+fn stage12_pending_sleep_reactor_prevents_worker_starvation() {
+    let Some(bin) = build_fixture("pending_reactor") else { return };
+    let (out, err, code) = run_mv(&bin, None, &[]);
+    assert_eq!(code, 0, "pending reactor fixture failed: {err}");
+    assert!(out.contains("reactor ok"), "unexpected stdout: {out}");
+}
+
 /// Stage 5: ioctl per-fd dispatch — the vetted terminal group continues to
 /// a real pty (isatty, TIOCGWINSZ, termios), pipes answer FIONREAD, regular
 /// files answer FIONREAD = size − position, and unknown requests get ENOTTY.

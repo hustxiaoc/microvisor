@@ -102,6 +102,8 @@ workloads. Microvisor uses `SECCOMP_RET_USER_NOTIF`:
 
 - The kernel delivers intercepted syscalls as **notifications** to a listener.
 - A pool of worker threads (sized to CPU count) handles them in parallel.
+- A small pending-syscall reactor parks deadline/readiness waits without
+  occupying those workers.
 - Syscalls that are not interesting can be allowed outright by the filter, keeping the
   hot path fast.
 
@@ -121,10 +123,12 @@ This is the single most important lesson from gVisor: the security value comes f
 
 No `tokio`. The notification loop is plain blocking I/O on OS threads, one pool sized to
 `num_cpus()`. Each worker applies `unshare(CLONE_FS | CLONE_FILES)` where needed so that
-per-thread state (cwd, fd table mutations) cannot bleed across threads.
+per-thread state (cwd, fd table mutations) cannot bleed across threads. Syscalls that only
+wait transfer their seccomp notification to one explicit reactor thread; Stage 12 starts
+with `nanosleep`/`clock_nanosleep`, while ordinary handlers remain synchronous.
 
-This keeps the implementation debuggable with `gdb`/`strace` and matches the shape of the
-problem: syscall handling is CPU-bound, not I/O-bound in the async sense.
+This keeps the implementation debuggable with `gdb`/`strace`: the worker pool performs
+syscall work, and the reactor owns only typed wait state and final notification responses.
 
 ### 4. `smoltcp` as the network engine
 

@@ -22,6 +22,12 @@ Legend:
 | `mmap` MAP_SHARED\|ANONYMOUS | 9 | ✅ | Shared arena (was COW across fork — wrong). |
 | `msync` | 26 | 🟡 | Real write-back for cached shared extents; no-op elsewhere. |
 
+## Stage 12 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Pending-syscall reactor retains the seccomp notification until deadline or virtual-signal interruption; caught signals return `EINTR` + `rem`; no worker is occupied per sleeper. |
+
 ## Stage 8 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -50,7 +56,7 @@ Legend:
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
 | `clock_gettime`, `clock_getres`, `time`, `gettimeofday` | 228, 229, 201, 96 | ✅ | Virtual clocks: rebased MONOTONIC/BOOTTIME, realtime passthrough, CPU clocks from `/proc/<pid>/stat`; 1ns resolution. |
-| `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Sentry-side sliced sleep; caught signals interrupt with `EINTR` + `rem`. Nr 230 uses the kernel's 4-arg ABI (glibc ≥ 2.36). Occupies a worker per sleeper. |
+| `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Superseded by Stage 12's pending-syscall reactor. Nr 230 uses the kernel's 4-arg ABI (glibc ≥ 2.36). |
 | `getrandom` | 318 | ✅ | Per-sandbox xoshiro256** seeded once at spawn; `GRND_RANDOM` same pool, `GRND_NONBLOCK` no-op (documented). |
 | `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set CONTINUEs on stdio (isatty, termios, winsize, pgrp), pipes/files/TCP answer `FIONREAD`, `FIONBIO` works, rest `ENOTTY`. |
 | `chmod`, `fchmod`, `fchmodat`, `fchmodat2` | 90, 91, 268, 452 | ✅ | Path form via confined parent + `fchmodat`; fid form via 9P `Tsetattr`. No umask (correct). |

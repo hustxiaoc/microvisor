@@ -40,6 +40,7 @@ pub mod p9client;
 pub mod pollables;
 pub mod process;
 pub mod procfs;
+pub mod reactor;
 pub mod seccomp;
 pub mod shared;
 pub mod signal;

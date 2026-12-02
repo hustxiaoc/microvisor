@@ -14,13 +14,12 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   the sandboxed task, not the Sentry.
 - **No vDSO.** Every clock read is a trapped syscall. gVisor emulates the
   vDSO for speed; correctness is identical, performance is not the goal.
-- **Sleeps occupy a Sentry worker.** `nanosleep`/`clock_nanosleep` are served
-  by a sliced host sleep polling the virtual pending-signal set (2 ms
-  granularity), so caught signals interrupt with `EINTR` + `rem`. A plain
-  CONTINUE could not do that (no notification is in flight mid-sleep), at
-  the cost of one worker per sleeper — the same trade `rt_sigsuspend` makes.
-  The 4-arg `nanosleep` ABI (nr 230 = `clock_nanosleep` in the kernel, used
-  by glibc ≥ 2.36) shares the engine.
+- **Stage 12 supersedes the worker-per-sleep implementation.**
+  `nanosleep`/`clock_nanosleep` originally used sliced host sleeps and
+  occupied one worker per sleeper. They now retain their seccomp
+  notifications in the pending-syscall reactor, preserving the same 2 ms
+  virtual-signal polling bound and `EINTR` + `rem` behavior without worker
+  starvation. `rt_sigsuspend` still uses the older blocking path.
 - **getrandom is a per-sandbox xoshiro256\*\*.** Seeded once from the host at
   spawn; `GRND_RANDOM` draws from the same pool (Linux keeps a separate one),
   `GRND_NONBLOCK` is a no-op (the generator is always seeded), and the PRNG
