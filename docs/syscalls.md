@@ -14,6 +14,14 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 11 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| file `mmap` MAP_SHARED | 9 | ✅ | Page cache in the shared arena: one physical copy across processes, copy-in at mmap, write-back at msync/munmap/exit; extent-keyed (overlaps are separate copies — documented). |
+| `mmap` MAP_SHARED\|ANONYMOUS | 9 | ✅ | Shared arena (was COW across fork — wrong). |
+| `msync` | 26 | 🟡 | Real write-back for cached shared extents; no-op elsewhere. |
+
 ## Stage 8 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |

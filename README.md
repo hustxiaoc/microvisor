@@ -235,6 +235,10 @@ agent) contributing to this repo are in [`AGENTS.md`](AGENTS.md).
 | Interactive `busybox sh` (pty, job control, Ctrl-C) | 5 | ✅ passing |
 | Terminal programs (isatty, winsize, raw mode) | 5 | ✅ passing (via pty) |
 | `statx`, `select`, `mremap`, `memfd` | 5 | ✅ passing |
+| Dynamic ELF + shared libraries | 6 | ✅ passing (python3.11) |
+| Threads (pthread, Python threading) | 7 | ✅ passing |
+| tmpfs + enumerable /proc, /dev | 8 | ✅ passing |
+| Coherent MAP_SHARED mmap (page cache) | 11 | ✅ passing |
 
 Legend: ⬜ planned · 🟡 in progress · ✅ passing
 

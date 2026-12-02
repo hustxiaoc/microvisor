@@ -64,7 +64,9 @@ and TOCTOU-exposed by design) gets:
 1. **The user's full host credentials.** The Sentry is an ordinary process;
    nothing constrains it. This is the single biggest divergence from gVisor.
 2. **The 9P channel to the Gofer**, which performs file I/O on request. The
-   root confinement limits *paths*, but the channel itself is trusted.
+   channel itself is trusted, but since Stage 10 the Gofer is confined by
+   Landlock or a namespace pivot: even a compromised Gofer cannot reach
+   files outside the rootfs.
 3. **Arbitrary answers to sandbox syscalls** — total control over the
    sandbox's view of the world (which it already has by design).
 4. **`CAP_NET_RAW`** when started with sudo for the AF_PACKET backend —

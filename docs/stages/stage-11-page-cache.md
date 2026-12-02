@@ -7,7 +7,7 @@ write-back, shared-anonymous coherence across fork) and the full suite
 
 **History:** replaces Stage 6's eager file snapshots (coherent never). This
 stage's commit:
-[`COMMIT_HASH`](https://github.com/hustxiaoc/microvisor/commit/COMMIT_HASH).
+[`5ad342d`](https://github.com/hustxiaoc/microvisor/commit/5ad342d).
 
 ## Concepts learned
 
