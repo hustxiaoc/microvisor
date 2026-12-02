@@ -506,6 +506,38 @@ longer exhaust the maximum eight-worker pool; an unrelated trapped
 
 ---
 
+## Stage 13 — Large Address Spaces and JIT Permissions
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-13-large-address-spaces.md`](stages/stage-13-large-address-spaces.md).
+> The commit link is added after this stage is committed.
+
+Support modern language runtimes whose startup reserves large sparse virtual
+address regions and later enables executable permissions for JIT code.
+
+**Concepts learned**
+- `MAP_NORESERVE` virtual capacity versus committed physical memory.
+- V8 pointer-compression tables, heap subspaces, and JIT code reservations.
+- Why loader and virtual-exec arena setup must use identical mapping flags.
+- Compatibility implications of W^X policy for JIT runtimes.
+
+**Implementation tasks**
+- [x] Enlarge the private arena from 256 MiB to a sparse 4 GiB reservation.
+- [x] Apply `MAP_NORESERVE` during initial load and virtual `execve`.
+- [x] Allow anonymous executable mappings and host-validated `mprotect`.
+- [x] Add a 512 MiB reservation and executable-protection fixture.
+- [x] Add an optional Node.js V8 initialization smoke test.
+
+**Milestone:** ✅ **PASSED** (2026-12-02) — Node.js 24.13.0 initializes V8
+and prints `node-v8-ok` under full supervision.
+
+**Study material**
+- `man 2 mmap`, `man 2 mprotect`, `man 2 munmap`
+- V8 virtual memory and pointer compression documentation
+- gVisor: `pkg/sentry/mm/`, `pkg/sentry/platform/`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

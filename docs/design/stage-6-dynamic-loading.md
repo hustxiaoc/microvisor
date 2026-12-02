@@ -93,7 +93,8 @@ Deliberate divergences:
   mapping.
 - Writable `MAP_SHARED` is rejected with `EACCES`; dirty-page writeback is not
   implemented.
-- File mappings consume the fixed 256 MiB mmap arena.
+- File mappings consume the fixed private mmap arena. Stage 13 enlarged it
+  from 256 MiB to a sparse 4 GiB reservation for modern runtimes such as V8.
 - `munmap(2)` updates the arena allocator but does not remove the host VMA.
   A later anonymous allocation rematerializes fresh pages so old bytes and
   protections cannot leak into the new mapping.

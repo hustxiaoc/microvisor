@@ -51,11 +51,16 @@ pub const DYN_LOAD_BASE: u64 = 0x1000_0000;
 /// main PIE bias so their `PT_LOAD` spans cannot collide.
 pub const INTERP_LOAD_BASE: u64 = 0x2000_0000;
 
-/// The mmap arena: 256 MiB at a fixed high address, pre-mapped by the child
-/// and carved up by the sentry's toy allocator (see [`crate::mem`]).
+/// The mmap arena: 4 GiB at a fixed high address, pre-mapped sparsely by the
+/// child and carved up by the Sentry's toy allocator (see [`crate::mem`]).
+///
+/// Modern language runtimes reserve large `PROT_NONE|MAP_NORESERVE` regions:
+/// V8 alone requests 256 MiB table subspaces and a 512 MiB code range during
+/// startup. The arena therefore represents virtual-address capacity, not
+/// committed physical memory; [`map_fixed`] applies `MAP_NORESERVE`.
 pub const MMAP_ARENA_BASE: u64 = 0x2000_0000_0000;
 /// Size of the mmap arena.
-pub const MMAP_ARENA_LEN: u64 = 256 * 1024 * 1024;
+pub const MMAP_ARENA_LEN: u64 = 4 * 1024 * 1024 * 1024;
 /// The shared arena (Stage 11): 256 MiB pre-mapped `MAP_SHARED` at spawn so
 /// every sandbox process sees the SAME physical pages at the same address —
 /// the coherence domain for `MAP_SHARED` mappings and the page cache.
@@ -261,12 +266,23 @@ pub struct LoadedImage {
 /// # Safety
 /// `range` must not overlap any live mapping (we use MAP_FIXED_NOREPLACE so
 /// the kernel double-checks); on success the caller owns the range.
-unsafe fn map_fixed(range: Range, prot: i32, shared: bool) -> io::Result<()> {
-    let flags = if shared {
+unsafe fn map_fixed(
+    range: Range,
+    prot: i32,
+    shared: bool,
+    no_reserve: bool,
+) -> io::Result<()> {
+    let mut flags = if shared {
         libc::MAP_SHARED | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
     } else {
         libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
     };
+    if no_reserve {
+        // A large private arena is address-space capacity. Reserving swap for
+        // untouched V8 subspaces would defeat MAP_NORESERVE semantics and can
+        // make startup fail on hosts with strict overcommit accounting.
+        flags |= libc::MAP_NORESERVE;
+    }
     // SAFETY: forwarded to the caller; the syscall itself writes no memory
     // beyond establishing the mapping.
     let ret = unsafe {
@@ -309,7 +325,7 @@ pub unsafe fn load(
     for span in &plan.image_spans {
         // SAFETY: every span was checked against the arenas and the other
         // image; NOREPLACE guards the loader's remaining address space.
-        unsafe { map_fixed(*span, libc::PROT_READ | libc::PROT_WRITE, false) }?;
+        unsafe { map_fixed(*span, libc::PROT_READ | libc::PROT_WRITE, false, false) }?;
     }
     for seg in &plan.segments {
         let dst = seg.vaddr as *mut u8;
@@ -338,8 +354,18 @@ pub unsafe fn load(
     // 2. The two arenas backing the toy allocator.
     // SAFETY: fixed addresses checked against the span in plan().
     unsafe {
-        map_fixed(plan.brk.arena(), libc::PROT_READ | libc::PROT_WRITE, false)?;
-        map_fixed(plan.mmap_arena, libc::PROT_READ | libc::PROT_WRITE, false)?;
+        map_fixed(
+            plan.brk.arena(),
+            libc::PROT_READ | libc::PROT_WRITE,
+            false,
+            false,
+        )?;
+        map_fixed(
+            plan.mmap_arena,
+            libc::PROT_READ | libc::PROT_WRITE,
+            false,
+            true,
+        )?;
         // The shared arena (Stage 11): one MAP_SHARED object for the whole
         // sandbox — fork children inherit the same physical pages, and exec
         // leaves it alone (it is not part of the load plan).
@@ -347,6 +373,7 @@ pub unsafe fn load(
             Range { start: SHARED_ARENA_BASE, len: SHARED_ARENA_LEN },
             libc::PROT_READ | libc::PROT_WRITE,
             true,
+            false,
         )?;
     }
 

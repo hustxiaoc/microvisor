@@ -1511,10 +1511,6 @@ impl Kernel {
         if !anonymous || fd != -1 {
             return self.sys_file_mmap(t, request);
         }
-        if prot & microvisor_abi::PROT_EXEC != 0 {
-            trace!("mmap: PROT_EXEC denied by the arena W^X policy -> EPERM");
-            return Response::ReturnErrno(errno::EPERM);
-        }
         // Stage 11: MAP_SHARED anonymous mappings live in the shared arena —
         // one physical object every sandbox process sees (the Stage 1
         // private arena would COW them across fork, which is wrong for
@@ -1705,17 +1701,13 @@ impl Kernel {
         Response::Continue
     }
 
-    /// `mprotect(addr, len, prot)` — `man 2 mprotect`. CONTINUE, but adding
-    /// `PROT_EXEC` to arena pages is denied (the W^X policy from `sys_mmap`).
-    fn sys_mprotect(&self, t: &Task, addr: u64, len: u64, prot: u64) -> Response {
-        let range = crate::mem::Range { start: addr, len };
-        let mem = t.proc_.mem.lock().unwrap();
-        let in_arena = mem.mmap_arena.contains(&range) || mem.brk.arena().contains(&range);
-        drop(mem);
-        if in_arena && prot as u32 & microvisor_abi::PROT_EXEC != 0 {
-            trace!("mprotect({addr:#x}, {len:#x}, +EXEC) in arena denied -> EPERM");
-            return Response::ReturnErrno(errno::EPERM);
-        }
+    /// `mprotect(addr, len, prot)` — `man 2 mprotect`.
+    ///
+    /// The mapping belongs to the real sandbox process, so CONTINUE lets the
+    /// host kernel enforce alignment, mapped-range, and architecture-specific
+    /// permission rules. Executable anonymous pages are allowed: V8 and other
+    /// JIT runtimes reserve writable code ranges and later add `PROT_EXEC`.
+    fn sys_mprotect(&self, _t: &Task, _addr: u64, _len: u64, _prot: u64) -> Response {
         Response::Continue
     }
 }

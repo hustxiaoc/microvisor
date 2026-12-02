@@ -411,7 +411,10 @@ unsafe fn trampoline_exec(hdr: *const u64) -> ! {
             mmap_base as *mut libc::c_void,
             mmap_len as usize,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+            libc::MAP_PRIVATE
+                | libc::MAP_ANONYMOUS
+                | libc::MAP_FIXED
+                | libc::MAP_NORESERVE,
             -1,
             0,
         );

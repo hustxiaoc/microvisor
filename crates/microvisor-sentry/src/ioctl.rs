@@ -3,8 +3,9 @@
 //! **Native mechanism.** `ioctl` is the Unix junk drawer: every fd kind
 //! answers its own request set — terminals take `TCGETS`/`TCSETS`/`TIOCGWINSZ`/
 //! `TIOCGPGRP` (termios, window size, job control), pipes answer `FIONREAD`
-//! with their buffered byte count, sockets take `FIONBIO`/`FIOASYNC` and
-//! `FIONREAD`, regular files answer `FIONREAD` with `size - position`. An
+//! with their buffered byte count and take `FIONBIO`, sockets take
+//! `FIONBIO`/`FIOASYNC` and `FIONREAD`, regular files answer `FIONREAD` with
+//! `size - position`. An
 //! unknown request on any fd fails `ENOTTY`; a request valid for another fd
 //! kind usually fails `ENOTTY` too (`man 2 ioctl` documents no generic
 //! behavior — it is whatever `f_op->unlocked_ioctl` does).
@@ -19,9 +20,8 @@
 //! **Our approach.** We do not build a devpts (a later stage could). Instead
 //! the dispatch mirrors the kernel's per-kind table, and stdio entries —
 //! which Stage 1 defined as "the supervisor's identically-numbered fds" —
-//! CONTINUE the *known terminal group* so the real host terminal answers when
-//! there is one (and the kernel hands back an honest `ENOTTY` on pipes,
-//! which is exactly what the test harness uses). Arbitrary ioctls are never
+//! CONTINUE the *known terminal group* plus `FIONBIO` so the real host fd
+//! answers when it is a terminal or pipe. Arbitrary ioctls are never
 //! forwarded: only the enumerated terminal set, so the guest cannot probe
 //! or mutate the host fd with requests we did not vet. Divergences from
 //! gVisor, recorded in `docs/design/stage-5-boundaries.md`: guest termios
@@ -99,11 +99,11 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
     };
     match &slot.entry {
         // Pre-jump real fds are identically numbered by definition: the
-        // vetted terminal set executes for real (real tty answers; pipes
-        // answer ENOTTY themselves).
+        // vetted terminal set and generic nonblocking toggle execute for
+        // real on the identity descriptor.
         FdEntry::RealFd { .. } => {
-            if TERMINAL_CONTINUE.contains(&request) {
-                trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (terminal set)");
+            if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
+                trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (identity fd)");
                 Response::Continue
             } else {
                 Response::ReturnErrno(errno::ENOTTY)
@@ -117,8 +117,8 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         FdEntry::Stdio { host_fd } => {
             let host_fd = *host_fd;
             if host_fd == fd {
-                if TERMINAL_CONTINUE.contains(&request) {
-                    trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (terminal set)");
+                if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
+                    trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (identity fd)");
                     return Response::Continue;
                 }
                 return Response::ReturnErrno(errno::ENOTTY);
@@ -154,13 +154,31 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
             let pending = (size - pos).max(0) as i32;
             write_i32(t, arg, pending)
         }
-        // A pipe's buffered byte count is visible through both ends.
+        // A pipe's buffered byte count and nonblocking state are visible
+        // through either end, matching Linux's generic pipe ioctls.
         FdEntry::PipeRead { inner } | FdEntry::PipeWrite { inner } => {
-            if request != FIONREAD {
+            if request == FIONREAD {
+                let pending = inner.queue.lock().unwrap().buf.len() as i32;
+                return write_i32(t, arg, pending);
+            }
+            if request != FIONBIO {
                 return Response::ReturnErrno(errno::ENOTTY);
             }
-            let pending = inner.queue.lock().unwrap().buf.len() as i32;
-            write_i32(t, arg, pending)
+            let nonblocking = match read_i32(t, arg) {
+                Ok(value) => value != 0,
+                Err(error) => return Response::ReturnErrno(error),
+            };
+            drop(files);
+            let mut files = t.proc_.files.lock().unwrap();
+            let slot = files.slot_mut(fd).expect("pipe slot present");
+            const O_NONBLOCK: u32 = 0o4000;
+            if nonblocking {
+                slot.status |= O_NONBLOCK;
+            } else {
+                slot.status &= !O_NONBLOCK;
+            }
+            trace!("ioctl FIONBIO pipe fd={fd} nonblock={nonblocking}");
+            Response::ReturnValue(0)
         }
         FdEntry::Socket(entry) => socket_ioctl(k, t, fd, request, arg, entry),
         // Directories and the Sentry-synthesized fd kinds answer no ioctls.

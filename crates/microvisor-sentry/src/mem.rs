@@ -24,6 +24,8 @@
 //! - First-fit free list over the mmap arena, with coalescing on free.
 //! - `munmap` inside the arena only updates the free list; pages stay mapped
 //!   (no memory is returned to the kernel — fine at this scale).
+//! - The 4 GiB private arena is a sparse virtual reservation; untouched
+//!   runtime subspaces do not commit physical memory or swap.
 //! - No demand paging or coherent page cache. File mappings are eager
 //!   snapshots populated by the trusted child trampoline.
 //! - No page-level protection bookkeeping; mappings are rematerialized when

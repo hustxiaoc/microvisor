@@ -559,6 +559,24 @@ pub fn sys_fcntl(k: &Kernel, t: &Task, fd: u64, cmd: i32, arg: u64) -> Response 
         },
         F_GETFL => match files.slot(fd) {
             Some(s) => {
+                if let FdEntry::Stdio { host_fd }
+                | FdEntry::Tty { host_fd }
+                | FdEntry::RealFd { fd: host_fd } = &s.entry
+                {
+                    // Inherited descriptors retain the host open
+                    // description. In particular, F_GETFL must expose the
+                    // access mode (`O_RDONLY`/`O_WRONLY`/`O_RDWR`), because
+                    // runtimes such as libuv use it to decide whether a pipe
+                    // is readable or writable.
+                    //
+                    // SAFETY: F_GETFL takes no third argument and `host_fd`
+                    // names the host descriptor represented by this entry.
+                    let flags = unsafe { libc::fcntl(*host_fd, libc::F_GETFL) };
+                    if flags < 0 {
+                        return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+                    }
+                    return Response::ReturnValue(i64::from(flags));
+                }
                 let mut fl = s.status as i64;
                 // Sockets keep nonblocking in the entry; fold it into the
                 // reported flags so F_GETFL looks native.
@@ -577,6 +595,23 @@ pub fn sys_fcntl(k: &Kernel, t: &Task, fd: u64, cmd: i32, arg: u64) -> Response 
             };
             match files.slot_mut(fd) {
                 Some(s) => {
+                    if let FdEntry::Stdio { host_fd }
+                    | FdEntry::Tty { host_fd }
+                    | FdEntry::RealFd { fd: host_fd } = &s.entry
+                    {
+                        // Linux F_SETFL changes the shared open description,
+                        // so applying it to the represented host fd also
+                        // updates every virtual duplicate of this entry.
+                        //
+                        // SAFETY: F_SETFL consumes the integer flag value;
+                        // `host_fd` is the live host descriptor represented
+                        // by the inherited entry.
+                        let result =
+                            unsafe { libc::fcntl(*host_fd, libc::F_SETFL, status as libc::c_int) };
+                        if result < 0 {
+                            return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+                        }
+                    }
                     s.status = (s.status & !(O_APPEND | O_NONBLOCK)) | (status & (O_APPEND | O_NONBLOCK));
                     if let FdEntry::Socket(sock) = &mut s.entry {
                         sock.nonblocking = status & O_NONBLOCK != 0;
@@ -1053,6 +1088,40 @@ pub fn sys_epoll_wait(
             let mut net = k.net.lock().unwrap();
             let mut out = Vec::new();
             let fds: Vec<i32> = ep.interests.keys().copied().collect();
+            let mut host_ready = Vec::new();
+            let mut host_waits = Vec::new();
+            for &fd in &fds {
+                let Some(interest) = ep.interests.get(&fd) else {
+                    continue;
+                };
+                if !interest.armed {
+                    continue;
+                }
+                if let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) = files.get(fd) {
+                    host_ready.push(fd);
+                    host_waits.push(libc::pollfd {
+                        fd: *host_fd,
+                        events: (interest.events & !(EPOLLET | EPOLLONESHOT)) as libc::c_short,
+                        revents: 0,
+                    });
+                }
+            }
+            if !host_waits.is_empty() {
+                // A zero-time native poll is the readiness snapshot for
+                // inherited host descriptors. Waiting here would hold the
+                // process fd table and epoll state locks across a blocking
+                // host call, so the sleep phase below performs that duty.
+                //
+                // SAFETY: `host_waits` owns a valid contiguous pollfd array,
+                // and `poll` may update only its `revents` fields.
+                unsafe {
+                    libc::poll(
+                        host_waits.as_mut_ptr(),
+                        host_waits.len() as libc::nfds_t,
+                        0,
+                    );
+                }
+            }
             for fd in fds {
                 let Some(interest) = ep.interests.get_mut(&fd) else {
                     continue;
@@ -1063,6 +1132,14 @@ pub fn sys_epoll_wait(
                 let events = interest.events;
                 let mut revents =
                     fd_readiness(&files, &mut net, fd, events & !(EPOLLET | EPOLLONESHOT));
+                if let Some(index) = host_ready.iter().position(|candidate| *candidate == fd) {
+                    let requested = events as libc::c_short;
+                    revents |= (host_waits[index].revents
+                        & (requested
+                            | POLLERR as libc::c_short
+                            | POLLHUP as libc::c_short
+                            | POLLNVAL as libc::c_short)) as u32;
+                }
                 if let Some(FdEntry::SignalFd(state)) = files.get(fd)
                     && signalfd_mask_ready(t, state.lock().unwrap().mask)
                 {
@@ -1128,11 +1205,15 @@ pub fn sys_epoll_wait(
             let mut waits = Vec::new();
             if let Some(FdEntry::EpollFd(state)) = files.get(epfd) {
                 let ep = state.lock().unwrap();
-                for &fd in ep.interests.keys() {
-                    if let Some(FdEntry::Stdio { host_fd }) = files.get(fd) {
+                for (&fd, interest) in &ep.interests {
+                    if interest.armed
+                        && let Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) =
+                            files.get(fd)
+                    {
                         waits.push(libc::pollfd {
                             fd: *host_fd,
-                            events: POLLIN as libc::c_short,
+                            events: (interest.events & !(EPOLLET | EPOLLONESHOT))
+                                as libc::c_short,
                             revents: 0,
                         });
                     }

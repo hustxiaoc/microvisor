@@ -14,6 +14,14 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 13 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| anonymous `mmap` | 9 | ✅ | Sparse 4 GiB private arena supports large `PROT_NONE|MAP_NORESERVE` runtime reservations and anonymous executable mappings. |
+| `mprotect` | 10 | 🔁 | CONTINUE on the sandbox's real VMA, including executable JIT transitions; host kernel validates the request. |
+| `io_uring_setup` | 425 | ⛔ | `ENOSYS`; `io_uring` is out of scope. Node.js falls back successfully. |
+
 ## Stage 11 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -58,7 +66,7 @@ Legend:
 | `clock_gettime`, `clock_getres`, `time`, `gettimeofday` | 228, 229, 201, 96 | ✅ | Virtual clocks: rebased MONOTONIC/BOOTTIME, realtime passthrough, CPU clocks from `/proc/<pid>/stat`; 1ns resolution. |
 | `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Superseded by Stage 12's pending-syscall reactor. Nr 230 uses the kernel's 4-arg ABI (glibc ≥ 2.36). |
 | `getrandom` | 318 | ✅ | Per-sandbox xoshiro256** seeded once at spawn; `GRND_RANDOM` same pool, `GRND_NONBLOCK` no-op (documented). |
-| `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set CONTINUEs on stdio (isatty, termios, winsize, pgrp), pipes/files/TCP answer `FIONREAD`, `FIONBIO` works, rest `ENOTTY`. |
+| `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set and `FIONBIO` CONTINUE on identity stdio; pipes/files/TCP answer `FIONREAD`, virtual pipes and sockets support `FIONBIO`, rest `ENOTTY`. |
 | `chmod`, `fchmod`, `fchmodat`, `fchmodat2` | 90, 91, 268, 452 | ✅ | Path form via confined parent + `fchmodat`; fid form via 9P `Tsetattr`. No umask (correct). |
 | `chown`, `lchown`, `fchown`, `fchownat` | 92–94, 260 | ✅ | Same two paths; `-1` fields unchanged. |
 | `truncate`, `ftruncate` | 76, 77 | ✅ | Path form opens writable in the Gofer; fid form via `Tsetattr`; memfd resizes in-Sentry. |
@@ -99,9 +107,9 @@ Legend:
 | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending` | 13, 14, 127 | 🟡 | Native x86-64 wire layout, toy per-process signal state. |
 | `rt_sigreturn` | 15 | 🔁 | Kernel restores its own unmodified context. |
 | `rt_sigsuspend`, `sigaltstack` | 130, 131 | 🟡 | Suspend occupies a worker; alternate-stack metadata is stored but not used for delivery. |
-| `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; status flags per slot, no actual advisory locks. |
+| `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; inherited host descriptors preserve access/status flags; virtual status flags are per slot; no actual advisory locks. |
 | `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, one pending signal per read; no complete timer clock/flag support. |
-| `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, `epoll_pwait` mask ignored. |
+| `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, inherited host descriptors preserve requested read/write readiness, `epoll_pwait` mask ignored. |
 | `chdir`, `fchdir`, `getcwd`, `umask`, `ioctl` | 80, 81, 79, 95, 16 | 🟡 | Virtual cwd and umask; narrow ioctl subset. |
 | `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat` | 257, 0, 5, 267 | 🟡 | Synthetic read-only files; see the [Stage 4 design notes](design/stage-4-boundaries.md). |
 
@@ -152,9 +160,9 @@ Legend:
 | `fstat` | 5 | ✅ | Supervisor `fstat`s its own fd (0–2) and copies the 144-byte `struct stat` into the child. Landed early because glibc stdio requires it. |
 | `newfstatat` | 262 | 🟡 | Only `AT_EMPTY_PATH` with an empty path (= `fstat`). Path resolution is Stage 2. |
 | `brk` | 12 | ✅ | Virtualized by the `BrkTracker` over the pre-mapped brk arena; follows the kernel contract (returns current break on failure, never errno). |
-| `mmap` | 9 | 🟡 | Anonymous mappings and Gofer-backed file snapshots use the pre-mapped arena. `MAP_FIXED` overlays and executable file segments work through a trusted child trampoline; anonymous executable mappings remain denied. |
+| `mmap` | 9 | 🟡 | Anonymous mappings and Gofer-backed file snapshots use a sparse 4 GiB pre-mapped arena. `MAP_FIXED` overlays and executable mappings work through a trusted child trampoline. |
 | `munmap` | 11 | 🟡 | Arena ranges: virtual free (coalescing free list). Non-arena ranges: 🔁 CONTINUE. Partial arena overlaps → `EINVAL`. |
-| `mprotect` | 10 | 🟡 | 🔁 CONTINUE, but adding `PROT_EXEC` to arena pages is denied (W^X policy). |
+| `mprotect` | 10 | 🔁 | CONTINUE: the sandbox owns the real VMA, and the host validates alignment/ranges/permissions. Executable anonymous pages support JIT runtimes. |
 | `futex` | 202 | 🔁 | Native wait/wake on the sandbox tasks' real shared address space; required by dynamically linked glibc startup. |
 | `exit`, `exit_group` | 60, 231 | 🔁 | Must end the calling thread/process; CONTINUE. Stage 4 keeps CONTINUE but adds exit-status virtualization. |
 | `arch_prctl` | 158 | 🔁 | `ARCH_SET_FS` installs TLS in the calling thread — cannot be done remotely. |

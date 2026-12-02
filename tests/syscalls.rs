@@ -178,6 +178,16 @@ fn memory_syscalls_use_the_toy_allocator() {
     assert_eq!(sandbox_code, 0);
 }
 
+/// Modern runtimes reserve large sparse address regions and JITs transition
+/// anonymous pages to executable permissions.
+#[test]
+fn large_sparse_mmap_and_jit_protection_work() {
+    let Some(bin) = build_fixture("large_mmap") else { return };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("large mmap ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
 /// Exit-code propagation without any output at all: the Stage 0 `run`
 /// behavior, still intact through the Stage 1 rewrite.
 #[test]
@@ -1108,6 +1118,32 @@ fn stage7_python_threading() {    let python = ["/usr/bin/python3.11", "/usr/bin
     let (out, err, code) = run_mv(Path::new(python), None, &["-c", script]);
     assert_eq!(code, 0, "python threading failed: {err}");
     assert!(out.contains("python-threads 4000"), "unexpected stdout: {out}");
+}
+
+/// Stage 13 stretch: a host Node.js binary initializes V8's large virtual
+/// address subspaces and JIT code range under full supervision.
+#[test]
+fn stage13_node_v8_initializes() {
+    let node = std::env::var_os("MICROVISOR_NODE").map(PathBuf::from);
+    let Some(node) = node else {
+        eprintln!("MICROVISOR_NODE is not set; skipping optional Node.js test");
+        return;
+    };
+    let (out, err, code) = run_mv(&node, None, &["-e", "console.log('node-v8-ok')"]);
+    assert_eq!(code, 0, "Node.js startup failed: {err}");
+    assert!(out.contains("node-v8-ok"), "unexpected stdout: {out}");
+}
+
+/// Stage 13: inherited pipe-backed stdout must surface `EPOLLOUT` through
+/// epoll, matching the libuv sequence Node.js uses before writing output.
+#[test]
+fn stage13_epoll_reports_pipe_backed_stdout_writable() {
+    let Some(binary) = build_fixture("epoll_stdout") else {
+        return;
+    };
+    let (out, err, code) = run_mv(&binary, None, &[]);
+    assert_eq!(code, 0, "epoll stdout fixture failed: {err}");
+    assert_eq!(out, "epoll-stdout-ok\n");
 }
 
 /// Stage 5 tty support: an interactive busybox sh on a pty (as its
