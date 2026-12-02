@@ -87,6 +87,9 @@ pub struct Kernel {
     /// The mount table and path resolver (Stage 8). RwLock: path resolution
     /// reads; mount/umount write.
     pub(crate) vfs: std::sync::RwLock<crate::vfs::Vfs>,
+    /// The dentry cache (Stage 9): resolver symlink checks, TTL + write
+    /// invalidation.
+    pub(crate) dentry: crate::dentry::DentryCache,
 }
 
 impl Kernel {
@@ -102,6 +105,7 @@ impl Kernel {
             clocks: crate::time::Clocks::snapshot(),
             rng: Mutex::new(crate::time::Rng::seeded_from_host()),
             vfs: std::sync::RwLock::new(crate::vfs::Vfs::new()),
+            dentry: crate::dentry::DentryCache::default(),
         }
     }
 
@@ -1169,6 +1173,10 @@ impl Kernel {
             Ok(fq) => fq,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
+        if gofer_flags & (libc::O_CREAT as u32) != 0 {
+            // A create may have changed the namespace: drop cached entries.
+            self.dentry.invalidate(&resolved);
+        }
         let file = crate::p9client::OpenFile::new(fid, &self.gofer);
         let entry = if qid.qtype == 0x80 {
             FdEntry::Dir {
@@ -1401,7 +1409,10 @@ impl Kernel {
             };
         }
         match self.gofer.lock().unwrap().mkdir(&resolved, mode) {
-            Ok(()) => Response::ReturnValue(0),
+            Ok(()) => {
+                self.dentry.invalidate(&resolved);
+                Response::ReturnValue(0)
+            }
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         }
     }
@@ -1426,7 +1437,10 @@ impl Kernel {
             .unwrap()
             .unlinkat(&resolved, flags as u32)
         {
-            Ok(()) => Response::ReturnValue(0),
+            Ok(()) => {
+                self.dentry.invalidate(&resolved);
+                Response::ReturnValue(0)
+            }
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         }
     }

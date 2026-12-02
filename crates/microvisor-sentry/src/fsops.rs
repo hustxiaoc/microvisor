@@ -303,7 +303,11 @@ pub fn sys_renameat2(
         };
     }
     match k.gofer.lock().unwrap().rename(&old, &new, flags as u32) {
-        Ok(()) => Response::ReturnValue(0),
+        Ok(()) => {
+            k.dentry.invalidate(&old);
+            k.dentry.invalidate(&new);
+            Response::ReturnValue(0)
+        }
         Err(e) => Response::ReturnErrno(errno_of(&e)),
     }
 }
@@ -327,7 +331,10 @@ pub fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: u64) -
         };
     }
     match k.gofer.lock().unwrap().symlink(&target, &resolved) {
-        Ok(()) => Response::ReturnValue(0),
+        Ok(()) => {
+            k.dentry.invalidate(&resolved);
+            Response::ReturnValue(0)
+        }
         Err(e) => Response::ReturnErrno(errno_of(&e)),
     }
 }
@@ -360,7 +367,10 @@ pub fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u
         };
     }
     match k.gofer.lock().unwrap().link(&old, &new) {
-        Ok(()) => Response::ReturnValue(0),
+        Ok(()) => {
+            k.dentry.invalidate(&new);
+            Response::ReturnValue(0)
+        }
         Err(e) => Response::ReturnErrno(errno_of(&e)),
     }
 }
@@ -415,6 +425,7 @@ pub fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _
         .mount(resolved.clone(), crate::vfs::MountKind::Tmpfs(fs))
     {
         Ok(()) => {
+            k.dentry.invalidate_all();
             trace!("mount tmpfs at /{resolved}");
             Response::ReturnValue(0)
         }
@@ -461,6 +472,7 @@ pub fn sys_umount2(k: &Kernel, t: &Task, target: u64, _flags: u64) -> Response {
     }
     match k.vfs.write().unwrap().umount(&resolved) {
         Ok(_) => {
+            k.dentry.invalidate_all();
             trace!("umount /{resolved}");
             Response::ReturnValue(0)
         }

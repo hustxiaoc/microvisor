@@ -224,11 +224,18 @@ impl Vfs {
         }
         match self.kind(mount) {
             MountKind::Host => {
+                // Stage 9: the dentry cache collapses repeated component
+                // checks; the Gofer is only asked on a miss.
+                if let Some(hit) = k.dentry.get(rel) {
+                    crate::trace!("dentry hit: {rel} -> symlink={hit}");
+                    return Ok(hit);
+                }
                 let stat = k.gofer.lock().unwrap().getattr_path(rel, true);
                 let Ok(stat) = stat else {
                     // ENOENT (a not-yet-created component) and friends mean
                     // "not a symlink"; the operation's own error surfaces
-                    // later, matching Linux.
+                    // later, matching Linux. Negative results are cached too.
+                    k.dentry.insert(rel, false);
                     return Ok(false);
                 };
                 // x86_64 struct stat: st_mode (u32) at byte offset 24.
@@ -236,7 +243,9 @@ impl Vfs {
                     .get(24..28)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                     .unwrap_or(0);
-                Ok(mode & libc::S_IFMT == libc::S_IFLNK)
+                let is_link = mode & libc::S_IFMT == libc::S_IFLNK;
+                k.dentry.insert(rel, is_link);
+                Ok(is_link)
             }
             MountKind::Proc => Ok(rel == "self/exe" || rel.ends_with("/exe")),
             MountKind::Tmpfs(fs) => {
