@@ -142,3 +142,37 @@ syscall; compare with `strace -f` on the native binary.
 - The full divergence list lives in
   [`docs/design/stage-5-boundaries.md`](../design/stage-5-boundaries.md) and
   the per-syscall matrix in [`docs/syscalls.md`](../syscalls.md).
+
+## Follow-up: real TTY support
+
+Commit [`57ec03e`](https://github.com/hustxiaoc/microvisor/commit/57ec03e)
+closed the gap that made interactive shells print "can't access tty; job
+control turned off". Three ideas did the work, each a direct consequence of
+the architecture:
+
+- **`/dev/tty` is the supervisor's own host fd.** The sandbox shares the
+  CLI's session, so the host `/dev/tty` *is* the sandbox's controlling
+  terminal. The virtual fd number differs from the host fd, so the terminal
+  ioctl set is performed supervisor-side (`FdEntry::Tty`), and
+  `TIOCSPGRP` works for real — sandbox process groups are kernel process
+  groups in the same session, so Ctrl-C reaches the guest's foreground job.
+- **The launcher must own the foreground.** The supervisor puts the sandbox
+  init's process group in the terminal's foreground at `run()` start
+  (restored on exit). Without it, busybox `setjobctl` sees itself in the
+  background and stops itself with `SIGTTIN` — and with no outer
+  job-control shell to `SIGCONT` it, the session deadlocks. The stdio
+  identity rule had to become CONTINUE for the same reason: after the
+  handoff the supervisor is a *background* process and its tty reads fail,
+  while the guest reads in the foreground with real `SIGTTIN` semantics.
+- **The long tail is where the bugs live.** `getpgrp` (nr 111) was
+  unhandled — busybox compares it against `tcgetpgrp` during job-control
+  init, and the default `ENOSYS` arm sent the shell down the self-`SIGTTIN`
+  path. And the reaper had to learn about children that die by signal and
+  are reaped by their *sandbox* parent: those exits produce no notification
+  and no `waitpid` of our own, so their task entries leaked until the
+  shutdown grace (an 8-second stall on every interactive exit).
+
+The interactive pty test (`stage5_busybox_interactive_job_control`) drives
+a real session — controlling terminal via `setsid`+`TIOCSCTTY`, cursor
+queries answered like a terminal emulator — through banner, `jobs`,
+`kill %1`, Ctrl-C, and `exit`.
