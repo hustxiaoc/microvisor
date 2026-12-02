@@ -106,4 +106,4 @@ Direct smoke test:
 - `io_uring` remains out of scope; Node receives `ENOSYS` and falls back.
 - The Node regression is optional because CI hosts may not install Node.
 
-**History:** the commit link is added after this stage is committed.
+**History:** [Stage 13 implementation](https://github.com/hustxiaoc/microvisor/commit/2d2e5a7).
