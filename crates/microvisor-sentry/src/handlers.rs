@@ -467,6 +467,9 @@ impl Kernel {
     fn sys_close(&self, t: &Task, fd: u64) -> Response {
         let fd = fd as u32 as i32;
         let mut fs = t.proc_.files.lock().unwrap();
+        // Deregister from epoll sets first (see FdTable::remove_from_epoll_sets):
+        // closing a fd must not leave it registered in any epoll instance.
+        fs.remove_from_epoll_sets(fd);
         match fs.remove_slot(fd) {
             Some(slot) => match slot.entry {
                 FdEntry::Stdio { .. } => Response::ReturnValue(0),

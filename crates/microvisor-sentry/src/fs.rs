@@ -442,6 +442,17 @@ impl FdTable {
         self.cwd = cwd;
     }
 
+    /// Remove `fd` from every epoll set in the table (Linux semantics:
+    /// closing a fd automatically deregisters it from all epoll
+    /// instances; without this the dead fd would report POLLNVAL forever).
+    pub fn remove_from_epoll_sets(&mut self, fd: i32) {
+        for slot in self.table.values_mut() {
+            if let FdEntry::EpollFd(state) = &slot.entry {
+                state.lock().unwrap().interests.remove(&fd);
+            }
+        }
+    }
+
     /// Every fd with `cloexec` set, for exec's table sweep.
     pub fn cloexec_fds(&self) -> Vec<i32> {
         self.table

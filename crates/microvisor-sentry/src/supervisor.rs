@@ -449,6 +449,14 @@ impl Sandbox {
         unsafe {
             libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         }
+        // Die with our boots on: when a wrapper (e.g. `timeout`, CI) kills
+        // us, the sandbox children would otherwise leak — a filtered task
+        // blocked in a notification stays blocked forever once the
+        // listener is gone (and holds the fixed staging address, breaking
+        // the next spawn). Kill the sandbox and the Gofer on the way out.
+        DIE_CHILD.store(self.child_pid, Ordering::SeqCst);
+        DIE_GOFER.store(self.gofer_pid, Ordering::SeqCst);
+        install_die_handler();
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
@@ -637,6 +645,78 @@ fn poll_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
         return Err(io::Error::last_os_error());
     }
     Ok(ret > 0 && pfd.revents & libc::POLLIN != 0)
+}
+
+/// Pids for the fatal-signal handler (signal handlers can't capture
+/// state, so they live in statics).
+static DIE_CHILD: AtomicI32 = AtomicI32::new(0);
+static DIE_GOFER: AtomicI32 = AtomicI32::new(0);
+
+/// SIGTERM/SIGINT handler: take the whole sandbox down with us, then exit.
+///
+/// The sandboxed tree lives in its OWN process group — the sandbox init
+/// calls `setpgid(0, 0)` at spawn — whose pgid is the init pid we recorded
+/// in [`DIE_CHILD`]. Killing that group reaches fork grandchildren too;
+/// a lone descendant would otherwise outlive the notification listener
+/// and spin on instant `ENOSYS` syscall failures forever. The Gofer is
+/// killed directly (deliberately NOT via our own process group: a
+/// self-SIGKILL would race `_exit` and turn 128+sig into 137).
+///
+/// Async-signal-safe: only kill/_exit on fixed values from the statics.
+extern "C" fn die_handler(sig: i32) {
+    // The sandbox group: init pid == its pgid (setpgid(0, 0) at spawn).
+    let child = DIE_CHILD.swap(0, Ordering::SeqCst);
+    if child > 0 {
+        // SAFETY: kill on our own descendant's group.
+        unsafe { libc::kill(-child, libc::SIGKILL) };
+        // SAFETY: kill on our own descendant.
+        unsafe { libc::kill(child, libc::SIGKILL) };
+    }
+    let gofer = DIE_GOFER.swap(0, Ordering::SeqCst);
+    if gofer > 0 {
+        // SAFETY: kill on our own child.
+        unsafe { libc::kill(gofer, libc::SIGKILL) };
+    }
+    // SAFETY: _exit has no memory effects.
+    unsafe { libc::_exit(128 + sig) }
+}
+
+/// Install [`die_handler`] for SIGTERM and SIGINT (once per process).
+fn install_die_handler() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: sigaction with a plain function pointer; the handler only
+        // touches atomics and kill/_exit.
+        // SAFETY: sigaction with a plain function pointer; the handler only
+        // touches atomics and kill/_exit. Zeroed sigset_t is a valid empty
+        // mask. Cast through the fn-item's pointer type to keep the
+        // address-of-code explicit.
+        let die = die_handler as extern "C" fn(i32) as usize;
+        // SAFETY: as above.
+        unsafe {
+            libc::sigaction(
+                libc::SIGTERM,
+                &libc::sigaction {
+                    sa_sigaction: die,
+                    sa_mask: std::mem::zeroed(),
+                    sa_flags: 0,
+                    sa_restorer: None,
+                },
+                std::ptr::null_mut(),
+            );
+            libc::sigaction(
+                libc::SIGINT,
+                &libc::sigaction {
+                    sa_sigaction: die,
+                    sa_mask: std::mem::zeroed(),
+                    sa_flags: 0,
+                    sa_restorer: None,
+                },
+                std::ptr::null_mut(),
+            );
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------

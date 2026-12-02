@@ -16,14 +16,20 @@
 - Gofer-backed files and pipes share open-description lifetimes across clone
   snapshots and dup. Some fd status flags remain per-slot, socket lifetimes
   do not yet have equivalent reference counting, and advisory locking is stubbed.
-  Epoll uses sampled readiness rather than Linux waitqueues; socket backlog and
-  epoll use cases outside the smoke test are not promised.
+  Epoll uses sampled readiness rather than Linux waitqueues; closing a fd
+  deregisters it from every epoll set (Linux semantics), and socket backlog
+  and epoll use cases outside the smoke test are not promised.
 - `/proc` files are open-time snapshots. `cpuinfo` identifies one toy CPU,
   `meminfo` reports the configured brk arena, and `mounts` lists the logical
   root/proc/sys layout. They do not expose host configuration or arbitrary PIDs;
   directory enumeration is not implemented for these trees.
-- The CLI catches `SIGTERM`, `SIGINT`, and `SIGHUP` and reaps its private sandbox
-  process group and tracked tasks. The initial child also requests
-  `PR_SET_PDEATHSIG`, but Linux clears that setting across fork, so a forcibly
-  killed supervisor can still leave grandchildren. Fixed virtual addresses are
-  per address space: an orphan does not reserve the staging address in a new CLI.
+- The CLI catches `SIGTERM` and `SIGINT` with a fatal handler that kills the
+  sandbox init's private process group (`kill(-init_pid)`: the init called
+  `setpgid(0, 0)` at spawn, so fork grandchildren share its group) and the
+  Gofer directly, then exits `128+sig`. A lone grandchild would otherwise
+  outlive the notification listener and spin on instant `ENOSYS` syscall
+  failures. `SIGHUP` still raises the cooperative shutdown flag, and the
+  initial child requests `PR_SET_PDEATHSIG`; Linux clears that setting across
+  fork, so a forcibly SIGKILLed supervisor can still leave grandchildren.
+  Fixed virtual addresses are per address space: an orphan does not reserve
+  the staging address in a new CLI.

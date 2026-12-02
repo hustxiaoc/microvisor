@@ -506,6 +506,7 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
         for fd in files.cloexec_fds() {
             let slot = files.remove_slot(fd).expect("cloexec fd present");
             crate::pollables::close_slot_side_effects(k, slot);
+            files.remove_from_epoll_sets(fd);
         }
         // Reset the memory model (fresh arenas from the plan).
         *t.proc_.mem.lock().unwrap() = crate::mem::ToyMemory::from_plan(&plan);

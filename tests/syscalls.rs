@@ -664,3 +664,4 @@ fn udp_echo_through_netstack() {
     assert!(out.contains("ping"), "unexpected reply: {out}");
     assert!(out.contains("10.200.1.1:19099"), "wrong source: {out}");
 }
+

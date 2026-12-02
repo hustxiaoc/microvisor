@@ -460,6 +460,7 @@ pub fn sys_dup(k: &Kernel, t: &Task, old: u64, new: Option<u64>, cloexec: bool) 
     // Close the occupant first (dup2 silently replaces it).
     if let Some(victim) = files.remove_slot(new) {
         close_slot_side_effects(k, victim);
+        files.remove_from_epoll_sets(new);
     }
     let mut slot = slot;
     slot.cloexec = cloexec;
