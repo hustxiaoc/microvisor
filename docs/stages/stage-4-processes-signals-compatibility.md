@@ -77,3 +77,61 @@ for `sig_hand`, and `pipe2,dup2,execve,wait4` for the native shell pipeline.
 Native traces confirm three distinct wait statuses and `ECHILD`, successful
 self-`kill` and mask changes, and the same pipeline operations as the fixture.
 Use `RUST_LOG=trace` to inspect Microvisor's notification path instead.
+
+### Run the demos manually with the CLI
+
+The test harness compiles the fixtures in `tests/programs/` automatically;
+for a manual run, build them yourself — binaries must be statically linked
+(`cc -static`), because the loader rejects dynamically linked executables
+until a later stage adds an interpreter:
+
+```sh
+cargo build
+BIN=./target/debug/microvisor
+
+cc -static -O2 -o /tmp/fork_wait  tests/programs/fork_wait.c
+cc -static -O2 -o /tmp/sig_hand   tests/programs/sig_hand.c
+cc -static -O2 -o /tmp/exec_chain tests/programs/exec_chain.c
+cc -static -O2 -o /tmp/second     tests/programs/second.c
+
+# fork/clone + wait4, signal delivery via the trampoline, execve image replacement
+$BIN run /tmp/fork_wait
+$BIN run /tmp/sig_hand
+$BIN run /tmp/exec_chain /tmp/second
+```
+
+The shell pipeline (fork + pipe + dup2 + execve together) needs a sandbox
+root holding every program the script resolves through `PATH`. The shell
+itself is passed as an absolute host path (the initial binary is opened
+before the root applies); the programs it execs are found inside the root:
+
+```sh
+cc -static -O2 -o /tmp/minish tests/programs/minish.c
+cc -static -O2 -o /tmp/cat    tests/programs/cat.c
+cc -static -O2 -o /tmp/tr     tests/programs/tr.c
+
+mkdir -p /tmp/mvroot/bin && echo hello > /tmp/mvroot/file
+cp /tmp/cat /tmp/tr /tmp/mvroot/bin/
+./target/debug/microvisor run --root /tmp/mvroot /tmp/minish -c 'cat file | tr a-z A-Z > out'
+cat /tmp/mvroot/out    # expect: HELLO
+```
+
+### Inspect a run
+
+`RUST_LOG=microvisor=trace` logs every intercepted syscall with its virtual
+result, which is the fastest way to see the notification path in action:
+
+```sh
+RUST_LOG=microvisor=trace ./target/debug/microvisor run /tmp/fork_wait
+```
+
+Compare against `strace -f /tmp/fork_wait` on the native binary to spot
+divergences in the virtualized behavior.
+
+### Requirements for these demos
+
+- Linux kernel 5.9+ (`SECCOMP_RET_USER_NOTIF`) on x86_64; Rust 1.75+.
+- No privileges are needed for the process, signal, and pipeline demos.
+- The epoll echo demo (`--net`) needs `CAP_NET_RAW` (e.g. `sudo`, or a
+  one-time `setcap`) for the AF_PACKET backend; the `tap:` backend runs
+  without privileges after root creates the persistent tap once.
