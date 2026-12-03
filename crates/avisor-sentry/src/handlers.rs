@@ -95,12 +95,22 @@ pub struct Kernel {
     pub(crate) shared: Mutex<crate::shared::SharedState>,
     /// Pathname and abstract Unix-domain socket bindings (Stage 15).
     pub(crate) unix_sockets: Mutex<crate::sock::UnixSocketNamespace>,
+    /// The container's UTS identity (Stage 16): the one source of truth
+    /// behind `uname`, `sethostname`/`setdomainname`, and the
+    /// /proc/sys/kernel and /sys/kernel hostname files.
+    pub(crate) identity: std::sync::RwLock<crate::container::Identity>,
 }
 
 impl Kernel {
     /// Build the kernel state around the init task, a connected Gofer
-    /// client, and an optional netstack.
-    pub fn new(init: std::sync::Arc<Task>, gofer: P9Client, net: Option<NetStack>) -> Self {
+    /// client, an optional netstack, and the prepared container environment
+    /// (Stage 16: identity + mount plan + read-only policy).
+    pub fn new(
+        init: std::sync::Arc<Task>,
+        gofer: P9Client,
+        net: Option<NetStack>,
+        prepared: &crate::container::Prepared,
+    ) -> Self {
         let mut tasks = TaskTable::default();
         tasks.register_init(init);
         Self {
@@ -109,10 +119,14 @@ impl Kernel {
             net: Mutex::new(net),
             clocks: crate::time::Clocks::snapshot(),
             rng: Mutex::new(crate::time::Rng::seeded_from_host()),
-            vfs: std::sync::RwLock::new(crate::vfs::Vfs::new()),
+            vfs: std::sync::RwLock::new(crate::vfs::Vfs::from_plan(
+                &prepared.mounts,
+                prepared.read_only,
+            )),
             dentry: crate::dentry::DentryCache::default(),
             shared: Mutex::new(crate::shared::SharedState::new()),
             unix_sockets: Mutex::new(crate::sock::UnixSocketNamespace::default()),
+            identity: std::sync::RwLock::new(prepared.identity.clone()),
         }
     }
 
@@ -828,7 +842,9 @@ impl Kernel {
             SYS_MREMAP => self.sys_mremap(&t, a[0], a[1], a[2], a[3], a[4]),
 
             // -- Stage 5: process introspection & policy (crate::misc) ------
-            SYS_UNAME => misc::sys_uname(&t, a[0]),
+            SYS_UNAME => misc::sys_uname(self, &t, a[0]),
+            SYS_SETHOSTNAME => misc::sys_sethostname(self, &t, a[0], a[1], false),
+            SYS_SETDOMAINNAME => misc::sys_sethostname(self, &t, a[0], a[1], true),
             SYS_SYSINFO => misc::sys_sysinfo(self, &t, a[0]),
             SYS_PRLIMIT64 => misc::sys_prlimit64(self, &t, a[0], a[1], a[2], a[3]),
             SYS_GETRLIMIT => misc::sys_getrlimit(&t, a[0], a[1]),
@@ -1086,7 +1102,10 @@ impl Kernel {
             crate::vfs::MountKind::Proc => crate::fs::SynthKind::Proc,
             crate::vfs::MountKind::Sys => crate::fs::SynthKind::Sys,
             crate::vfs::MountKind::Dev => crate::fs::SynthKind::Dev,
-            crate::vfs::MountKind::Host | crate::vfs::MountKind::Tmpfs(_) => return None,
+            crate::vfs::MountKind::Host
+            | crate::vfs::MountKind::Tmpfs(_)
+            | crate::vfs::MountKind::BindFile(_)
+            | crate::vfs::MountKind::NullMask => return None,
         };
         Some((kind, rel))
     }
@@ -1100,6 +1119,34 @@ impl Kernel {
             crate::vfs::MountKind::Tmpfs(fs) => Some((fs.clone(), rel)),
             _ => None,
         }
+    }
+
+    /// Stage 16: the special single-file mounts of the container plan.
+    /// `Some(Ok(content))` is a read-only bind file; `Some(Err(()))` is a
+    /// /dev/null mask; None means an ordinary mount owns the path.
+    pub(crate) fn special_file_of(&self, resolved: &str) -> Option<Result<std::sync::Arc<Vec<u8>>, ()>> {
+        let vfs = self.vfs.read().unwrap();
+        let (mi, rel) = vfs.locate(resolved);
+        if !rel.is_empty() {
+            return None; // inside a special mount, but not the file itself
+        }
+        match vfs.kind(mi) {
+            crate::vfs::MountKind::BindFile(content) => Some(Ok(content.clone())),
+            crate::vfs::MountKind::NullMask => Some(Err(())),
+            _ => None,
+        }
+    }
+
+    /// Stage 16 read-only policy: `Err(EROFS)` when `resolved` lives on a
+    /// read-only mount. Every mutating file operation calls this before
+    /// touching the Gofer or a tmpfs — the virtual equivalent of the
+    /// kernel's `mnt_want_write` check.
+    pub(crate) fn ensure_writable(&self, resolved: &str) -> Result<(), i32> {
+        if self.vfs.read().unwrap().readonly_at(resolved) {
+            trace!("{resolved}: read-only mount -> EROFS");
+            return Err(errno::EROFS);
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1688,7 +1735,7 @@ impl Kernel {
             Err(e) => return Response::ReturnErrno(e),
         };
         if let Some((kind, rel)) = self.synth_of(&resolved) {
-            return procfs::stat_path(t, kind, &rel, statbuf);
+            return procfs::stat_path(self, t, kind, &rel, statbuf);
         }
         if self.unix_sockets.lock().unwrap().contains_path(&resolved) {
             return match child_mem::write(
@@ -1696,6 +1743,19 @@ impl Kernel {
                 statbuf,
                 &fake_stat(libc::S_IFSOCK, 0),
             ) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(error) => Response::ReturnErrno(errno_of(&error)),
+            };
+        }
+        if let Some(special) = self.special_file_of(&resolved) {
+            // Stage 16: injected /etc files stat as read-only regular
+            // files; masked paths stat like /dev/null (char 1:3 semantics —
+            // the rdev itself is not modeled, matching the /dev synth).
+            let bytes = match special {
+                Ok(content) => fake_stat(libc::S_IFREG | 0o444, content.len() as u64),
+                Err(()) => fake_stat(libc::S_IFCHR | 0o666, 0),
+            };
+            return match child_mem::write(t.mem_pid(), statbuf, &bytes) {
                 Ok(()) => Response::ReturnValue(0),
                 Err(error) => Response::ReturnErrno(errno_of(&error)),
             };
@@ -1746,6 +1806,20 @@ impl Kernel {
 
         if let Some((kind, rel)) = self.synth_of(&resolved) {
             return self.open_synth(t, kind, &rel, flags, gofer_flags);
+        }
+        // Stage 16: injected /etc files (read-only) and /dev/null masks.
+        if let Some(special) = self.special_file_of(&resolved) {
+            return self.open_special_file(t, &resolved, special, flags);
+        }
+        // Stage 16: write intent on a read-only mount fails before any
+        // backing store is touched (the kernel's mnt_want_write analog).
+        // Synth mounts returned above: proc/sys police their own writes
+        // (EACCES) and /dev must stay writable.
+        let accmode = flags & (libc::O_ACCMODE as u32);
+        let write_intent = accmode != libc::O_RDONLY as u32
+            || flags & (libc::O_CREAT as u32 | libc::O_TRUNC as u32 | libc::O_APPEND as u32) != 0;
+        if write_intent && let Err(e) = self.ensure_writable(&resolved) {
+            return Response::ReturnErrno(e);
         }
         if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
             return crate::tmpfs::open(self, t, fs, &rel, flags, statbuf_of(mode));
@@ -1848,6 +1922,36 @@ impl Kernel {
                 _ => Response::ReturnErrno(errno::ENOENT),
             },
         }
+    }
+
+    /// Open a Stage 16 special single-file mount: an injected /etc file
+    /// (read-only in-memory content, like runc's managed binds) or a masked
+    /// path (the /dev/null device, whose writes vanish — that is exactly
+    /// what binding /dev/null over a file does natively).
+    fn open_special_file(
+        &self,
+        t: &Task,
+        resolved: &str,
+        special: Result<std::sync::Arc<Vec<u8>>, ()>,
+        flags: u32,
+    ) -> Response {
+        let cloexec = flags & O_CLOEXEC != 0;
+        let status = flags & (avisor_abi::poll::O_NONBLOCK | avisor_abi::poll::O_APPEND);
+        let accmode = flags & (libc::O_ACCMODE as u32);
+        let entry = match special {
+            Ok(content) => {
+                if accmode != libc::O_RDONLY as u32 || flags & (libc::O_TRUNC as u32) != 0 {
+                    return Response::ReturnErrno(errno::EROFS);
+                }
+                FdEntry::MemFile(std::sync::Arc::new(std::sync::Mutex::new(
+                    crate::fs::MemFileState { content: (*content).clone(), offset: 0, writable: false },
+                )))
+            }
+            Err(()) => FdEntry::NullDev { zero: false },
+        };
+        let fd = t.proc_.files.lock().unwrap().install_flags(entry, cloexec, status);
+        trace!("openat({resolved}) -> fd {fd} (container special file)");
+        Response::ReturnValue(i64::from(fd))
     }
 
     /// `getdents64(fd, dirp, count)` — `man 2 getdents64`.
@@ -1957,6 +2061,11 @@ impl Kernel {
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
             };
         }
+        // Stage 16: injected /etc files and masks are not symlinks — answer
+        // before the Gofer can leak the underlying rootfs file's nature.
+        if self.special_file_of(&resolved).is_some() {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
         let target = match self.gofer.lock().unwrap().readlink(&resolved) {
             Ok(t) => t,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
@@ -1976,6 +2085,16 @@ impl Kernel {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
+        // Stage 16: injected /etc files (r--, so W_OK fails) and masks
+        // (the /dev/null device: everything goes) answer from the plan —
+        // the rootfs file beneath may not even exist.
+        if let Some(special) = self.special_file_of(&resolved) {
+            let w_ok = mode & libc::W_OK as u64 != 0;
+            return match special {
+                Ok(_) if w_ok => Response::ReturnErrno(errno::EACCES),
+                _ => Response::ReturnValue(0),
+            };
+        }
         match self.gofer.lock().unwrap().access(&resolved, mode as u32) {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -1992,6 +2111,12 @@ impl Kernel {
         // EEXIST for it (busybox relies on this).
         if resolved.is_empty() {
             return Response::ReturnErrno(errno::EEXIST);
+        }
+        // Stage 16: EROFS before any backing store is touched. (Divergence:
+        // native returns ENOENT for a missing target on a ro mount; we
+        // report the mount policy first — see the Stage 16 doc.)
+        if let Err(e) = self.ensure_writable(&resolved) {
+            return Response::ReturnErrno(e);
         }
         let mode = statbuf_of(mode) & !*t.proc_.umask.lock().unwrap();
         if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
@@ -2020,6 +2145,10 @@ impl Kernel {
         if flags & 0x200 == 0 && self.unix_sockets.lock().unwrap().unlink_path(&resolved) {
             self.dentry.invalidate(&resolved);
             return Response::ReturnValue(0);
+        }
+        // Stage 16: unlink/rmdir on a read-only mount is EROFS.
+        if let Err(e) = self.ensure_writable(&resolved) {
+            return Response::ReturnErrno(e);
         }
         if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
             return match fs.unlink(&rel, flags & 0x200 != 0) {
@@ -2341,6 +2470,8 @@ fn syscall_name(nr: i32) -> String {
         SYS_PPOLL => "ppoll",
         SYS_EXIT => "exit",
         SYS_UNAME => "uname",
+        SYS_SETHOSTNAME => "sethostname",
+        SYS_SETDOMAINNAME => "setdomainname",
         SYS_READLINK => "readlink",
         SYS_GETUID => "getuid",
         SYS_GETGID => "getgid",

@@ -33,10 +33,16 @@ use crate::trace;
 /// `struct utsname` field width (including the NUL).
 const UTS_LEN: usize = 65;
 
-/// `uname(buf)` — the sandbox's identity. sysname/release are ours; the
-/// kernel release stays honest-ish (we run on a 5.x host) without leaking
-/// the exact host build.
-pub fn sys_uname(t: &Task, buf: u64) -> Response {
+/// `uname(buf)` — the sandbox's identity. The nodename/domainname come from
+/// the container's UTS identity (Stage 16: `--hostname`/`--domainname`,
+/// mutable via `sethostname`); sysname/release are ours; the kernel release
+/// stays honest-ish (we run on a 5.x host) without leaking the exact host
+/// build.
+pub fn sys_uname(k: &Kernel, t: &Task, buf: u64) -> Response {
+    let (nodename, domainname) = {
+        let id = k.identity.read().unwrap();
+        (id.hostname.clone(), id.domainname.clone())
+    };
     let mut out = [0u8; 6 * UTS_LEN];
     let put = |out: &mut [u8], i: usize, s: &str| {
         let b = s.as_bytes();
@@ -44,15 +50,44 @@ pub fn sys_uname(t: &Task, buf: u64) -> Response {
         out[i * UTS_LEN..i * UTS_LEN + n].copy_from_slice(&b[..n]);
     };
     put(&mut out, 0, "avisor"); // sysname
-    put(&mut out, 1, "sandbox"); // nodename
+    put(&mut out, 1, &nodename); // nodename: the container's UTS hostname
     put(&mut out, 2, "5.15.avisor"); // release
     put(&mut out, 3, "#1 avisor stage5"); // version
     put(&mut out, 4, "x86_64"); // machine
-    put(&mut out, 5, ""); // domainname
+    put(&mut out, 5, &domainname); // domainname
     match child_mem::write(t.mem_pid(), buf, &out) {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
     }
+}
+
+/// `sethostname(name, len)` / `setdomainname(name, len)` — Stage 16: update
+/// the container's virtual UTS identity. Natively these need CAP_SYS_ADMIN
+/// over the UTS namespace; the sandbox's identity is Sentry state, so the
+/// only checks are the kernel's length limits (`man 2 sethostname`: 64
+/// bytes, no NUL requirement). `domain` selects the domainname variant.
+pub fn sys_sethostname(k: &Kernel, t: &Task, name: u64, len: u64, domain: bool) -> Response {
+    let len = len as i64;
+    if !(0..=64).contains(&len) {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let bytes = match child_mem::read(t.mem_pid(), name, len as u64) {
+        Ok(b) => b,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    // The kernel stores arbitrary bytes; hostnames are not NUL-terminated.
+    // We keep them as lossy UTF-8 — every consumer (uname, procfs) renders
+    // text anyway.
+    let value = String::from_utf8_lossy(&bytes).into_owned();
+    let mut id = k.identity.write().unwrap();
+    if domain {
+        id.domainname = value;
+    } else {
+        id.hostname = value;
+    }
+    drop(id);
+    trace!("{} -> ok (container identity updated)", if domain { "setdomainname" } else { "sethostname" });
+    Response::ReturnValue(0)
 }
 
 /// `sysinfo(info)` — uptime from the virtual clock, memory totals derived

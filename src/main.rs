@@ -38,24 +38,35 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "avisor — a learning-oriented gVisor reimplementation in Rust\n\
+        "avisor — a user-space kernel built for AI agents (gVisor's ideas, in Rust)\n\
          \n\
          USAGE:\n\
-         \x20   avisor run [--root DIR] [--net IFACE=CIDR[,GW]] <binary> [args...]\n\
-         \x20                                   run an x86_64 binary in the sandbox\n\
-         \x20                                     --root DIR      sandbox file-system root (default /);\n\
-         \x20                                                     the binary path resolves INSIDE it\n\
-         \x20                                                     (container semantics: /bin/sh is the\n\
-         \x20                                                     rootfs's bin/sh, symlinks stay confined)\n\
-         \x20                                     --net I=C[,GW]  bridge IFACE; sandbox address CIDR\n\
-         \x20                                                     (e.g. --net mv1=10.0.0.2/30,10.0.0.1)\n\
-         \x20                                                     requires CAP_NET_RAW (e.g. sudo)\n\
-         \x20                                     --trace-log FILE  write Sentry+Gofer trace lines to FILE\n\
-         \x20                                                     instead of stderr (implies tracing on)\n\
-         \x20   avisor demo-getpid          run the Stage 0 milestone demo\n\
+         \x20   avisor run [FLAGS] <binary> [args...]   run an x86_64 binary in a container\n\
+         \x20   avisor demo-getpid              run the Stage 0 milestone demo\n\
+         \n\
+         CONTAINER FLAGS:\n\
+         \x20   --root DIR          container rootfs (default /); the binary path\n\
+         \x20                       resolves INSIDE it (container semantics)\n\
+         \x20   --hostname NAME     UTS hostname (default avisor; sethostname works)\n\
+         \x20   --domainname NAME   UTS domainname (default empty)\n\
+         \x20   --env K=V           set/override an environment variable (repeatable)\n\
+         \x20   --env-clear         start from an empty env (a default PATH is seeded)\n\
+         \x20   --workdir DIR       initial working directory (created when missing)\n\
+         \x20   --read-only         read-only root: mutations fail with EROFS\n\
+         \x20   --tmpfs PATH        mount an empty tmpfs at PATH (repeatable)\n\
+         \x20   --mask PATH         mask a path: dir -> empty ro tmpfs, file -> /dev/null\n\
+         \x20                       (repeatable, runc MaskedPaths semantics)\n\
+         \n\
+         RUNTIME FLAGS:\n\
+         \x20   --net I=C[,GW]      bridge IFACE; sandbox address CIDR\n\
+         \x20                       (e.g. --net mv1=10.0.0.2/30,10.0.0.1;\n\
+         \x20                       requires CAP_NET_RAW, or tap:IFACE=... for a\n\
+         \x20                       sudo-less persistent tap)\n\
+         \x20   --trace-log FILE    write Sentry+Gofer trace lines to FILE\n\
+         \x20                       instead of stderr (implies tracing on)\n\
          \n\
          ENVIRONMENT:\n\
-         \x20   RUST_LOG=trace                  log every intercepted syscall to stderr"
+         \x20   RUST_LOG=trace      log every intercepted syscall to stderr"
     );
 }
 
@@ -90,8 +101,9 @@ fn parse_net(spec: &str) -> Result<avisor_netstack::NetConfig, String> {
     })
 }
 
-/// `avisor run [--root DIR] [--net ...] <binary> [args...]`: spawn the
-/// sandbox, supervise it to completion, and propagate its exit status.
+/// `avisor run [flags] <binary> [args...]`: build the container spec from
+/// the flags, prepare it, spawn the sandbox, supervise it to completion,
+/// and propagate its exit status.
 fn run_command(args: &[String]) -> io::Result<ExitCode> {
     // Accept an optional `--` separator: `avisor run -- /bin/hello a b`.
     let mut args = if args.first().map(String::as_str) == Some("--") {
@@ -100,35 +112,71 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
         args
     };
 
-    // Parse the optional flags (order-independent, before the binary).
-    let mut root = std::path::PathBuf::from("/");
-    let mut net = None;
+    // Parse the optional flags (order-independent, before the binary) into
+    // the Stage 16 container spec.
+    let mut spec = avisor_sentry::container::ContainerSpec {
+        rootfs: std::path::PathBuf::from("/"),
+        ..Default::default()
+    };
     let mut trace_log = None;
+    // A tiny helper for the flag loop: every value-taking flag needs its
+    // value present, else usage + exit 2.
+    macro_rules! value {
+        ($args:expr) => {
+            match $args.get(1) {
+                Some(v) => v,
+                None => {
+                    print_usage();
+                    return Ok(ExitCode::from(2));
+                }
+            }
+        };
+    }
     loop {
         match args.first().map(String::as_str) {
             Some("--root") => {
-                let Some(dir) = args.get(1) else {
-                    print_usage();
-                    return Ok(ExitCode::from(2));
-                };
-                root = std::path::PathBuf::from(dir);
+                spec.rootfs = std::path::PathBuf::from(value!(args));
+                args = &args[2..];
+            }
+            Some("--hostname") => {
+                spec.hostname = Some(value!(args).clone());
+                args = &args[2..];
+            }
+            Some("--domainname") => {
+                spec.domainname = Some(value!(args).clone());
+                args = &args[2..];
+            }
+            Some("--env") => {
+                spec.env.push(value!(args).clone());
+                args = &args[2..];
+            }
+            Some("--env-clear") => {
+                spec.env_clear = true;
+                args = &args[1..];
+            }
+            Some("--workdir") => {
+                spec.cwd = value!(args).clone();
+                args = &args[2..];
+            }
+            Some("--read-only") => {
+                spec.read_only = true;
+                args = &args[1..];
+            }
+            Some("--tmpfs") => {
+                spec.tmpfs.push(value!(args).clone());
+                args = &args[2..];
+            }
+            Some("--mask") => {
+                spec.masked.push(value!(args).clone());
                 args = &args[2..];
             }
             Some("--trace-log") => {
-                let Some(path) = args.get(1) else {
-                    print_usage();
-                    return Ok(ExitCode::from(2));
-                };
-                trace_log = Some(std::path::PathBuf::from(path));
+                trace_log = Some(std::path::PathBuf::from(value!(args)));
                 args = &args[2..];
             }
             Some("--net") => {
-                let Some(spec) = args.get(1) else {
-                    print_usage();
-                    return Ok(ExitCode::from(2));
-                };
-                match parse_net(spec) {
-                    Ok(cfg) => net = Some(cfg),
+                match parse_net(value!(args)) {
+                    Ok(cfg) => spec.net = Some(cfg),
                     Err(msg) => {
                         eprintln!("avisor: {msg}");
                         return Ok(ExitCode::from(2));
@@ -143,6 +191,8 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
         print_usage();
         return Ok(ExitCode::from(2));
     };
+    spec.program = program.clone();
+    spec.argv = args.to_vec();
 
     // Install the trace file before spawning: `spawn` forks the Gofer, which
     // inherits the installed handle and logs there too.
@@ -150,12 +200,12 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
         avisor_sentry::set_trace_file(path)?;
     }
 
-    // The sandbox inherits our environment: predictable for a learning tool,
-    // and harmless because the sandbox cannot exec or affect the host.
-    let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    // Stage 16: validate and materialize the container environment before
+    // any process exists (kiri-init's prepare discipline).
+    let prepared = avisor_sentry::container::prepare(spec)?;
 
     supervisor::install_shutdown_handlers()?;
-    let sandbox = supervisor::spawn(program, args, &envp, &root, net.as_ref())?;
+    let sandbox = supervisor::spawn(prepared)?;
     let status = sandbox.run()?;
     Ok(exit_code_of(&status))
 }

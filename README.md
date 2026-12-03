@@ -299,6 +299,12 @@ cargo run --release -p avisor-cli -- run ./hello
 # absolute symlinks stay confined, and PT_INTERP is loaded from the rootfs.
 cargo run --release -p avisor-cli -- run --root /path/to/rootfs /bin/sh
 
+# Stage 16: a systematic container environment — identity, workdir, managed
+# /etc files, writable tmpfs scratch space on a read-only root:
+cargo run --release -p avisor-cli -- run \
+    --root /path/to/rootfs --hostname agentbox --workdir /work \
+    --read-only --tmpfs /tmp --env GREETING=hi /bin/sh
+
 # Stage 0 milestone demo (faked getpid)
 cargo run --release -p avisor-cli -- demo-getpid
 ```

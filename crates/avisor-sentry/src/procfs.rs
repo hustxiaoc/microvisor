@@ -38,14 +38,13 @@ pub fn open_path(
     flags: u32,
     _mode: u32,
 ) -> Response {
-    let _ = k;
     // Writes to /proc are refused (EACCES); O_TRUNC is a no-op on stubs.
     let accmode = flags & 0o3;
     if accmode != libc::O_RDONLY as u32 && accmode != (libc::O_PATH as u32) {
         trace!("open({kind:?}/{rel}): /proc,/sys stubs are read-only -> EACCES");
         return Response::ReturnErrno(errno::EACCES);
     }
-    let content = match generate(t, kind, rel) {
+    let content = match generate(k, t, kind, rel) {
         Ok(c) => c,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -60,7 +59,7 @@ pub fn open_path(
 
 /// `newfstatat` on a synthetic path: a directory stat for directories, a
 /// regular-file stat for files, a char-device stat for /dev nodes.
-pub fn stat_path(t: &Task, kind: SynthKind, rel: &str, statbuf: u64) -> Response {
+pub fn stat_path(k: &Kernel, t: &Task, kind: SynthKind, rel: &str, statbuf: u64) -> Response {
     // SAFETY: zeroed stat is a valid value to fill fields of.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if is_dir(kind, rel) {
@@ -80,7 +79,7 @@ pub fn stat_path(t: &Task, kind: SynthKind, rel: &str, statbuf: u64) -> Response
         st.st_mode = libc::S_IFCHR as libc::mode_t | 0o666;
         st.st_nlink = 1;
     } else {
-        let content = match generate(t, kind, rel) {
+        let content = match generate(k, t, kind, rel) {
             Ok(c) => c,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -125,9 +124,9 @@ fn exe_link_target(t: &Task, rel: &str) -> Option<String> {
 
 /// Generate the content of a synthetic file. `Err` carries the errno
 /// (ENOENT for unsupported names — mirroring a kernel without that entry).
-fn generate(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<u8>, i32> {
+fn generate(k: &Kernel, t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<u8>, i32> {
     if kind == SynthKind::Sys {
-        return sys_generate(rel);
+        return sys_generate(k, rel);
     }
     if kind != SynthKind::Proc {
         return Err(errno::ENOENT);
@@ -140,7 +139,19 @@ fn generate(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<u8>, i32> {
             t.proc_.mem.lock().unwrap().brk.arena().len / 1024
         ).into_bytes()),
         "cpuinfo" => return Ok(b"processor\t: 0\nmodel name\t: Avisor x86_64\n".to_vec()),
-        "mounts" => return Ok(b"rootfs / 9p rw 0 0\nproc /proc proc ro 0 0\nsysfs /sys sysfs ro 0 0\n".to_vec()),
+        // Stage 16: the real virtual mount table, not a hard-coded sketch.
+        "mounts" => return Ok(mounts(k)),
+        // /proc/sys/kernel/*: the container's live UTS identity (the same
+        // source uname reads — one truth, like a real UTS namespace).
+        "sys/kernel/hostname" => {
+            return Ok(format!("{}\n", k.identity.read().unwrap().hostname).into_bytes());
+        }
+        "sys/kernel/domainname" => {
+            return Ok(format!("{}\n", k.identity.read().unwrap().domainname).into_bytes());
+        }
+        "sys/kernel/ostype" => return Ok(b"Linux\n".to_vec()),
+        "sys/kernel/osrelease" => return Ok(b"5.15.avisor\n".to_vec()),
+        "sys/kernel/version" => return Ok(b"#1 avisor stage5\n".to_vec()),
         _ => {}
     }
 
@@ -164,14 +175,35 @@ fn generate(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<u8>, i32> {
     }
 }
 
-/// `/proc/sys/kernel/*` identity strings (what uname would say if uname
-/// were virtualized — it still CONTINUEs, so keep these consistent-ish).
-fn sys_generate(body: &str) -> Result<Vec<u8>, i32> {
+/// `/proc/mounts` from the actual virtual mount table (Stage 16): one
+/// `source point fstype opts 0 0` line per mount, longest-prefix order (the
+/// table's own order), like the kernel lists a mount namespace.
+fn mounts(k: &Kernel) -> Vec<u8> {
+    let vfs = k.vfs.read().unwrap();
+    let mut out = String::new();
+    for (point, fstype, readonly) in vfs.entries() {
+        let source = match fstype {
+            "9p" => "rootfs",
+            "proc" => "proc",
+            "sysfs" => "sysfs",
+            "tmpfs" => "tmpfs",
+            "bind" => "container",
+            _ => "devfs",
+        };
+        let opts = if readonly { "ro" } else { "rw" };
+        out.push_str(&format!("{source} {point} {fstype} {opts} 0 0\n"));
+    }
+    out.into_bytes()
+}
+
+/// `/sys/kernel/*` identity strings — the same live container identity the
+/// uname syscall reports (Stage 16 unified the previously hard-coded copy).
+fn sys_generate(k: &Kernel, body: &str) -> Result<Vec<u8>, i32> {
     match body {
         "kernel/ostype" => Ok(b"Linux\n".to_vec()),
-        "kernel/osrelease" => Ok(b"5.15.0-avisor\n".to_vec()),
-        "kernel/version" => Ok(b"#1 SMP avisor stage4\n".to_vec()),
-        "kernel/hostname" => Ok(b"avisor\n".to_vec()),
+        "kernel/osrelease" => Ok(b"5.15.avisor\n".to_vec()),
+        "kernel/version" => Ok(b"#1 avisor stage5\n".to_vec()),
+        "kernel/hostname" => Ok(format!("{}\n", k.identity.read().unwrap().hostname).into_bytes()),
         _ => Err(errno::ENOENT),
     }
 }
@@ -310,7 +342,7 @@ pub fn dirent_records(
 pub fn is_dir(kind: SynthKind, rel: &str) -> bool {
     match kind {
         SynthKind::Proc => {
-            rel.is_empty() || rel == "self" || rel.parse::<i32>().is_ok()
+            rel.is_empty() || rel == "self" || rel == "sys" || rel == "sys/kernel" || rel.parse::<i32>().is_ok()
         }
         SynthKind::Sys => rel.is_empty() || rel == "kernel",
         SynthKind::Dev => rel.is_empty(),
@@ -331,7 +363,21 @@ pub fn dir_entries(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<(String, 
                     ("meminfo".into(), EntryKind::File),
                     ("mounts".into(), EntryKind::File),
                     ("self".into(), EntryKind::Dir),
+                    ("sys".into(), EntryKind::Dir),
                     (t.real_tgid.to_string(), EntryKind::Dir),
+                ]);
+            }
+            // /proc/sys and /proc/sys/kernel (Stage 16: the UTS identity).
+            if rel == "sys" {
+                return Ok(vec![("kernel".into(), EntryKind::Dir)]);
+            }
+            if rel == "sys/kernel" {
+                return Ok(vec![
+                    ("hostname".into(), EntryKind::File),
+                    ("domainname".into(), EntryKind::File),
+                    ("ostype".into(), EntryKind::File),
+                    ("osrelease".into(), EntryKind::File),
+                    ("version".into(), EntryKind::File),
                 ]);
             }
             let who = if rel == "self" { t.real_tgid.to_string() } else { rel.to_string() };

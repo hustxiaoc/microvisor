@@ -35,6 +35,9 @@ use std::path::Path;
 const MS_PRIVATE: u64 = 1 << 18;
 const MS_REC: u64 = 1 << 14;
 const MS_BIND: u64 = 1 << 12;
+/// `mount(2)` read-only and remount flags (Stage 16).
+const MS_RDONLY: u64 = 1;
+const MS_REMOUNT: u64 = 1 << 5;
 /// `umount2` detach flag.
 const MNT_DETACH: i32 = 2;
 
@@ -45,11 +48,13 @@ fn write_map(name: &str, line: &str) -> io::Result<()> {
 
 /// Confine the calling process to `root` via user+mount namespaces and
 /// `pivot_root`. Returns the fd for the new root (`/`), for the 9P layer.
+/// `read_only` (Stage 16) remounts the new root `MS_RDONLY` after the pivot,
+/// so the kernel refuses writes even from this process.
 ///
 /// # Errors
 /// Any step of the namespace/mount dance failing; the caller falls back to
 /// plain 9P confinement (documented).
-pub fn pivot_into(root: &Path) -> io::Result<RawFd> {
+pub fn pivot_into(root: &Path, read_only: bool) -> io::Result<RawFd> {
     use std::os::unix::ffi::OsStrExt;
     let root_c = std::ffi::CString::new(root.as_os_str().as_bytes())
         .map_err(|_| io::Error::other("root path contains NUL"))?;
@@ -127,6 +132,27 @@ pub fn pivot_into(root: &Path) -> io::Result<RawFd> {
     // SAFETY: cwd may be outside the new root after the pivot.
     unsafe { libc::chdir(c"/".as_ptr()) };
 
+    // 6. Stage 16: a read-only container remounts the new root MS_RDONLY.
+    //    The pivot root is the bind mount from step 4, so this is a
+    //    bind-remount (MS_REMOUNT|MS_BIND|MS_RDONLY) — the form that flips
+    //    per-mount flags without touching the superblock.
+    if read_only {
+        // SAFETY: null source/fstype/data with MS_REMOUNT is the documented
+        // remount form; we own this mount namespace.
+        let rc = unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                (MS_REMOUNT | MS_BIND | MS_RDONLY) as libc::c_ulong,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
     // The 9P layer resolves against this fd — now the namespace root.
     // SAFETY: opening the new root as a capability handle.
     let fd = unsafe { libc::open(c"/".as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
@@ -153,7 +179,7 @@ mod tests {
         assert!(pid >= 0);
         if pid == 0 {
             let code = (|| -> i32 {
-                if pivot_into(&dir).is_err() {
+                if pivot_into(&dir, false).is_err() {
                     return 3; // namespaces unavailable: inconclusive
                 }
                 // Inside the new root, /inside exists.

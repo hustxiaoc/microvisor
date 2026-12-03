@@ -81,8 +81,10 @@ struct FidEntry {
 /// resolves against. Tries Landlock first (kernel LSM), then the
 /// user+mount namespace pivot_root; both failing is not fatal — the 9P
 /// `RESOLVE_IN_ROOT` confinement remains the primary layer either way
-/// (documented in `docs/design/security-boundary.md`).
-fn confine(root: &Path) -> io::Result<RawFd> {
+/// (documented in `docs/design/security-boundary.md`). `read_only`
+/// (Stage 16) asks each layer for a read-only view as well: Landlock grants
+/// no write rights, the pivot remounts the root `MS_RDONLY`.
+fn confine(root: &Path, read_only: bool) -> io::Result<RawFd> {
     use std::os::unix::ffi::OsStrExt;
     // Capture the real ids before any namespace work (see the uid
     // translation helpers above).
@@ -101,7 +103,7 @@ fn confine(root: &Path) -> io::Result<RawFd> {
     };
 
     let plain = open_root()?;
-    match landlock::restrict_to_root(plain) {
+    match landlock::restrict_to_root(plain, read_only) {
         Ok(true) => {
             log_line("Landlock active (rootfs-confined by the kernel LSM)");
             return Ok(plain);
@@ -109,7 +111,7 @@ fn confine(root: &Path) -> io::Result<RawFd> {
         Ok(false) => {}
         Err(e) => log_line(&format!("Landlock failed ({e}); trying namespace pivot")),
     }
-    match sandbox::pivot_into(root) {
+    match sandbox::pivot_into(root, read_only) {
         Ok(fd) => {
             // SAFETY: the plain fd is superseded by the namespace root.
             unsafe { libc::close(plain) };
@@ -211,13 +213,17 @@ fn translate_stat(stat: &mut [u8]) {
 
 /// Serve 9P on `sock` until EOF (the Sentry closed its end / died), confined
 /// to `root`. Runs in the dedicated Gofer process; never returns to the
-/// caller's control flow (the caller `_exit`s afterwards).
-pub fn serve(sock: RawFd, root: &Path) -> io::Result<()> {
+/// caller's control flow (the caller `_exit`s afterwards). `read_only`
+/// (Stage 16) makes the Gofer refuse every mutating request with EROFS and
+/// asks each confinement layer for a read-only view as well — the
+/// kernel-enforced copy of the Sentry's own EROFS checks.
+pub fn serve(sock: RawFd, root: &Path, read_only: bool) -> io::Result<()> {
+    READ_ONLY.store(read_only, Ordering::Relaxed);
     // Stage 10: confine the Gofer itself before serving. Preference order:
     // 1. Landlock (kernel LSM — cheapest, but not compiled everywhere);
     // 2. user+mount namespace pivot_root (rootless, widely available);
     // 3. plain 9P confinement only (logged, documented).
-    let root_fd = confine(root)?;
+    let root_fd = confine(root, read_only)?;
 
     let mut fids: HashMap<u32, FidEntry> = HashMap::new();
     loop {
@@ -234,10 +240,44 @@ pub fn serve(sock: RawFd, root: &Path) -> io::Result<()> {
     }
 }
 
+/// Stage 16: whether this Gofer serves a read-only root. A static like
+/// NAMESPACED — one Gofer serves exactly one container.
+static READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Is this request mutating? Stage 16's read-only guard rejects these with
+/// EROFS before they reach the host fs. Lopen counts when its flags ask for
+/// write access or creation; Fsync does not (syncing a read-only view is a
+/// harmless no-op, matching a real ro mount).
+fn mutating(msg: &TMessage) -> bool {
+    match msg {
+        TMessage::Write { .. }
+        | TMessage::Mkdir { .. }
+        | TMessage::Unlinkat { .. }
+        | TMessage::Symlink { .. }
+        | TMessage::Setattr { .. }
+        | TMessage::SetattrPath { .. }
+        | TMessage::Rename { .. }
+        | TMessage::Link { .. } => true,
+        TMessage::Lopen { flags, .. } => {
+            let write_bits = (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)
+                as u32;
+            flags & write_bits != 0
+        }
+        _ => false,
+    }
+}
+
 /// Dispatch one decoded request. Errors become `Rlerror` with the host errno
 /// — the Sentry passes it straight back to the sandbox, preserving real
 /// Linux error semantics.
 fn handle(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) -> RMessage {
+    // Stage 16: a read-only container refuses mutation at the protocol
+    // boundary too — even a Sentry bug cannot make this Gofer write.
+    if READ_ONLY.load(Ordering::Relaxed) && mutating(&msg) {
+        return RMessage::LError {
+            errno: avisor_abi::errno::EROFS as u32,
+        };
+    }
     match dispatch(msg, root_fd, fids) {
         Ok(r) => r,
         Err(e) => RMessage::LError {

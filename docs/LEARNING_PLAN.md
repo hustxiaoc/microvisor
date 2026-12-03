@@ -691,6 +691,62 @@ identity while blocking `recvmsg` calls remain reactor-owned.
 
 ---
 
+## Stage 16 — The Systematic Container Module
+
+> ✅ Spec-driven container environments are implemented and verified —
+> learning document:
+> [`docs/stages/stage-16-container-module.md`](stages/stage-16-container-module.md).
+> ([commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH))
+
+Turn the container fragments (`--root`, hard-coded hostname, scattered
+mount defaults) into one declarative `ContainerSpec` + `prepare()` pipeline,
+modeled on kiri-init's materialize-before-fork discipline and enforced
+virtually by the Sentry (the gVisor way), with the spec designed for reuse
+by a future `avisor create/start/exec` daemon.
+
+**Concepts to learn**
+- What a container runtime actually assembles: rootfs, UTS identity, managed
+  `/etc` files, extra mounts, masked paths, read-only policy, env, workdir.
+- Why a user-space kernel virtualizes the container environment instead of
+  wrapping the sandbox in real UTS/MNT namespaces (and which namespaces
+  would matter: PID/USER — future work).
+- kiri-init's setup ordering and start-refusal semantics; runc's
+  `MaskedPaths` and read-only-root enforcement.
+- One identity, three views: `uname` ↔ `/proc/sys/kernel/hostname` ↔
+  `/sys/kernel/hostname` from a single kernel field, like a real UTS ns.
+
+**Tasks**
+- [x] `container.rs`: `ContainerSpec` (owned plain data), `MountPlan`,
+      `Prepared`, `prepare()` validation + materialization.
+- [x] VFS: per-mount `readonly`, `BindFile` (injected `/etc` files),
+      `NullMask` + ro-empty-tmpfs masks, `Vfs::from_plan`.
+- [x] `Kernel.identity`; virtualized `sethostname`/`setdomainname`;
+      `/proc/sys/kernel/*`; `/proc/mounts` from the real table.
+- [x] `EROFS` in every mutating handler; `spawn(Prepared)`; workdir
+      create-or-fail; `close_range` child hygiene; fast start-failure.
+- [x] Gofer read-only: 9P-layer `EROFS`, read-only Landlock rights,
+      `MS_RDONLY` remount after the pivot.
+- [x] CLI flags: `--hostname`, `--domainname`, `--env`, `--env-clear`,
+      `--workdir`, `--read-only`, `--tmpfs`, `--mask`.
+
+**Milestone:** ✅ **PASSED** (2026-12-03) — `--hostname agentbox
+--domainname example.test --workdir /work --read-only --tmpfs /tmp` yields a
+busybox shell whose `hostname`, `/etc/hostname`, `/etc/hosts`, `pwd`,
+`/proc/mounts`, and `/proc/sys/kernel/hostname` all agree; writes outside
+`/tmp` fail with `EROFS` (Sentry- and Gofer-enforced); `hostname newname`
+updates every live view; a masked file reads empty and stats as a character
+device; a missing workdir is created on a writable root and fails the start
+on a read-only one. 57/57 integration tests green, including four new
+Stage 16 tests.
+
+**Study material**
+- `man 2 sethostname`, `man 2 pivot_root`, `man 7 mount_namespaces`
+- runc `libcontainer/rootfs_linux.go` (masked/readonly paths)
+- kiri-init `crates/kiri-init/src/linux/container.rs` (`spawn`/`prepare`)
+- gVisor: `runsc/fs`, `pkg/sentry/fsimpl/tmpfs` (runtime-generated /etc)
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

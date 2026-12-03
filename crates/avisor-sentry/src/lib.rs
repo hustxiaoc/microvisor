@@ -27,6 +27,7 @@
 //! answers every syscall the loaded program makes.
 
 pub mod child_mem;
+pub mod container;
 pub mod dentry;
 pub mod exec;
 pub mod fs;

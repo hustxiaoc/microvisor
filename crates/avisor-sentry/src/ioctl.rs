@@ -228,6 +228,18 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
             Response::ReturnValue(0)
         }
         FdEntry::Socket(entry) => socket_ioctl(k, t, fd, request, arg, entry),
+        // Sentry-synthesized in-memory files (/proc stubs, memfd, Stage 16
+        // bind files) behave like regular files for FIONREAD: bytes from
+        // the cursor to the end (the kernel's generic_file fionread).
+        FdEntry::MemFile(state) => {
+            if request != FIONREAD {
+                return Response::ReturnErrno(errno::ENOTTY);
+            }
+            let st = state.lock().unwrap();
+            let pending = (st.content.len() as i64 - st.offset as i64).max(0) as i32;
+            drop(st);
+            write_i32(t, arg, pending)
+        }
         // Directories and the Sentry-synthesized fd kinds answer no ioctls.
         _ => Response::ReturnErrno(errno::ENOTTY),
     }

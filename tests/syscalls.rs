@@ -89,12 +89,18 @@ fn build_dynamic_fixture(name: &str) -> Option<PathBuf> {
 /// Run `avisor run [--root DIR] <binary> [args…]` with a timeout;
 /// returns (stdout, stderr, exit code).
 fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String, i32) {
+    run_mv_flags(binary, root, &[], args)
+}
+
+/// [`run_mv`] with extra `avisor run` flags (the Stage 16 container flags).
+fn run_mv_flags(binary: &Path, root: Option<&Path>, flags: &[&str], args: &[&str]) -> (String, String, i32) {
     let avisor = env!("CARGO_BIN_EXE_avisor");
     let mut cmd = Command::new(avisor);
     cmd.arg("run");
     if let Some(root) = root {
         cmd.arg("--root").arg(root);
     }
+    cmd.args(flags);
     cmd.arg(binary).args(args);
     let child = cmd
         .process_group(0)
@@ -263,21 +269,24 @@ fn stage_in_root(root: &Path, bin: &Path) -> PathBuf {
     Path::new("/bin").join(name)
 }
 
-/// The Stage 2 milestone: `cat /etc/hostname` inside the sandbox reads the
+/// The Stage 2 milestone: `cat /etc/motd` inside the sandbox reads the
 /// file from the sandbox root, matching native `cat` on the same file.
+/// (Until Stage 16 this read /etc/hostname; that file is now a managed
+/// container file — injected by the runtime like Docker's — so the gofer
+/// read is exercised on an unmanaged file instead.)
 #[test]
 fn cat_reads_file_through_gofer() {
     let Some(cat) = build_fixture("cat") else { return };
     let root = build_rootfs();
     let cat = stage_in_root(root, &cat);
 
-    let (out, _err, code) = run_mv(&cat, Some(root), &["/etc/hostname"]);
+    let (out, _err, code) = run_mv(&cat, Some(root), &["/etc/motd"]);
     assert_eq!(code, 0);
-    assert_eq!(out, "avisor-host\n");
+    assert_eq!(out, "welcome\n");
 
     // Ground truth: native cat on the same file.
     let native = Command::new("cat")
-        .arg(root.join("etc/hostname"))
+        .arg(root.join("etc/motd"))
         .output()
         .unwrap();
     assert_eq!(out, String::from_utf8_lossy(&native.stdout));
@@ -2010,5 +2019,116 @@ fn stage5_busybox_interactive_job_control() {
     // SAFETY: master is ours; close exactly once.
     unsafe { libc::close(master) };
     assert_eq!(status.code(), Some(0), "interactive session exit: {status:?}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+// ---------------------------------------------------------------------------
+// Stage 16: the systematic container module
+// ---------------------------------------------------------------------------
+
+/// A private rootfs for Stage 16 tests. The shared build_rootfs has exact
+/// `ls /` assertions in older tests, so container tests (which create
+/// workdirs and mask files) must use their own roots.
+fn stage16_root(tag: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("mv-s16-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("etc")).unwrap();
+    std::fs::create_dir_all(root.join("bin")).unwrap();
+    std::fs::write(root.join("etc/motd"), "welcome\n").unwrap();
+    root
+}
+
+/// Stage 16: the container identity — --hostname/--domainname flow into
+/// uname, the injected /etc/hostname, /proc/sys/kernel/hostname and
+/// /sys/kernel/hostname; sethostname mutates every live view but not the
+/// injected file (exactly like a native UTS namespace).
+#[test]
+fn stage16_container_identity() {
+    let Some(bin) = build_fixture("container_env") else { return };
+    let root = stage16_root("ident");
+    let bin = stage_in_root(&root, &bin);
+    let (out, err, code) = run_mv_flags(
+        &bin,
+        Some(&root),
+        &["--hostname", "testbox", "--domainname", "example.test", "--workdir", "/work"],
+        &[],
+    );
+    assert_eq!(code, 0, "container_env failed: {err}\n{out}");
+    for want in [
+        "nodename=testbox",
+        "domainname=example.test",
+        "cwd=/work",
+        "etc_hostname=testbox",
+        "after=mutated",
+        "proc_hostname=mutated",
+        "sys_hostname=mutated",
+    ] {
+        assert!(out.lines().any(|l| l == want), "missing {want:?} in:\n{out}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Stage 16: --read-only makes every mutation outside tmpfs fail with EROFS
+/// (Sentry-side and Gofer-side), --tmpfs provides writable scratch space,
+/// and --mask gives a file runc's /dev/null semantics.
+#[test]
+fn stage16_read_only_tmpfs_and_masks() {
+    let Some(bin) = build_fixture("ro_fs") else { return };
+    let root = stage16_root("rofs");
+    let bin = stage_in_root(&root, &bin);
+    let (out, err, code) = run_mv_flags(
+        &bin,
+        Some(&root),
+        &["--read-only", "--tmpfs", "/tmp", "--mask", "/etc/motd"],
+        &[],
+    );
+    assert_eq!(code, 0, "ro_fs failed: {err}\n{out}");
+    assert!(out.contains("ro ok"), "unexpected stdout: {out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Stage 16: /proc/mounts is generated from the real virtual mount table —
+/// the read-only root, the user tmpfs, and the injected /etc bind files all
+/// show up with their policies.
+#[test]
+fn stage16_proc_mounts_lists_the_virtual_table() {
+    let Some(cat) = build_fixture("cat") else { return };
+    let root = stage16_root("mounts");
+    let cat = stage_in_root(&root, &cat);
+    let (out, _err, code) = run_mv_flags(
+        &cat,
+        Some(&root),
+        &["--tmpfs", "/scratch", "--read-only"],
+        &["/proc/mounts"],
+    );
+    assert_eq!(code, 0);
+    for want in [
+        "rootfs / 9p ro 0 0",
+        "tmpfs /scratch tmpfs rw 0 0",
+        "container /etc/hostname bind ro 0 0",
+        "container /etc/hosts bind ro 0 0",
+        "proc /proc proc ro 0 0",
+    ] {
+        assert!(out.contains(want), "missing {want:?} in:\n{out}");
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Stage 16: a missing --workdir is created in a writable root (kiri-init's
+/// `-w` courtesy); on a read-only root it is a start failure, reported
+/// before the guest runs.
+#[test]
+fn stage16_workdir_creation_and_read_only_failure() {
+    let Some(bin) = build_fixture("container_env") else { return };
+    let root = stage16_root("workdir");
+    let bin = stage_in_root(&root, &bin);
+
+    let (out, err, code) = run_mv_flags(&bin, Some(&root), &["--workdir", "/made/up"], &[]);
+    assert_eq!(code, 0, "run failed: {err}");
+    assert!(out.contains("cwd=/made/up"), "unexpected stdout: {out}");
+    assert!(root.join("made/up").is_dir(), "workdir not created on the host side");
+
+    let (_out, err, code) = run_mv_flags(&bin, Some(&root), &["--read-only", "--workdir", "/absent"], &[]);
+    assert_ne!(code, 0, "a missing workdir on a read-only root must fail the start");
+    assert!(err.contains("workdir"), "expected a workdir start error, got: {err}");
     std::fs::remove_dir_all(&root).ok();
 }

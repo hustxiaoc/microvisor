@@ -14,6 +14,20 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 16 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `uname` | 63 | ✅ | Nodename/domainname now come from the container's UTS identity (`--hostname`/`--domainname`, mutated by `sethostname`); previously hard-coded. The same identity backs `/proc/sys/kernel/*` and `/sys/kernel/hostname`. |
+| `sethostname` | 170 | ✅ | Updates the container's virtual UTS identity (length ≤ 64 per `man 2`). Native requires `CAP_SYS_ADMIN` over the UTS ns; the sandbox's identity is Sentry state, so no capability check exists. |
+| `setdomainname` | 171 | ✅ | The domainname half of the same identity. |
+
+Read-only mounts (`--read-only`, masked dirs, injected `/etc` files) add
+`EROFS` to the existing file-mutation syscalls (`openat` with write intent,
+`mkdirat`, `unlinkat`, `renameat2`, `symlinkat`, `linkat`, `fchmodat`,
+`fchownat`, `truncate`) — enforced Sentry-side before the Gofer, and again
+by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
+
 ## Stage 15 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -114,7 +128,7 @@ Legend:
 | `select`, `pselect6` | 23, 270 | 🟡 | Shares the pollfd readiness core; except-set never reported; sigmask ignored. |
 | `mremap` | 25 | 🟡 | Arena only: shrink in place, grow into adjacent free range, `MREMAP_MAYMOVE` relocates; no `MREMAP_FIXED`. |
 | `memfd_create` | 319 | 🟡 | Anonymous writable MemFile; no hugetlb, no seals. |
-| `uname` | 63 | ✅ | Virtual utsname (`avisor`/`sandbox`/`5.15.avisor`). |
+| `uname` | 63 | ✅ | Virtual utsname; nodename/domainname from the container identity since Stage 16 (was `sandbox`/empty). |
 | `sysinfo` | 99 | ✅ | Sandbox uptime, host-derived memory, live task count. |
 | `prlimit64`, `getrlimit`, `setrlimit` | 302, 97, 160 | 🟡 | Per-process stored table with sane defaults; **not enforced** (documented). |
 | `prctl` | 157 | 🟡 | Name get/set, dumpable, per-thread keepcaps get/set (inherited by children and cleared on exec), seccomp-mode=2, no_new_privs, capbset; rest `EINVAL`. |

@@ -63,6 +63,10 @@ pub fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64, flag
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    // Stage 16: metadata changes on a read-only mount are EROFS (`man 2 chmod`).
+    if let Err(e) = k.ensure_writable(&resolved) {
+        return Response::ReturnErrno(e);
+    }
     // umask does NOT apply to chmod (man 2 chmod); the mode is taken as-is.
     if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
         return match fs.lookup(&rel) {
@@ -128,6 +132,10 @@ pub fn sys_fchownat(
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    // Stage 16: ownership changes on a read-only mount are EROFS (`man 2 chown`).
+    if let Err(e) = k.ensure_writable(&resolved) {
+        return Response::ReturnErrno(e);
+    }
     let (uid, gid) = (uid as u32, gid as u32);
     let mask = if uid as i32 != -1 { SETATTR_UID } else { 0 } | if gid as i32 != -1 { SETATTR_GID } else { 0 };
     if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
@@ -201,6 +209,10 @@ pub fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    // Stage 16: truncating on a read-only mount is EROFS (`man 2 truncate`).
+    if let Err(e) = k.ensure_writable(&resolved) {
+        return Response::ReturnErrno(e);
+    }
     if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
         return match fs.lookup(&rel) {
             Ok(Some(node)) => {
@@ -293,6 +305,11 @@ pub fn sys_renameat2(
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    // Stage 16: rename is a write to BOTH parent directories; either side
+    // on a read-only mount makes it EROFS (`man 2 rename`).
+    if let Err(e) = k.ensure_writable(&old).and_then(|()| k.ensure_writable(&new)) {
+        return Response::ReturnErrno(e);
+    }
     if let (Some((ofs, orel)), Some((nfs, nrel))) = (k.tmpfs_of(&old), k.tmpfs_of(&new)) {
         if !std::sync::Arc::ptr_eq(&ofs, &nfs) {
             return Response::ReturnErrno(errno::EXDEV); // cross-filesystem rename
@@ -324,6 +341,10 @@ pub fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: u64) -
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    // Stage 16: creating a link on a read-only mount is EROFS.
+    if let Err(e) = k.ensure_writable(&resolved) {
+        return Response::ReturnErrno(e);
+    }
     if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
         return match fs.symlink(&target, &rel) {
             Ok(()) => Response::ReturnValue(0),
@@ -357,6 +378,10 @@ pub fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
+    // Stage 16: link creation writes the new parent directory's mount.
+    if let Err(e) = k.ensure_writable(&new) {
+        return Response::ReturnErrno(e);
+    }
     if let (Some((ofs, orel)), Some((nfs, nrel))) = (k.tmpfs_of(&old), k.tmpfs_of(&new)) {
         if !std::sync::Arc::ptr_eq(&ofs, &nfs) {
             return Response::ReturnErrno(errno::EXDEV);
@@ -418,11 +443,13 @@ pub fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _
         return Response::ReturnErrno(errno::ENOTDIR);
     }
     let fs = crate::tmpfs::Tmpfs::new();
+    // MS_RDONLY (1) is honored so a guest can mount scratch space read-only.
+    let ro = _flags & 1 != 0;
     match k
         .vfs
         .write()
         .unwrap()
-        .mount(resolved.clone(), crate::vfs::MountKind::Tmpfs(fs))
+        .mount(resolved.clone(), crate::vfs::MountKind::Tmpfs(fs), ro)
     {
         Ok(()) => {
             k.dentry.invalidate_all();

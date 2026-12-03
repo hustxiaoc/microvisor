@@ -72,6 +72,8 @@ struct PathBeneathAttr {
 }
 
 /// Restrict the calling process to `root_fd` and everything beneath it.
+/// `read_only` (Stage 16) grants no write-class rights beneath the root, so
+/// the kernel itself refuses mutation even if this process is compromised.
 ///
 /// Returns `Ok(true)` when Landlock is active, `Ok(false)` when the kernel
 /// has no Landlock (the caller logs and continues with 9P confinement).
@@ -80,7 +82,7 @@ struct PathBeneathAttr {
 /// The OS error when the kernel supports Landlock but a step fails —
 /// treated as fatal by the caller only in the sense that it is reported;
 /// the 9P confinement remains the primary layer either way.
-pub fn restrict_to_root(root_fd: RawFd) -> io::Result<bool> {
+pub fn restrict_to_root(root_fd: RawFd, read_only: bool) -> io::Result<bool> {
     // 1. Probe the ABI: passing a null attr with the VERSION flag returns
     //    the kernel's ABI version (or an error when Landlock is absent).
     // SAFETY: no memory is touched with a null attr and size 0.
@@ -140,9 +142,16 @@ pub fn restrict_to_root(root_fd: RawFd) -> io::Result<bool> {
     }
     let ruleset = ruleset as RawFd;
 
-    // 5. Allow everything we handle beneath the root fd.
+    // 5. Allow beneath the root fd: everything we handle, or — for a
+    //    read-only container (Stage 16) — only the read-class rights, so
+    //    write attempts fail in the kernel no matter what this process does.
+    let allowed = if read_only {
+        EXECUTE | READ_FILE | READ_DIR
+    } else {
+        handled
+    };
     let path_attr = PathBeneathAttr {
-        allowed_access: handled,
+        allowed_access: allowed,
         parent_fd: root_fd as u32,
         _pad: 0,
     };
@@ -199,7 +208,7 @@ mod tests {
                 if root < 0 {
                     return 2;
                 }
-                match restrict_to_root(root) {
+                match restrict_to_root(root, false) {
                     Ok(true) => {}
                     _ => return 3, // Landlock unavailable: test is inconclusive
                 }

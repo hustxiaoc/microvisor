@@ -48,6 +48,13 @@ pub enum MountKind {
     Dev,
     /// A Sentry-side tmpfs instance (Stage 8).
     Tmpfs(std::sync::Arc<crate::tmpfs::Tmpfs>),
+    /// A read-only in-memory file bind-mounted over a single path — the
+    /// virtual equivalent of kiri-init's bind-mounted /etc files
+    /// (Stage 16, `crate::container`).
+    BindFile(std::sync::Arc<Vec<u8>>),
+    /// A /dev/null-style mask over a file (runc's `MaskedPaths`,
+    /// Stage 16): opens yield the null device, reads EOF, writes vanish.
+    NullMask,
 }
 
 /// One entry of the mount table.
@@ -57,6 +64,9 @@ pub struct Mount {
     pub point: String,
     /// What filesystem lives here.
     pub kind: MountKind,
+    /// Read-only mount: mutating operations under this point fail with
+    /// `EROFS` (Stage 16; the guest's `--read-only` root and masked dirs).
+    pub readonly: bool,
 }
 
 /// The result of resolving a path: which mount it landed in, and the path
@@ -83,12 +93,74 @@ impl Vfs {
     pub fn new() -> Self {
         Self {
             mounts: vec![
-                Mount { point: "proc".into(), kind: MountKind::Proc },
-                Mount { point: "sys".into(), kind: MountKind::Sys },
-                Mount { point: "dev".into(), kind: MountKind::Dev },
-                Mount { point: String::new(), kind: MountKind::Host },
+                Mount { point: "proc".into(), kind: MountKind::Proc, readonly: true },
+                Mount { point: "sys".into(), kind: MountKind::Sys, readonly: true },
+                Mount { point: "dev".into(), kind: MountKind::Dev, readonly: false },
+                Mount { point: String::new(), kind: MountKind::Host, readonly: false },
             ],
         }
+    }
+
+    /// The container layout (Stage 16): the default table plus the prepared
+    /// mount plan (user tmpfs mounts, injected /etc files, masked paths),
+    /// with the root mount honoring the spec's read-only policy.
+    pub fn from_plan(plan: &[crate::container::MountPlan], read_only_root: bool) -> Self {
+        let mut vfs = Self::new();
+        // SAFETY-free: `new` always ends with the host root entry.
+        vfs.mounts.last_mut().unwrap().readonly = read_only_root;
+        for m in plan {
+            let (point, kind, readonly) = match m {
+                crate::container::MountPlan::Tmpfs { point } => {
+                    (point.clone(), MountKind::Tmpfs(crate::tmpfs::Tmpfs::new()), false)
+                }
+                crate::container::MountPlan::BindFile { point, content } => {
+                    (point.clone(), MountKind::BindFile(content.clone()), true)
+                }
+                crate::container::MountPlan::MaskDir { point } => {
+                    (point.clone(), MountKind::Tmpfs(crate::tmpfs::Tmpfs::new()), true)
+                }
+                crate::container::MountPlan::NullMask { point } => {
+                    (point.clone(), MountKind::NullMask, true)
+                }
+            };
+            // A plan entry over an existing point (e.g. --tmpfs /proc) is
+            // skipped rather than fatal: the built-in wins, matching the
+            // runtime's "system mounts first" rule.
+            if let Err(e) = vfs.mount(point, kind, readonly) {
+                crate::trace!("container mount plan: skipping entry ({e})");
+            }
+        }
+        vfs
+    }
+
+    /// Is `path` (root-relative) on a read-only mount? Consulted by every
+    /// mutating file operation before it reaches the Gofer (Stage 16).
+    pub fn readonly_at(&self, path: &str) -> bool {
+        let (i, _) = self.locate(path);
+        self.mounts[i].readonly
+    }
+
+    /// A snapshot of the mount table as `(absolute point, fstype, readonly)`
+    /// triples, for `/proc/mounts` (Stage 16 — previously hard-coded).
+    pub fn entries(&self) -> Vec<(String, &'static str, bool)> {
+        self.mounts
+            .iter()
+            .map(|m| {
+                let fstype = match &m.kind {
+                    MountKind::Host => "9p",
+                    MountKind::Proc => "proc",
+                    MountKind::Sys => "sysfs",
+                    MountKind::Dev => "devfs",
+                    MountKind::Tmpfs(_) => "tmpfs",
+                    MountKind::BindFile(_) => "bind",
+                    // A masked file IS /dev/null (a devfs node), like runc's
+                    // /dev/null bind shows the devtmpfs type.
+                    MountKind::NullMask => "devfs",
+                };
+                let point = if m.point.is_empty() { "/".to_string() } else { format!("/{}", m.point) };
+                (point, fstype, m.readonly)
+            })
+            .collect()
     }
 
     /// Which mount contains `path` (root-relative), and the path relative
@@ -133,11 +205,11 @@ impl Vfs {
     ///
     /// # Errors
     /// `EBUSY` when `point` is already a mount point.
-    pub fn mount(&mut self, point: String, kind: MountKind) -> Result<(), i32> {
+    pub fn mount(&mut self, point: String, kind: MountKind, readonly: bool) -> Result<(), i32> {
         if self.mounts.iter().any(|m| m.point == point) {
             return Err(errno::EBUSY);
         }
-        self.mounts.push(Mount { point, kind });
+        self.mounts.push(Mount { point, kind, readonly });
         // Longest point first; the host root ("") always sorts last.
         self.mounts.sort_by_key(|m| std::cmp::Reverse(m.point.len()));
         Ok(())
@@ -255,7 +327,7 @@ impl Vfs {
                     Some(crate::tmpfs::TmpfsKind::Symlink(_))
                 ))
             }
-            MountKind::Sys | MountKind::Dev => Ok(false),
+            MountKind::Sys | MountKind::Dev | MountKind::BindFile(_) | MountKind::NullMask => Ok(false),
         }
     }
 
@@ -282,7 +354,7 @@ impl Vfs {
                     _ => Err(errno::EINVAL),
                 }
             }
-            MountKind::Sys | MountKind::Dev => Err(errno::ENOENT),
+            MountKind::Sys | MountKind::Dev | MountKind::BindFile(_) | MountKind::NullMask => Err(errno::ENOENT),
         }
     }
 }

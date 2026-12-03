@@ -34,6 +34,7 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Add
 use crate::device::{Backend, HostDevice};
 
 /// How the sandbox reaches the network.
+#[derive(Debug, Clone)]
 pub struct NetConfig {
     /// Which kernel mechanism bridges us (`AF_PACKET` vs persistent tap).
     pub backend: Backend,

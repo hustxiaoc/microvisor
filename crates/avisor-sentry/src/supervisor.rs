@@ -59,7 +59,7 @@ use crate::seccomp::{self, FilterPolicy, NotifyFd, Response};
 use crate::task::{Process, Task};
 use crate::trace;
 use avisor_abi::elf;
-use avisor_netstack::{NetConfig, NetStack};
+use avisor_netstack::NetStack;
 
 /// `pidfd_open(2)` / `pidfd_getfd(2)` (`asm/unistd_64.h`). Not wrapped by
 /// libc's function API, so we call them by number.
@@ -111,7 +111,7 @@ pub struct Sandbox {
 /// Launch the Gofer process: fork, serve 9P confined to `root`, exit on EOF.
 ///
 /// Returns (gofer pid, the Sentry's end of the 9P socket).
-fn spawn_gofer(root: &Path) -> io::Result<(libc::pid_t, RawFd)> {
+fn spawn_gofer(root: &Path, read_only: bool) -> io::Result<(libc::pid_t, RawFd)> {
     let mut sv = [0; 2];
     // SAFETY: `sv` is a valid two-element array for socketpair to fill.
     if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) } != 0 {
@@ -136,7 +136,7 @@ fn spawn_gofer(root: &Path) -> io::Result<(libc::pid_t, RawFd)> {
         unsafe {
             libc::close(sentry_end);
         }
-        let code = match avisor_gofer::serve(gofer_end, root) {
+        let code = match avisor_gofer::serve(gofer_end, root, read_only) {
             Ok(()) => 0, // clean EOF: the Sentry closed the connection
             Err(e) => {
                 let msg = format!("avisor-gofer: {e}\n");
@@ -160,26 +160,23 @@ fn spawn_gofer(root: &Path) -> io::Result<(libc::pid_t, RawFd)> {
     Ok((pid, sentry_end))
 }
 
-/// Read, parse, and launch `program` under the trap-all filter, with the
-/// Gofer serving `root` as the sandbox's file-system root.
+/// Read, parse, and launch the prepared container environment under the
+/// trap-all filter (Stage 16: `spawn` consumes only a `Prepared`, the same
+/// contract a future container daemon would use).
 ///
 /// # Errors
 /// ELF read/parse/layout failures, fork/filter/handoff/9P-handshake
-/// failures. On failure the children are killed and reaped before returning.
-pub fn spawn(
-    program: &str,
-    argv: &[String],
-    envp: &[String],
-    root: &Path,
-    net: Option<&NetConfig>,
-) -> io::Result<Sandbox> {
+/// failures, an unusable workdir. On failure the children are killed and
+/// reaped before returning.
+pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
+    let root = prepared.rootfs.clone();
     // 1. The Gofer comes first: the container's file environment must exist
     //    before anything is loaded, because the program and its interpreter
     //    are read THROUGH it. Container semantics (like runsc): the binary
     //    path resolves inside --root, never on the host — an absolute
     //    symlink such as bin/sh -> /bin/busybox stays inside the rootfs, and
     //    the PT_INTERP interpreter is confined the same way.
-    let (gofer_pid, gofer_sock) = spawn_gofer(root)?;
+    let (gofer_pid, gofer_sock) = spawn_gofer(&root, prepared.read_only)?;
     // On any failure past this point the Gofer must not outlive the error.
     let kill_gofer = |gofer_pid: libc::pid_t| {
         // SAFETY: kill/waitpid on our own child.
@@ -196,27 +193,50 @@ pub fn spawn(
             return Err(e);
         }
     };
-    // Relative program paths resolve against the launcher's cwd first (so
-    // `avisor run ./hello` works with the default root /); the result
-    // is then interpreted inside --root like every container path.
-    let absolute = if std::path::Path::new(program).is_absolute() {
-        program.to_string()
-    } else {
-        std::env::current_dir()?.join(program).to_string_lossy().into_owned()
-    };
-    let container_path = crate::fs::normalize(&absolute);
-    if container_path.is_empty() {
+    // Stage 16: the workdir must exist before the guest starts; create it
+    // (mkdir -p style) when the root is writable — kiri-init's courtesy for
+    // `-w` (container.rs:3511 there).
+    if let Err(e) = ensure_workdir(&mut client, &prepared.cwd, prepared.read_only) {
         kill_gofer(gofer_pid);
-        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        return Err(io::Error::new(
+            e.kind(),
+            format!("workdir /{} inside root {}: {e}", prepared.cwd, root.display()),
+        ));
     }
+    // Stage 16: classify mask targets now that the Gofer can stat them: a
+    // file mask becomes the /dev/null kind; a mask on a nonexistent path is
+    // dropped (runc's best-effort behavior for absent paths).
+    let mut mounts = Vec::with_capacity(prepared.mounts.len());
+    for m in prepared.mounts.drain(..) {
+        match m {
+            crate::container::MountPlan::MaskDir { point } => match client.getattr_path(&point, false) {
+                Ok(stat) => {
+                    let is_dir = stat
+                        .get(24..28)
+                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
+                        .unwrap_or(false);
+                    if is_dir {
+                        mounts.push(crate::container::MountPlan::MaskDir { point });
+                    } else {
+                        mounts.push(crate::container::MountPlan::NullMask { point });
+                    }
+                }
+                Err(_) => trace!("mask {point}: no such path in the rootfs; dropping"),
+            },
+            other => mounts.push(other),
+        }
+    }
+    prepared.mounts = mounts;
+
+    let program = prepared.program.clone();
     const MAX_ELF: u64 = 256 * 1024 * 1024;
-    let file_bytes = match client.read_whole_file(&container_path, MAX_ELF) {
+    let file_bytes = match client.read_whole_file(&program, MAX_ELF) {
         Ok(b) => b,
         Err(e) => {
             kill_gofer(gofer_pid);
             return Err(io::Error::new(
                 e.kind(),
-                format!("cannot load {program:?} inside root {}: {e}", root.display()),
+                format!("cannot load {:?} inside root {}: {e}", program, root.display()),
             ));
         }
     };
@@ -243,7 +263,7 @@ pub fn spawn(
     // 2. The netstack, if requested. Created before the sandbox fork, so the
     //    child must close its inherited copy of the AF_PACKET fd (a sandbox
     //    holding it could inject frames directly, bypassing the stack).
-    let netstack = match net {
+    let netstack = match &prepared.net {
         Some(cfg) => Some(NetStack::new(cfg)?),
         None => None,
     };
@@ -318,7 +338,7 @@ pub fn spawn(
             }
         }
         // This branch never returns; every failure exits the process.
-        let err = child_main(gofer_sock, net_fd, handoff, &plan, argv, envp);
+        let err = child_main(gofer_sock, net_fd, handoff, &plan, &prepared.argv, &prepared.envp);
         // child_main returns only on failure.
         let msg = format!("avisor-child: {err}\n");
         // SAFETY: msg is valid for its length; stderr is inherited.
@@ -342,10 +362,24 @@ pub fn spawn(
         }
         let pidfd = pidfd as RawFd;
 
-        // Bounded spin: the child needs milliseconds to load + install.
+        // Bounded spin: the child needs milliseconds to load + install. A
+        // child that died mid-setup (its message is already on stderr)
+        // fails the start immediately instead of after the full timeout —
+        // kiri-init's "a failed start is not a 127 run" rule.
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: the page is shared with the child and mapped for us.
         while unsafe { (*handoff).ready.load(Ordering::Acquire) } == 0 {
+            let mut status = 0;
+            // SAFETY: WNOHANG probe on our own child.
+            if unsafe { libc::waitpid(child, &mut status, libc::WNOHANG) } == child {
+                unsafe {
+                    libc::close(pidfd);
+                }
+                return Err(io::Error::other(format!(
+                    "sandbox exited during setup ({:?})",
+                    ExitStatus::from_raw(status)
+                )));
+            }
             if Instant::now() > deadline {
                 unsafe {
                     libc::close(pidfd);
@@ -393,8 +427,11 @@ pub fn spawn(
     //    The init task wraps the process state; later tasks arrive via the
     //    fork-snapshot protocol (see crate::task).
     let notify = unsafe { NotifyFd::from_raw(notify_raw) };
-    let fs = FdTable::new(&[child_notify_num]);
-    let proc_ = Process::from_plan(&plan, fs, program.to_string(), argv.to_vec());
+    let mut fs = FdTable::new(&[child_notify_num]);
+    // Stage 16: the container's initial working directory (validated or
+    // created by ensure_workdir before the fork).
+    fs.set_cwd(prepared.cwd.clone());
+    let proc_ = Process::from_plan(&plan, fs, program.to_string(), prepared.argv.clone());
     let init_task = Arc::new(Task {
         real_tid: child,
         real_tgid: child,
@@ -410,9 +447,48 @@ pub fn spawn(
     Ok(Sandbox {
         child_pid: child,
         notify,
-        kernel: Arc::new(Kernel::new(init_task, client, netstack)),
+        kernel: Arc::new(Kernel::new(init_task, client, netstack, &prepared)),
         gofer_pid,
     })
+}
+
+/// Ensure the container's initial working directory exists (Stage 16):
+/// stat it through the Gofer; when missing and the root is writable, create
+/// it component by component (mkdir -p semantics, tolerating EEXIST from a
+/// racing creator). On a read-only root a missing workdir is a start
+/// failure, like runc.
+fn ensure_workdir(client: &mut P9Client, cwd: &str, read_only: bool) -> io::Result<()> {
+    if cwd.is_empty() {
+        return Ok(()); // the root itself
+    }
+    let is_dir = |stat: &[u8]| {
+        stat.get(24..28)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
+            .unwrap_or(false)
+    };
+    match client.getattr_path(cwd, false) {
+        Ok(stat) if is_dir(&stat) => return Ok(()),
+        Ok(_) => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a directory"));
+        }
+        Err(_) => {}
+    }
+    if read_only {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    // mkdir -p: create each ancestor in turn; EEXIST is fine (a component
+    // may exist as we descend).
+    let mut cur = String::new();
+    for comp in cwd.split('/') {
+        cur = if cur.is_empty() { comp.to_string() } else { format!("{cur}/{comp}") };
+        match client.mkdir(&cur, 0o755) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    trace!("workdir /{cwd} created");
+    Ok(())
 }
 
 /// The child's launch sequence; returns an error string only on failure
@@ -425,16 +501,27 @@ fn child_main(
     argv: &[String],
     envp: &[String],
 ) -> String {
-    // Close fds the sandbox must never hold, while close(2) is still native:
-    // the Sentry's 9P socket (it could talk to the Gofer directly) and the
-    // netstack's AF_PACKET fd (it could inject frames, bypassing the stack).
-    // SAFETY: valid fds inherited across fork.
-    unsafe {
-        libc::close(gofer_sock);
-        if let Some(fd) = net_fd {
-            libc::close(fd);
+    // Close every fd above stdio while close(2) is still native — kiri-init's
+    // first child step. The sandbox must never hold the Sentry's 9P socket
+    // (it could talk to the Gofer directly) or the netstack's AF_PACKET fd
+    // (it could inject frames, bypassing the stack); close_range makes the
+    // hygiene total instead of enumerating today's known fds. The notify fd
+    // does not exist yet, and the staging/handoff regions are mappings, not
+    // fds, so nothing the child needs survives here.
+    // SAFETY: closing fds 3.. only drops inherited descriptors.
+    let closed = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
+    if closed != 0 {
+        // Kernels before 5.9 lack close_range: fall back to closing the two
+        // fds we know about.
+        // SAFETY: valid fds inherited across fork.
+        unsafe {
+            libc::close(gofer_sock);
+            if let Some(fd) = net_fd {
+                libc::close(fd);
+            }
         }
     }
+    let _ = (gofer_sock, net_fd); // consumed by close_range on modern kernels
 
     // Load the program: segments, arenas, initial stack. Pre-filter, so
     // ordinary syscalls still work.

@@ -87,6 +87,11 @@ pub const SYS_GETSOCKOPT: i32 = 55;
 pub const SYS_EXIT: i32 = 60;
 /// `uname(struct utsname *)`
 pub const SYS_UNAME: i32 = 63;
+/// `sethostname(name, len)` / `setdomainname(name, len)` — virtualized by
+/// the Sentry against the container's identity (Stage 16), never passed to
+/// the host (a real one would need CAP_SYS_ADMIN over the host's UTS ns).
+pub const SYS_SETHOSTNAME: i32 = 170;
+pub const SYS_SETDOMAINNAME: i32 = 171;
 /// `getuid()` / `getgid()` / `geteuid()` / `getegid()` / `getppid()`
 pub const SYS_GETUID: i32 = 102;
 pub const SYS_GETGID: i32 = 104;
