@@ -65,6 +65,10 @@ pub const MMAP_ARENA_LEN: u64 = 4 * 1024 * 1024 * 1024;
 /// every sandbox process sees the SAME physical pages at the same address —
 /// the coherence domain for `MAP_SHARED` mappings and the page cache.
 pub const SHARED_ARENA_BASE: u64 = 0x2100_0000_0000;
+/// Where the vDSO image maps (Stage 18): a fixed hole between the shared
+/// arena and the exec staging region, stable across exec so glibc's cached
+/// `AT_SYSINFO_EHDR` stays valid.
+pub const VDSO_BASE: u64 = 0x2200_0000_0000;
 /// Size of the shared arena.
 pub const SHARED_ARENA_LEN: u64 = 256 * 1024 * 1024;
 /// Size of the brk arena placed right after the program image.
@@ -123,6 +127,9 @@ pub struct LoadPlan {
     pub brk: BrkTracker,
     /// The mmap arena the child must pre-map.
     pub mmap_arena: Range,
+    /// Where the vDSO's ELF header lives (Stage 18), published to the guest
+    /// as `AT_SYSINFO_EHDR`. `None` when the build has no vDSO blob.
+    pub vdso_base: Option<u64>,
 }
 
 /// Compute the layout for `image`. Pure: no I/O, no unsafe — unit-testable.
@@ -130,7 +137,49 @@ pub struct LoadPlan {
 /// # Errors
 /// `EINVAL` if the image has no PT_LOAD segments or overlaps the arenas.
 pub fn plan(image: &ElfImage) -> io::Result<LoadPlan> {
-    plan_at(image, DYN_LOAD_BASE)
+    let mut plan = plan_at(image, DYN_LOAD_BASE)?;
+    attach_vdso(&mut plan);
+    Ok(plan)
+}
+
+/// Map the Stage 18 vDSO into the plan: its segments join the image spans
+/// (so `load` and the exec trampoline map it with no special casing), the
+/// writable segment's vvar template is patched with a fresh TSC
+/// calibration, and `AT_SYSINFO_EHDR` will point at [`VDSO_BASE`]. A blob
+/// that is absent, unparsable, or missing its vvar magic simply leaves
+/// `vdso_base` unset — clock reads then keep trapping, the pre-vDSO
+/// behavior.
+fn attach_vdso(plan: &mut LoadPlan) {
+    let Some(image) = crate::vdso::image() else { return };
+    let Some(hz) = crate::vdso::tsc_hz() else { return };
+    let Ok(vdso) = plan_at(image, VDSO_BASE) else { return };
+    // The vDSO must not collide with the program image (it is checked
+    // against the arenas inside plan_at already).
+    if plan.image_spans.iter().any(|s| s.overlaps(&vdso.span)) {
+        crate::trace!("vDSO span overlaps the program image; disabled for this plan");
+        return;
+    }
+    let mut segments = vdso.segments;
+    // Patch the vvar template in the writable segment's file bytes.
+    let Some(data_seg) = segments
+        .iter_mut()
+        .find(|s| s.prot & libc::PROT_WRITE != 0)
+    else {
+        return;
+    };
+    if !crate::vdso::patch_vvar(&mut data_seg.data, hz) {
+        crate::trace!("vDSO blob has no vvar magic; disabled for this plan");
+        return;
+    }
+    // AT_SYSINFO_EHDR must be the address of the ELF header, which lives
+    // at the start of the first PT_LOAD's file image — not the bias: the
+    // blob links its first segment at a nonzero vaddr (see build.rs).
+    let Some(ehdr_addr) = segments.iter().map(|s| s.vaddr).min() else {
+        return;
+    };
+    plan.segments.extend(segments);
+    plan.image_spans.push(vdso.span);
+    plan.vdso_base = Some(ehdr_addr);
 }
 
 /// Compute a load plan using `dyn_base` as the bias for an `ET_DYN` image.
@@ -220,6 +269,7 @@ fn plan_at(image: &ElfImage, dyn_base: u64) -> io::Result<LoadPlan> {
         phnum: image.phdrs.len() as u64,
         brk,
         mmap_arena,
+        vdso_base: None,
     })
 }
 
@@ -484,6 +534,10 @@ pub fn build_stack_image(plan: &LoadPlan, argv: &[String], envp: &[String]) -> i
     ];
     if let Some(phdr) = plan.phdr_vaddr {
         auxv.push((AT_PHDR, phdr, false));
+    }
+    if let Some(base) = plan.vdso_base {
+        // Stage 18: glibc resolves __vdso_clock_gettime & co. from here.
+        auxv.push((avisor_abi::AT_SYSINFO_EHDR, base, false));
     }
     auxv.push((AT_NULL, 0, false));
 

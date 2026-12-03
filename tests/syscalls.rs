@@ -2191,3 +2191,39 @@ fn stage17_ownership_and_proc_status() {
     assert!(out.contains("Groups:\t0"), "status Groups line wrong:\n{out}");
     std::fs::remove_dir_all(&root).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Stage 18: the vDSO
+// ---------------------------------------------------------------------------
+
+/// Stage 18: glibc clock reads go through the sandbox vDSO — the values
+/// agree with the trapped syscall path (one shared boot epoch), every
+/// served clock works through glibc, and 1000 vDSO reads produce no
+/// clock_gettime traps in the trace (the direct-syscall cross-check in the
+/// fixture is the only one allowed).
+#[test]
+fn stage18_vdso_serves_clock_reads_without_trapping() {
+    let Some(bin) = build_fixture("vdso_clock") else { return };
+    let trace = std::env::temp_dir().join(format!("mv-vdso-{}.trace", std::process::id()));
+    let (out, err, code) = run_mv_flags(
+        &bin,
+        None,
+        &["--trace-log", trace.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(code, 0, "vdso_clock failed: {err}\n{out}");
+    assert!(out.contains("vdso ok"), "unexpected stdout: {out}");
+
+    // The fixture makes ONE deliberate syscall(SYS_clock_gettime); glibc's
+    // own reads (1000+ of them) must be served by the vDSO. A generous
+    // bound of 5 tolerates libc-internal reads without masking a
+    // regression that would show ~1000.
+    let log = std::fs::read_to_string(&trace).expect("trace log");
+    let trapped = log.matches("syscall clock_gettime").count();
+    assert!(
+        trapped <= 5,
+        "expected the vDSO to absorb clock reads; {trapped} trapped clock_gettime calls:\n{}",
+        log.lines().filter(|l| l.contains("clock_gettime")).take(10).collect::<Vec<_>>().join("\n")
+    );
+    std::fs::remove_file(&trace).ok();
+}

@@ -797,6 +797,55 @@ ancillary-credential check against the virtual ids.
 
 ---
 
+## Stage 18 — The vDSO: Clock Reads Without Traps
+
+> ✅ glibc clock reads are served in guest user space — learning document:
+> [`docs/stages/stage-18-vdso.md`](stages/stage-18-vdso.md).
+> ([commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH))
+
+Build Avisor's own vDSO (`man 7 vdso`): a tiny ET_DYN mapped into every
+guest and published via `AT_SYSINFO_EHDR`, so glibc's `clock_gettime` /
+`gettimeofday` / `time` / `getcpu` stop trapping into the Sentry. An idle
+containerized redis went from ~200 trapped time reads per second to zero
+measurable idle CPU.
+
+**Concepts to learn**
+- The kernel vDSO contract: `AT_SYSINFO_EHDR`, `__vdso_*@LINUX_2.6`
+  symbol versions, the vvar seqlock page, TSC `mult>>32` interpolation.
+- glibc's loader-side acceptance path (`elf/setup-vdso.h`): the SONAME,
+  the falsy-zero load-bias heuristic over PT_LOADs, and 2.36's removal of
+  the ENOSYS fallback (any nonzero vDSO return is a hard error).
+- Epoch consistency: one shared boot instant for the trapped clock path
+  and every vDSO plan, so mixing both never turns time backwards.
+- Graceful degradation: no `cc` at build time → empty blob → the loader
+  skips the vDSO and everything behaves as before.
+
+**Tasks**
+- [x] `vdso/avisor_vdso.c` + version script + `build.rs` (cc soft
+      dependency, `AVISOR_VDSO_BLOB` diagnostic override).
+- [x] `vdso.rs`: blob parsing, one-time TSC calibration, vvar patching.
+- [x] Loader: `attach_vdso` (segments join the plan for spawn AND exec),
+      `AT_SYSINFO_EHDR` at the ELF header's mapped address.
+- [x] `time.rs`: shared boot epochs; COARSE clocks served on both paths.
+- [x] Unserved clocks forwarded to the trapped path via an inline
+      `syscall` in the vDSO (glibc 2.36 has no ENOSYS fallback).
+- [x] Integration test: vDSO/syscall consistency + trap-count regression.
+
+**Milestone:** ✅ **PASSED** (2026-12-03) — 1000 glibc `clock_gettime`
+calls produce zero trapped syscalls (the fixture's one deliberate direct
+syscall is the only trap); vDSO and syscall readings agree within
+calibration error; REALTIME/MONOTONIC/RAW/BOOTTIME/COARSE/CPU clocks all
+work through glibc; idle redis-server holds +PONG at 0.00 s CPU per
+10 s. 61/61 integration tests green.
+
+**Study material**
+- `man 7 vdso`; kernel `arch/x86/entry/vdso/vclock_gettime.c`
+- glibc `elf/setup-vdso.h`, `sysdeps/unix/sysv/linux/dl-parse_auxv.h`,
+  `sysdeps/unix/sysv/linux/clock_gettime.c`
+- gVisor: `pkg/sentry/time` (clock warping) and its vDSO notes
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

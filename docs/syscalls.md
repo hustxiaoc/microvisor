@@ -14,6 +14,13 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 18 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `clock_gettime` | 228 | ✅ | Now usually served by the **vDSO** (no trap): REALTIME/MONOTONIC/RAW/BOOTTIME + COARSE interpolate from a TSC-calibrated vvar page; CPU/alarm clocks forward to the trapped path from inside the vDSO. COARSE variants newly served (full resolution, documented). Trapped semantics unchanged, epochs shared with the vDSO. |
+| `gettimeofday`, `time`, `getcpu` | 96, 201, 309 | ✅ | Served by the vDSO when glibc uses it; trapped path unchanged. |
+
 ## Stage 17 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |

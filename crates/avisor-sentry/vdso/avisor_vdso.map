@@ -1,0 +1,12 @@
+# Symbol versions for Avisor's vDSO (Stage 18). glibc looks the functions
+# up as __vdso_*@LINUX_2.6 (the version the kernel's vDSO uses); an
+# unversioned export is silently ignored and glibc falls back to syscalls.
+LINUX_2.6 {
+    global:
+        __vdso_clock_gettime;
+        __vdso_gettimeofday;
+        __vdso_time;
+        __vdso_getcpu;
+    local:
+        *;
+};

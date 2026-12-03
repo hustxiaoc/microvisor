@@ -50,6 +50,7 @@ pub mod supervisor;
 pub mod task;
 pub mod time;
 pub mod tmpfs;
+pub mod vdso;
 pub mod vfs;
 
 /// Trace logging. Enabled when `RUST_LOG` contains `trace` or `debug`

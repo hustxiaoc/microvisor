@@ -55,6 +55,11 @@ const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
 const CLOCK_MONOTONIC_RAW: i32 = 4;
 /// Rebased like MONOTONIC; suspend time is not accounted (toy scope).
 const CLOCK_BOOTTIME: i32 = 7;
+/// Coarse (jiffies-resolution) variants. We serve them at full resolution —
+/// a documented divergence: the kernel trades accuracy for speed, and both
+/// our vDSO and the trapped path are already cheap.
+const CLOCK_REALTIME_COARSE: i32 = 5;
+const CLOCK_MONOTONIC_COARSE: i32 = 6;
 /// `CLOCK_REALTIME_ALARM`/`CLOCK_BOOTTIME_ALARM` need `CAP_WAKE_ALARM` on
 /// Linux; the sandbox never holds it, so we answer `EPERM` like the kernel.
 const CLOCK_REALTIME_ALARM: i32 = 8;
@@ -119,6 +124,55 @@ fn host_or_zero(clk: libc::clockid_t) -> Timespec {
     host_clock(clk).unwrap_or_default()
 }
 
+/// Nanoseconds on the host MONOTONIC clock, if the host answers.
+pub fn host_monotonic_ns() -> Option<u64> {
+    host_clock(libc::CLOCK_MONOTONIC).map(|t| t.total_ns() as u64)
+}
+
+/// Nanoseconds on an arbitrary host clock, if the host answers.
+pub fn host_clock_ns(clk: libc::clockid_t) -> Option<u64> {
+    host_clock(clk).map(|t| t.total_ns() as u64)
+}
+
+/// Nanoseconds on the host REALTIME (wall) clock, if the host answers.
+pub fn host_realtime_ns() -> Option<u64> {
+    host_clock(libc::CLOCK_REALTIME).map(|t| t.total_ns() as u64)
+}
+
+/// The sandbox-wide boot instant on the host MONOTONIC clock (Stage 18):
+/// one `OnceLock` shared by the trapped clock path AND every vDSO image
+/// (the spawn plan and each exec plan calibrate against it), so a program
+/// mixing vDSO and syscall clock reads can never see time go backwards.
+pub fn boot_monotonic() -> i128 {
+    static BOOT: std::sync::OnceLock<i128> = std::sync::OnceLock::new();
+    *BOOT.get_or_init(|| {
+        host_clock(libc::CLOCK_MONOTONIC)
+            .expect("CLOCK_MONOTONIC")
+            .total_ns()
+    })
+}
+
+/// The boot instant on CLOCK_MONOTONIC_RAW (its own NTP-free domain; see
+/// [`Clocks::raw_epoch`]). Shared with the vDSO like [`boot_monotonic`].
+pub fn boot_monotonic_raw() -> i128 {
+    static BOOT: std::sync::OnceLock<i128> = std::sync::OnceLock::new();
+    *BOOT.get_or_init(|| {
+        host_clock(libc::CLOCK_MONOTONIC_RAW)
+            .expect("CLOCK_MONOTONIC_RAW")
+            .total_ns()
+    })
+}
+
+/// The boot instant on CLOCK_BOOTTIME. Shared with the vDSO.
+pub fn boot_boottime() -> i128 {
+    static BOOT: std::sync::OnceLock<i128> = std::sync::OnceLock::new();
+    *BOOT.get_or_init(|| {
+        host_clock(libc::CLOCK_BOOTTIME)
+            .expect("CLOCK_BOOTTIME")
+            .total_ns()
+    })
+}
+
 /// The sandbox's clock epoch: one snapshot of the host clocks at spawn,
 /// against which virtual clocks are rebased. Only the uptime-family clocks
 /// need an epoch; CLOCK_REALTIME passes the wall clock through untouched,
@@ -127,6 +181,7 @@ fn host_or_zero(clk: libc::clockid_t) -> Timespec {
 pub struct Clocks {
     /// Host CLOCK_MONOTONIC when the sandbox spawned; guest MONOTONIC is
     /// host-monotonic minus this, so the guest sees its own uptime.
+    /// Stage 18: the shared [`boot_monotonic`] instant, so the vDSO agrees.
     mono_epoch: i128,
     /// Host CLOCK_MONOTONIC_RAW when the sandbox spawned. RAW must have its
     /// own epoch because Linux does not apply MONOTONIC's NTP adjustments to
@@ -141,15 +196,9 @@ impl Clocks {
     /// CLOCK_BOOTTIME (2.6.39+; our floor is 5.9, so this cannot happen).
     pub fn snapshot() -> Self {
         Self {
-            mono_epoch: host_clock(libc::CLOCK_MONOTONIC)
-                .expect("CLOCK_MONOTONIC")
-                .total_ns(),
-            raw_epoch: host_clock(libc::CLOCK_MONOTONIC_RAW)
-                .expect("CLOCK_MONOTONIC_RAW")
-                .total_ns(),
-            boot_epoch: host_clock(libc::CLOCK_BOOTTIME)
-                .expect("CLOCK_BOOTTIME")
-                .total_ns(),
+            mono_epoch: boot_monotonic(),
+            raw_epoch: boot_monotonic_raw(),
+            boot_epoch: boot_boottime(),
         }
     }
 
@@ -167,6 +216,8 @@ impl Clocks {
                 | CLOCK_PROCESS_CPUTIME_ID
                 | CLOCK_THREAD_CPUTIME_ID
                 | CLOCK_MONOTONIC_RAW
+                | CLOCK_REALTIME_COARSE
+                | CLOCK_MONOTONIC_COARSE
                 | CLOCK_BOOTTIME
         )
     }
@@ -182,8 +233,8 @@ impl Clocks {
     /// `EINVAL` for unknown ids, `EPERM` for the alarm clocks.
     pub fn read(&self, clk: i32, tgid: i32, tid: i32) -> Result<Timespec, i32> {
         match clk {
-            CLOCK_REALTIME => Ok(host_or_zero(libc::CLOCK_REALTIME)),
-            CLOCK_MONOTONIC => Ok(Timespec::from_total_ns(self.uptime_ns())),
+            CLOCK_REALTIME | CLOCK_REALTIME_COARSE => Ok(host_or_zero(libc::CLOCK_REALTIME)),
+            CLOCK_MONOTONIC | CLOCK_MONOTONIC_COARSE => Ok(Timespec::from_total_ns(self.uptime_ns())),
             CLOCK_MONOTONIC_RAW => Ok(Timespec::from_total_ns(
                 host_or_zero(libc::CLOCK_MONOTONIC_RAW).total_ns() - self.raw_epoch,
             )),
