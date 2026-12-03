@@ -10,14 +10,16 @@
 #include <fcntl.h>
 #include <pwd.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/fsuid.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "print-uid") == 0) {
-        printf("uid=%d gid=%d\n", getuid(), getgid());
+        printf("uid=%d gid=%d home=%s\n", getuid(), getgid(), getenv("HOME") ?: "<unset>");
         return 0;
     }
 
@@ -33,6 +35,9 @@ int main(int argc, char **argv) {
     //    lookup bash's \u prompt makes ("I have no name!" when it fails).
     struct passwd *pw = getpwuid(getuid());
     if (!pw || strcmp(pw->pw_name, "root") != 0) return 4;
+    // HOME is derived from the container's passwd entry (root:/root), not
+    // inherited from the host — `cd ~` must work inside the container.
+    if (!getenv("HOME") || strcmp(getenv("HOME"), "/root") != 0) return 16;
 
     // 3. Ownership translation: a file the (real, unprivileged) host user
     //    owns appears as 0:0 in the guest.

@@ -2155,7 +2155,8 @@ fn stage17_virtual_root_credentials() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// Stage 17: `--user UID:GID` overrides the initial virtual identity.
+/// Stage 17: `--user UID:GID` overrides the initial virtual identity; a uid
+/// with no passwd entry gets HOME=/ (Docker's fallback).
 #[test]
 fn stage17_user_flag_sets_initial_credentials() {
     let Some(bin) = build_fixture("creds") else { return };
@@ -2163,7 +2164,13 @@ fn stage17_user_flag_sets_initial_credentials() {
     let bin = stage_in_root(&root, &bin);
     let (out, err, code) = run_mv_flags(&bin, Some(&root), &["--user", "1234:5678"], &["print-uid"]);
     assert_eq!(code, 0, "print-uid failed: {err}");
-    assert!(out.contains("uid=1234 gid=5678"), "unexpected stdout: {out}");
+    assert!(out.contains("uid=1234 gid=5678 home=/"), "unexpected stdout: {out}");
+
+    // An explicit --env HOME=... wins over the derived value.
+    let (out, err, code) =
+        run_mv_flags(&bin, Some(&root), &["--env", "HOME=/custom"], &["print-uid"]);
+    assert_eq!(code, 0, "print-uid failed: {err}");
+    assert!(out.contains("home=/custom"), "unexpected stdout: {out}");
     std::fs::remove_dir_all(&root).ok();
 }
 

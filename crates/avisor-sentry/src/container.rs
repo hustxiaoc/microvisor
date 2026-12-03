@@ -150,6 +150,11 @@ pub struct Prepared {
     pub read_only: bool,
     /// The initial virtual credentials (Stage 17).
     pub creds: crate::task::Creds,
+    /// Whether the user set HOME explicitly via `--env HOME=...`; when
+    /// false, `spawn` derives HOME from the container's /etc/passwd entry
+    /// for the virtual uid (Docker's rule) instead of leaking the
+    /// supervisor's host HOME into the container.
+    pub home_explicit: bool,
     /// Mounts to install into the VFS at kernel construction, in order.
     /// `masked` paths appear here as [`MountPlan::MaskDir`] placeholders —
     /// `spawn` reclassifies file masks to [`MountPlan::NullMask`] once the
@@ -271,6 +276,7 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         identity,
         read_only: spec.read_only,
         creds,
+        home_explicit: spec.env.iter().any(|kv| kv.starts_with("HOME=")),
         mounts,
         net: spec.net.clone(),
     })

@@ -52,6 +52,11 @@ it lets the *Gofer* `pivot_root` and gives the id mapping used above.
 - **`Creds` (`task.rs`)** — the r/e/s/fs uid+gid triples + groups; stored on
   `Process` (shared by threads, copied on fork), initialized from the spec.
 - **`--user UID[:GID]`** — the initial virtual identity; default `0:0`.
+- **HOME from the container's passwd.** Unless `--env HOME=...` is given,
+  `spawn` reads the rootfs `/etc/passwd` through the Gofer and sets `HOME`
+  to the virtual uid's home entry (fallback `/`, Docker's rule). Previously
+  the supervisor's host `HOME` leaked in with the inherited environment, so
+  `cd ~` failed on a host-only path even though `whoami` worked.
 - **The syscall family (`misc.rs`)** — `getuid`/`geteuid`/`getgid`/`getegid`
   (removed from the CONTINUE list), `getresuid`/`getresgid`, `setuid`,
   `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `setfsuid`,

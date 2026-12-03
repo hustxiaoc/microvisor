@@ -228,6 +228,17 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     }
     prepared.mounts = mounts;
 
+    // Stage 17: HOME comes from the container, not the host. Unless the
+    // user passed --env HOME=..., look the virtual uid up in the rootfs's
+    // /etc/passwd and use its home directory (Docker's rule; kiri-init's
+    // "HOME from passwd"). Without this the inherited host HOME leaks in
+    // and `cd ~` fails on a directory that only exists on the host.
+    if !prepared.home_explicit {
+        let home = container_home(&mut client, prepared.creds.ruid);
+        prepared.envp.retain(|e| !e.starts_with("HOME="));
+        prepared.envp.push(format!("HOME={home}"));
+    }
+
     let program = prepared.program.clone();
     const MAX_ELF: u64 = 256 * 1024 * 1024;
     let file_bytes = match client.read_whole_file(&program, MAX_ELF) {
@@ -489,6 +500,30 @@ fn ensure_workdir(client: &mut P9Client, cwd: &str, read_only: bool) -> io::Resu
     }
     trace!("workdir /{cwd} created");
     Ok(())
+}
+
+/// The home directory for the virtual uid, from the container's
+/// /etc/passwd (read through the Gofer — the Sentry never opens rootfs
+/// files itself). Fallback "/" like Docker when there is no entry or no
+/// passwd file (minimal rootfs).
+fn container_home(client: &mut P9Client, uid: u32) -> String {
+    let Ok(passwd) = client.read_whole_file("etc/passwd", 1024 * 1024) else {
+        return "/".into();
+    };
+    for line in String::from_utf8_lossy(&passwd).lines() {
+        // name:passwd:uid:gid:gecos:home:shell
+        let mut fields = line.split(':');
+        let (_name, _pw, f_uid) = (fields.next(), fields.next(), fields.next());
+        if f_uid.and_then(|u| u.parse::<u32>().ok()) == Some(uid) {
+            if let Some(home) = fields.nth(2)
+                && !home.is_empty()
+            {
+                return home.to_string();
+            }
+            break;
+        }
+    }
+    "/".into()
 }
 
 /// The child's launch sequence; returns an error string only on failure
