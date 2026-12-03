@@ -884,6 +884,47 @@ and TGID 1; `/proc`, positive signal targets, and process-group queries agree.
 
 ---
 
+## Stage 20 — Persistent Container Lifecycle and Exec
+
+> ✅ **COMPLETE** — learning notes:
+> [`docs/stages/stage-20-container-lifecycle.md`](stages/stage-20-container-lifecycle.md);
+> design:
+> [`docs/design/stage-20-container-lifecycle.md`](design/stage-20-container-lifecycle.md);
+> implementation:
+> [commit `46b6cc8`](https://github.com/provon/avisor/commit/46b6cc8).
+
+Keep `avisor run` as the direct foreground path while adding a persistent
+per-container shim that retains a Sentry and creates additional processes in
+its existing virtual kernel from another CLI session.
+
+**Concepts to learn**
+- Per-container shim and Sentry ownership boundaries.
+- Why a multithreaded process must not directly reuse a fork-heavy launcher.
+- Unix control protocols and descriptor passing with `SCM_RIGHTS`.
+- PTY allocation, terminal relay, resize propagation, and detach semantics.
+- The difference between another sandbox using one rootfs and another
+  process sharing one virtual kernel.
+
+**Tasks**
+- [x] Versioned per-container shim control protocol over Unix sockets.
+- [x] `create`, `list`, and `delete` lifecycle commands.
+- [x] Sentry-owned additional-process creation in the existing task table.
+- [x] `exec` with non-interactive stdio descriptor passing.
+- [x] `exec -t` with an independent PTY and terminal relay.
+- [x] Lifecycle, shared-state, PID, and interactive-session tests.
+
+**Milestone:** From a second terminal, `avisor exec -t NAME /bin/bash`
+starts a shell that observes the same virtual mounts, PID namespace,
+filesystem state, Unix sockets, and network stack as the running container;
+the original `avisor run` behavior and test suite remain unchanged.
+
+**Study material**
+- `man 7 unix`, `man 2 recvmsg`, `man 3 openpty`, `man 4 pts`
+- runc `libcontainer/container_linux.go`
+- gVisor `runsc/container` and `pkg/sentry/kernel`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.
