@@ -24,6 +24,10 @@ Legend:
 | `accept`, `accept4` | 43, 288 | ✅ | Blocking waits use a pending-reactor continuation; nonblocking listeners return immediate `EAGAIN`; accepted-fd flags and optional peer-address output are preserved. |
 | `connect` | 42 | ✅ | Blocking TCP handshakes use a pending-reactor continuation with signal interruption and a 20-second cap; nonblocking sockets return immediate `EINPROGRESS`. UDP connect remains local bookkeeping. |
 | socket `read`, `recvfrom`, `recvmsg` | 0, 45, 47 | 🟡 | Blocking TCP/UDP receives use a pending-reactor continuation; TCP EOF, UDP source addresses, copied `recvmsg` iovecs, `O_NONBLOCK`, and `MSG_DONTWAIT` are preserved; ancillary data remains unsupported. |
+| socket `write`, `sendto`, `sendmsg` | 1, 44, 46 | 🟡 | Blocking TCP/UDP sends use a pending-reactor continuation with copied payloads; TCP partial writes, UDP datagram atomicity, `O_NONBLOCK`, and `MSG_DONTWAIT` are preserved; ancillary data and payload copies above 16 MiB remain unsupported. |
+| pipe `read`, `readv`, `write`, `writev` | 0, 19, 1, 20 | ✅ | Empty reads and full writes use pending-reactor continuations; copied `readv` output plans, copied `writev` payloads, `O_NONBLOCK`, EOF, `SIGPIPE`/`EPIPE`, partial large writes, and aggregate 4096-byte `PIPE_BUF` atomicity are preserved. |
+| eventfd/timerfd/signalfd `read`/`readv`, eventfd `write`/`writev` | 0, 19, 1, 20 | 🟡 | Supported blocking waits use typed reactor continuations; eventfd `readv` scatters an eight-byte record, while timerfd/signalfd require the complete record in iovec 0. Zero iovecs return 0; native nonempty eventfd `writev` returns `EINVAL`. `EFD_SEMAPHORE`, overflow-write wakeups, lazy timer expiration, one pending signal per signalfd read, copy-before-consume, `O_NONBLOCK`, and `EINTR` are preserved. |
+| `rt_sigsuspend` | 130 | 🟡 | Temporary-mask waits use a cleanup-safe pending-reactor continuation; signal wakeup returns `EINTR`, restores the old mask at delivery, and synthesizes SIGCHLD from host zombies. Signal masks remain process-wide rather than native per-thread state. |
 
 ## Stage 13 coverage (additions)
 
@@ -85,7 +89,7 @@ Legend:
 | `symlink`, `symlinkat`, `link`, `linkat` | 88, 266, 86, 265 | ✅ | Target stored verbatim; hard links confined; `AT_SYMLINK_FOLLOW` refused. |
 | `fsync`, `fdatasync`, `syncfs` | 74, 75, 306 | ✅ | Fid sync via `Tfsync`; `syncfs` is a global `sync(2)`. |
 | `statx` | 332 | 🟡 | `STATX_BASIC_STATS` only (no btime/attributes); `AT_EMPTY_PATH` works. |
-| `readv`, `pread64`, `pwrite64` | 19, 17, 18 | ✅ | Per-iovec reads with the kernel's short-read stop rule; positioned I/O is native to 9P. |
+| `readv`, `pread64`, `pwrite64` | 19, 17, 18 | ✅ | Per-iovec reads with the kernel's short-read stop rule; blocking pipe `readv` uses the Stage 14 reactor with copied iovec metadata; positioned I/O is native to 9P. |
 | `select`, `pselect6` | 23, 270 | 🟡 | Shares the pollfd readiness core; except-set never reported; sigmask ignored. |
 | `mremap` | 25 | 🟡 | Arena only: shrink in place, grow into adjacent free range, `MREMAP_MAYMOVE` relocates; no `MREMAP_FIXED`. |
 | `memfd_create` | 319 | 🟡 | Anonymous writable MemFile; no hugetlb, no seals. |
@@ -117,9 +121,9 @@ Legend:
 | `kill`, `tkill`, `tgkill` | 62, 200, 234 | 🟡 | Virtual dispositions for tracked tasks; caught signals delivered at notification boundaries. |
 | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending` | 13, 14, 127 | 🟡 | Native x86-64 wire layout, toy per-process signal state. |
 | `rt_sigreturn` | 15 | 🔁 | Kernel restores its own unmodified context. |
-| `rt_sigsuspend`, `sigaltstack` | 130, 131 | 🟡 | Suspend occupies a worker; alternate-stack metadata is stored but not used for delivery. |
-| `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; inherited host descriptors preserve access/status flags; virtual status flags are per slot; no actual advisory locks. |
-| `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, one pending signal per read; no complete timer clock/flag support. |
+| `rt_sigsuspend`, `sigaltstack` | 130, 131 | 🟡 | Suspend uses the Stage 14 reactor with old-mask restoration; alternate-stack metadata is stored but not used for delivery. |
+| `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; scalar and vectored blocking pipe I/O use the Stage 14 reactor with aggregate `PIPE_BUF` atomicity; inherited host descriptors preserve access/status flags; virtual status flags are per slot; no actual advisory locks. |
+| `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, and one pending signal per read; blocking eventfd reads/writes and timerfd/signalfd reads use the Stage 14 reactor; no complete timer clock/flag support. |
 | `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, inherited host descriptors preserve requested read/write readiness, `epoll_pwait` mask ignored. |
 | `chdir`, `fchdir`, `getcwd`, `umask`, `ioctl` | 80, 81, 79, 95, 16 | 🟡 | Virtual cwd and umask; narrow ioctl subset. |
 | `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat` | 257, 0, 5, 267 | 🟡 | Synthetic read-only files; see the [Stage 4 design notes](design/stage-4-boundaries.md). |
@@ -133,9 +137,9 @@ Legend:
 | `listen` | 50 | 🟡 | Backlog ignored: smoltcp queues one pending connection per listener. |
 | `connect` | 42 | ✅ | Blocking TCP handshakes use the Stage 14 reactor with a 20-second cap; nonblocking sockets return `EINPROGRESS` and complete via `poll` + `SO_ERROR`; UDP connect is local bookkeeping. |
 | `accept`, `accept4` | 43, 288 | ✅ | The established smoltcp socket moves to the new fd and a fresh listener atomically replaces it; blocking waits use the Stage 14 reactor, while nonblocking requests return `EAGAIN`. |
-| `sendto`, `send`, `write`-on-socket | 44 | ✅ | TCP partial sends; UDP auto-binds ephemeral; `EISCONN` on TCP+dest. |
+| `sendto`, `send`, `write`-on-socket | 44 | ✅ | Blocking buffer-full waits use the Stage 14 reactor with copied payloads; TCP partial sends; UDP atomic datagrams and ephemeral auto-bind; `EISCONN` on TCP+dest; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
 | `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | Blocking waits use the Stage 14 reactor; TCP EOF → 0; UDP reports source; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
-| `sendmsg` | 46 | 🟡 | Iovecs + address; ancillary data refused (`EOPNOTSUPP`). Fully virtualized since the handoff moved to `pidfd_getfd`. |
+| `sendmsg` | 46 | 🟡 | Blocking buffer-full waits use the Stage 14 reactor; copied iovecs + address; ancillary data refused (`EOPNOTSUPP`); payload copies above 16 MiB return `EINVAL`. |
 | `recvmsg` | 47 | 🟡 | Blocking waits use the Stage 14 reactor with copied iovecs; UDP source in `msg_name`, `msg_flags`=0; no ancillary data. |
 | `shutdown` | 48 | 🟡 | SHUT_WR/SHUT_RDWR send FIN; SHUT_RD is a local no-op. |
 | `getsockname`, `getpeername` | 51, 52 | ✅ | From smoltcp endpoints; `ENOTCONN` when unconnected. |
@@ -167,7 +171,7 @@ Legend:
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
 | `write` | 1 | ✅ | Identity stdio (fd == host fd) CONTINUEs — the kernel writes directly, preserving tty semantics; dup'd stdio is written by the supervisor to the stored host fd. |
-| `writev` | 20 | ✅ | Same fd rule; gathers the child's iovecs into one host `writev`. |
+| `writev` | 20 | ✅ | Pipe writes gather copied iovecs and use the Stage 14 reactor with aggregate `PIPE_BUF` atomicity; inherited host fds use one host write. |
 | `fstat` | 5 | ✅ | Supervisor `fstat`s its own fd (0–2) and copies the 144-byte `struct stat` into the child. Landed early because glibc stdio requires it. |
 | `newfstatat` | 262 | 🟡 | Only `AT_EMPTY_PATH` with an empty path (= `fstat`). Path resolution is Stage 2. |
 | `brk` | 12 | ✅ | Virtualized by the `BrkTracker` over the pre-mapped brk arena; follows the kernel contract (returns current break on failure, never errno). |
@@ -219,6 +223,6 @@ Legend:
   CLI's terminal; the supervisor restores it only on the clean exit path.
 - **The sandbox PRNG is not a CSPRNG** (Stage 5): xoshiro256** is fine for a
   learning sandbox and unacceptable for anything else.
-- **SIGCHLD wakeup latency** (Stage 5): the virtual sigsuspend discovers
-  child death by polling `/proc` every 5 ms, so `wait` can lag a child exit
+- **SIGCHLD wakeup latency** (Stage 5/14): virtual sigsuspend discovers
+  child death by polling `/proc` every 2 ms, so `wait` can lag a child exit
   by up to one interval.

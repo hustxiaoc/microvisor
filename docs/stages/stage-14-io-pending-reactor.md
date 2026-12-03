@@ -6,7 +6,13 @@ exhausting the maximum eight-worker syscall pool. An unrelated trapped
 `clock_gettime(2)` completes before the waits are made ready. The same
 invariant holds for sixteen concurrent blocking `accept(2)` or `connect(2)`
 calls and sixteen mixed socket `read(2)`, `recvfrom(2)`, and `recvmsg(2)`
-calls.
+calls or mixed socket `write(2)`, `send(2)`, and `sendmsg(2)` calls. Sixteen
+empty-pipe readers and sixteen full-pipe writers also coexist without
+occupying syscall workers across both scalar and vectored APIs. The same is
+true for a mixed set of eventfd reads, eventfd overflow writes, timerfd reads,
+and signalfd reads across their native-supported scalar and vectored layouts.
+Twelve simultaneous process-level `rt_sigsuspend(2)` calls also remain
+pending without occupying workers.
 
 ## Concepts Learned
 
@@ -24,7 +30,29 @@ scheduling into the reactor.
 immediate response. Once it registers a `PendingPoll`, `PendingEpollWait`,
 `PendingSelect`, `PendingAccept`, `PendingConnect`, or `PendingRecv`, the
 reactor exclusively owns the notification ID and sends exactly one final
-response.
+response. `PendingSend` follows the same ownership transfer.
+
+**Deferred output and deferred input need different snapshots.** Receive
+continuations retain validated output locations and write only at completion.
+Send continuations instead copy payload and destination metadata before
+suspension, so later guest mutations cannot change the in-flight syscall.
+
+**Pipe atomicity is part of readiness.** A pipe can have free space without
+being writable for a small atomic request. A `PIPE_BUF` write waits for its
+whole payload to fit, while a larger write may commit a prefix and retain that
+progress across later reactor snapshots. For `writev`, the aggregate iovec
+length determines which rule applies.
+
+**Copy before consume applies to counters and signals too.** Eventfd values,
+timerfd expirations, and signalfd pending bits remain available until their
+result has been copied to guest memory. A bad output pointer must not lose a
+counter value, timer expiration, or signal.
+
+**Temporary process state needs cancellation cleanup.** `rt_sigsuspend`
+installs its temporary mask before waiting. A continuation that disappears
+because registration failed, its task died, its notification became invalid,
+or the reactor shut down must restore the old mask even though no syscall
+answer will be sent.
 
 **Select fd sets are input and output.** The input bitmaps must be copied
 before suspension. Completion destructively replaces them with ready bits,
@@ -74,11 +102,53 @@ descriptors rather than the number of set memberships.
 - Added `recv_pending_reactor.c`, which blocks sixteen established TCP
   sockets across all three receive APIs, proves worker availability, then
   verifies every continuation resumes after the host sends one byte.
+- Added nonblocking TCP and UDP send snapshots. TCP completes after any
+  positive partial enqueue; UDP either enqueues the complete datagram or
+  remains pending.
+- Added `PendingSend` for socket-backed `write`, `sendto`, and `sendmsg`.
+  Payload and destination metadata are copied before suspension, and every
+  retry revalidates the fd, socket kind, and smoltcp handle.
+- Preserved immediate `EAGAIN` for `O_NONBLOCK` and `MSG_DONTWAIT`,
+  `EISCONN` for TCP with a destination, connected-UDP destination lookup,
+  signal interruption, and the supervisor's explicit 16 MiB copy limit.
+- Added `send_pending_reactor.c`, which fills sixteen TCP send paths, blocks
+  threads across all three send APIs, proves worker availability, and then
+  verifies every continuation resumes when the host drains the connections.
+- Added `PendingPipeRead` for virtual-pipe `read` and `readv`. It revalidates
+  the exact endpoint, retains a flat or copied-iovec output plan, preserves
+  empty-pipe blocking and nonblocking `EAGAIN`, and completes with data or
+  EOF without consuming bytes that were not copied to guest memory.
+- Added `PendingPipeWrite` for virtual-pipe `write` and `writev`. It copies
+  input before suspension, applies 4096-byte `PIPE_BUF` atomicity to aggregate
+  vectored length, retains partial progress for larger writes, and preserves
+  `SIGPIPE`/`EPIPE`.
+- Added `pipe_pending_reactor.c`, which blocks sixteen empty-pipe readers and
+  sixteen full-pipe writers, proves unrelated syscall progress, wakes every
+  operation across scalar and vectored APIs, and compares nonblocking, EOF,
+  `EPIPE`, and aggregate atomic-write behavior with native Linux.
+- Added `PendingPollableRead` for eventfd, timerfd, and signalfd reads. It
+  revalidates exact descriptor state and consumes counters, expirations, or
+  pending bits only after a successful guest-memory write.
+- Added `PendingEventFdWrite` for additions that would overflow the current
+  counter, preserving immediate `EAGAIN` for nonblocking descriptors.
+- Added `pollable_pending_reactor.c`, which parks four operations from each
+  pollable class, proves unrelated syscall progress, then releases eventfd
+  readers/writers, arms timerfds, and queues blocked signalfd signals. It
+  compares eventfd scatter-read behavior, timerfd/signalfd first-iovec record
+  rules, zero-iovec success, and nonempty eventfd `writev` refusal against
+  native Linux.
+- Added `PendingSignalSuspend`, which polls deliverable signals without a
+  worker and restores the old mask on delivery or every non-delivery removal
+  path.
+- Added `sigsuspend_pending_reactor.c`, which parks twelve child processes,
+  proves unrelated syscall progress, wakes each with SIGUSR1, and verifies
+  the old blocked mask was restored.
 
 ## End-to-End Flow
 
 1. A guest thread enters a poll-family readiness wait, blocking accept, or
-   blocking connect, or waits on an empty socket receive queue.
+   blocking connect, waits on an empty socket or pipe receive queue, or
+   encounters a full socket or pipe transmit buffer.
 2. A syscall worker validates the request and computes a zero-time readiness
    snapshot.
 3. If no fd is ready and the timeout is nonzero, the worker registers a typed
@@ -87,9 +157,11 @@ descriptors rather than the number of set memberships.
    two milliseconds.
 5. Pipe state changes make a watched read end ready; a completed inbound
    handshake makes a listener acceptable; or an outbound handshake becomes
-   established or fails; or socket data/EOF makes a receive complete.
-6. The reactor writes readiness output, or installs the accepted connection
-   and optional peer address, then sends the final seccomp response.
+   established or fails; socket data/EOF makes a receive complete; or peer
+   progress creates transmit-buffer capacity.
+6. The reactor writes readiness output, installs the accepted connection and
+   optional peer address, or enqueues copied send data, then sends the final
+   seccomp response.
 7. The kernel resumes the guest thread in the original syscall.
 
 ## Run and Verify
@@ -99,6 +171,10 @@ cargo test --test syscalls stage14_io_pending_reactor_prevents_worker_starvation
 cargo test --test syscalls stage14_accept_pending_reactor_prevents_worker_starvation -- --nocapture
 cargo test --test syscalls stage14_connect_pending_reactor_prevents_worker_starvation -- --nocapture
 cargo test --test syscalls stage14_recv_pending_reactor_prevents_worker_starvation -- --nocapture
+cargo test --test syscalls stage14_send_pending_reactor_prevents_worker_starvation -- --nocapture
+cargo test --test syscalls stage14_pipe_pending_reactor_prevents_worker_starvation -- --nocapture
+cargo test --test syscalls stage14_pollable_pending_reactor_prevents_worker_starvation -- --nocapture
+cargo test --test syscalls stage14_sigsuspend_pending_reactor_prevents_worker_starvation -- --nocapture
 cargo test --test syscalls stage4_pollables_and_proc -- --nocapture
 cargo test --test syscalls stage4_epoll_echo_concurrent_connections -- --nocapture
 cargo test --test syscalls http_get_through_tap_without_sudo -- --nocapture
@@ -130,17 +206,43 @@ cc -static -O2 -pthread -o /tmp/recv-pending-reactor \
   tests/programs/recv_pending_reactor.c
 strace -f -e trace=read,recvfrom,recvmsg,clock_gettime \
   /tmp/recv-pending-reactor 127.0.0.1 47100
+
+cc -static -O2 -pthread -o /tmp/send-pending-reactor \
+  tests/programs/send_pending_reactor.c
+strace -f -e trace=write,sendto,sendmsg,clock_gettime \
+  /tmp/send-pending-reactor 127.0.0.1 48100
+
+cc -static -O2 -pthread -o /tmp/pipe-pending-reactor \
+  tests/programs/pipe_pending_reactor.c
+strace -f -e trace=pipe2,read,write,fcntl,clock_gettime \
+  /tmp/pipe-pending-reactor
+
+cc -static -O2 -pthread -o /tmp/pollable-pending-reactor \
+  tests/programs/pollable_pending_reactor.c
+strace -f -e trace=eventfd2,timerfd_create,timerfd_settime,signalfd4,read,write,kill,clock_gettime \
+  /tmp/pollable-pending-reactor
+
+cc -static -O2 -o /tmp/sigsuspend-pending-reactor \
+  tests/programs/sigsuspend_pending_reactor.c
+strace -f -e trace=rt_sigsuspend,kill,clock_gettime \
+  /tmp/sigsuspend-pending-reactor
 ```
 
 ## Known Limitations and Divergences
 
 - Readiness is sampled every two milliseconds instead of being woken directly
   by descriptor wait queues.
-- Blocking pipe reads/writes, socket send, and `rt_sigsuspend` can still
-  occupy workers.
+- Signal masks remain process-wide in Microvisor's teaching model, while
+  native Linux maintains one mask per thread.
+- Pipe `writev` payloads above the supervisor's 16 MiB guest-memory copy cap
+  return `EINVAL`.
+- Send payloads above the supervisor's 16 MiB guest-memory copy cap return
+  `EINVAL`; Linux can accept larger TCP requests subject to `MAX_RW_COUNT`.
 - `epoll_pwait`, `ppoll`, and `pselect6` still ignore their temporary signal
   masks, as documented in the syscall matrix.
 - The pending list is scanned linearly; this stage targets worker
   availability, not high-cardinality event-loop performance.
 
-**History:** [Stage 14 implementation](https://github.com/hustxiaoc/microvisor/commit/1c1cb70).
+**History:** [initial reactor](https://github.com/hustxiaoc/microvisor/commit/1c1cb70),
+[readiness migration](https://github.com/hustxiaoc/microvisor/commit/e8175d0),
+and [socket wait migration](https://github.com/hustxiaoc/microvisor/commit/44b70ce).

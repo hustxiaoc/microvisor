@@ -290,6 +290,204 @@ impl Kernel {
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
+        if nr == SYS_READ
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::PipeRead { .. })
+            )
+        {
+            return match pollables::pipe_read(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READ
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::EventFd(_))
+                    | Some(FdEntry::TimerFd(_))
+                    | Some(FdEntry::SignalFd(_))
+            )
+        {
+            return match pollables::pollable_read(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_SENDTO {
+            return match self.sys_sendto(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_SENDMSG {
+            return match self.sys_sendmsg(std::sync::Arc::clone(&t), a[0], a[1], a[2]) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITE
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::Socket(_))
+            )
+        {
+            return match self.sys_sendto(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                0,
+                0,
+                0,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITE
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::PipeWrite { .. })
+            )
+        {
+            let data = match child_mem::read(t.mem_pid(), a[1], a[2]) {
+                Ok(data) => data,
+                Err(error) => {
+                    return DispatchResult::Immediate(signal::deliver_on_answer(
+                        &t,
+                        Response::ReturnErrno(errno_of(&error)),
+                    ));
+                }
+            };
+            return match pollables::pipe_write(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                data,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITE
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::EventFd(_))
+            )
+        {
+            let data = match child_mem::read(t.mem_pid(), a[1], a[2]) {
+                Ok(data) => data,
+                Err(error) => {
+                    return DispatchResult::Immediate(signal::deliver_on_answer(
+                        &t,
+                        Response::ReturnErrno(errno_of(&error)),
+                    ));
+                }
+            };
+            return match pollables::eventfd_write(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                &data,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::PipeRead { .. })
+            )
+        {
+            return match pollables::pipe_readv(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::EventFd(_))
+                    | Some(FdEntry::TimerFd(_))
+                    | Some(FdEntry::SignalFd(_))
+            )
+        {
+            return match pollables::pollable_readv(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITEV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::PipeWrite { .. })
+            )
+        {
+            return match pollables::pipe_writev(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITEV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::EventFd(_))
+            )
+        {
+            return match pollables::eventfd_writev(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_RT_SIGSUSPEND {
+            return match signal::sys_rt_sigsuspend(
+                self,
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
         let response = match nr {
             // -- Virtualized: I/O -------------------------------------------
             SYS_READ => self.sys_read(&t, a[0], a[1], a[2]),
@@ -402,8 +600,6 @@ impl Kernel {
             SYS_SOCKET => self.sys_socket(&t, a[0], a[1], a[2]),
             SYS_BIND => self.sys_bind(&t, a[0], a[1], a[2]),
             SYS_LISTEN => self.sys_listen(&t, a[0], a[1]),
-            SYS_SENDTO => self.sys_sendto(&t, a[0], a[1], a[2], a[3], a[4], a[5]),
-            SYS_SENDMSG => self.sys_sendmsg(&t, a[0], a[1], a[2]),
             SYS_SHUTDOWN => self.sys_shutdown(&t, a[0], a[1]),
             SYS_GETSOCKNAME => self.sys_getsockname(&t, a[0], a[1], a[2], false),
             SYS_GETPEERNAME => self.sys_getsockname(&t, a[0], a[1], a[2], true),
@@ -447,7 +643,9 @@ impl Kernel {
             SYS_RT_SIGPROCMASK => signal::sys_rt_sigprocmask(self, &t, a[0], a[1], a[2], a[3]),
             SYS_RT_SIGPENDING => signal::sys_rt_sigpending(self, &t, a[0], a[1]),
             SYS_SIGALTSTACK => signal::sys_sigaltstack(self, &t, a[0], a[1]),
-            SYS_RT_SIGSUSPEND => signal::sys_rt_sigsuspend(self, &t, a[0], a[1]),
+            SYS_RT_SIGSUSPEND => {
+                unreachable!("rt_sigsuspend dispatched before synchronous match")
+            }
 
             // -- Virtualized: the pollable fd family (Stage 4, pollables) ----
             SYS_PIPE => pollables::sys_pipe(self, &t, a[0], 0),
@@ -757,10 +955,9 @@ impl Kernel {
                 }
             }
             Some(FdEntry::Socket(_)) => {
-                // write(2) on a socket is send(2) without flags or address.
-                drop(fs);
-                drop(data); // re-read inside the sendto path
-                self.sys_sendto(t, fd as u64, buf, count, 0, 0, 0)
+                // Socket writes take the immediate-or-pending path before
+                // reaching this ordinary synchronous dispatcher.
+                unreachable!("socket write dispatched before sys_write")
             }
             Some(FdEntry::PipeWrite { .. })
             | Some(FdEntry::EventFd(_))

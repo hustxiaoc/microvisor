@@ -66,6 +66,19 @@ pub fn read_into(pid: libc::pid_t, remote_addr: u64, buf: &mut [u8]) -> io::Resu
 /// # Errors
 /// `EFAULT` on unmapped remote ranges (short write).
 pub fn write(pid: libc::pid_t, remote_addr: u64, data: &[u8]) -> io::Result<()> {
+    let n = write_partial(pid, remote_addr, data)?;
+    if n < data.len() {
+        return Err(io::Error::from_raw_os_error(libc::EFAULT));
+    }
+    Ok(())
+}
+
+/// Write as much of `data` as the mapped remote range accepts.
+///
+/// The returned byte count may be shorter than `data.len()`. This exposes
+/// `process_vm_writev(2)`'s partial-copy result for vectored syscalls, where
+/// Linux reports progress completed before a later iovec fault.
+pub fn write_partial(pid: libc::pid_t, remote_addr: u64, data: &[u8]) -> io::Result<usize> {
     let local = libc::iovec {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
@@ -79,10 +92,7 @@ pub fn write(pid: libc::pid_t, remote_addr: u64, data: &[u8]) -> io::Result<()> 
     if n < 0 {
         return Err(io::Error::last_os_error());
     }
-    if (n as usize) < data.len() {
-        return Err(io::Error::from_raw_os_error(libc::EFAULT));
-    }
-    Ok(())
+    Ok(n as usize)
 }
 
 /// Read a NUL-terminated C string from the child, up to `max` bytes.

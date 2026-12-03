@@ -560,7 +560,10 @@ impl Sandbox {
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(2, 8); // Stage 4: sigsuspend parks a worker; keep ≥ 2.
+            // Stage 14 parks implemented readiness and signal waits in the
+            // reactor. Keep two workers for ordinary concurrent dispatch and
+            // cap the learning-oriented pool so starvation tests stay strict.
+            .clamp(2, 8);
         let shutdown = Arc::new(AtomicBool::new(false));
         // Serializes poll+RECV across workers; see the module docs.
         let recv_lock = Arc::new(std::sync::Mutex::new(()));

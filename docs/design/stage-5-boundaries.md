@@ -122,7 +122,8 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   `rt_sigsuspend` loop polls `/proc/<tid>/task/<tid>/children` for a zombie
   and posts a virtual SIGCHLD, which is exactly the moment Linux delivers
   it (exit status ready). Covers every death cause without exit-path
-  bookkeeping; the poll interval (5 ms) bounds the wakeup latency.
+  bookkeeping; Stage 14's reactor poll interval (2 ms) bounds the wakeup
+  latency.
 - **`sigsuspend` restores the old mask at delivery time**, not at wake time
   (POSIX: the handler runs with the temporary mask). The restore rides the
   delivery path (`SignalState::suspend_restore`); a sigsuspend whose waker

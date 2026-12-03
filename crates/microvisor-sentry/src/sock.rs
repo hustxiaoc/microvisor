@@ -6,9 +6,9 @@
 //! non-blocking flags, `SO_ERROR`), while the stack below owns *protocol
 //! semantics* (handshakes, retransmission, buffers). Each handler therefore
 //! has two halves: validate/translate at the fd layer, then drive the
-//! netstack. Stage 14 moves blocking accept, connect, and receive waits into
-//! the pending-syscall reactor so TCP handshakes and empty receive queues no
-//! longer occupy syscall workers.
+//! netstack. Stage 14 moves blocking accept, connect, receive, and send waits
+//! into the pending-syscall reactor so TCP handshakes and socket buffer
+//! pressure no longer occupy syscall workers.
 //!
 //! Documented simplifications:
 //! - `listen(backlog)` ignores the backlog: smoltcp queues one pending
@@ -51,6 +51,13 @@ const ACCEPT4_ALLOWED_FLAGS: i32 = SOCK_NONBLOCK_C | SOCK_CLOEXEC_C;
 /// Default cap for one blocking connect (Linux would retry for ~2 minutes;
 /// a sandbox tool should fail faster).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum payload copied out of guest memory for one send operation.
+///
+/// This matches `child_mem::read`'s defensive allocation cap. Rejecting a
+/// larger request is preferable to silently sending a truncated payload,
+/// which would falsely report a valid TCP partial write and would violate
+/// UDP datagram atomicity.
+const MAX_SEND_COPY: u64 = 16 * 1024 * 1024;
 
 /// Deferred state for `select(2)` and `pselect6(2)`.
 ///
@@ -105,6 +112,63 @@ pub struct PendingRecv {
     handle: microvisor_netstack::SocketHandle,
     kind: SockKind,
     output: RecvOutput,
+}
+
+/// Deferred state for a blocking socket send operation.
+///
+/// Payload and destination metadata are copied before suspension because the
+/// guest may mutate its buffers while seccomp keeps only the calling thread
+/// blocked. Each retry revalidates the original fd and smoltcp handle.
+pub struct PendingSend {
+    task: std::sync::Arc<Task>,
+    fd: i32,
+    handle: microvisor_netstack::SocketHandle,
+    kind: SockKind,
+    data: Vec<u8>,
+    destination: Option<SockAddrIn>,
+}
+
+impl PendingSend {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check send-buffer space, fd invalidation, and signal interruption.
+    ///
+    /// Any positive TCP partial write or complete UDP datagram wins over a
+    /// simultaneously pending signal. If no bytes can be queued, a
+    /// deliverable signal returns `EINTR` without consuming payload.
+    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+        match kernel.send_snapshot(
+            &self.task,
+            self.fd,
+            self.handle,
+            self.kind,
+            &self.data,
+            self.destination,
+        ) {
+            SendSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            SendSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            SendSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Result of one nonblocking send-buffer enqueue attempt.
+enum SendSnapshot {
+    /// A partial/full send, error, or fd invalidation completed the syscall.
+    Complete(Response),
+    /// The validated socket remains live but currently has no send space.
+    Pending,
 }
 
 impl PendingRecv {
@@ -716,60 +780,31 @@ impl Kernel {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sys_sendto(
         &self,
-        t: &Task,
+        t: std::sync::Arc<Task>,
         fd: u64,
         buf: u64,
         len: u64,
         flags: u64,
         dest: u64,
         destlen: u64,
-    ) -> Response {
+    ) -> Result<Response, PendingSyscall> {
         let fd = fd as u32 as i32;
+        if len > MAX_SEND_COPY {
+            return Ok(Response::ReturnErrno(errno::EINVAL));
+        }
         let data = match child_mem::read(t.mem_pid(), buf, len) {
             Ok(d) => d,
-            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
         };
         let dest = if dest != 0 {
-            match self.read_sockaddr(t, dest, destlen) {
+            match self.read_sockaddr(&t, dest, destlen) {
                 Ok(sa) => Some(sa),
-                Err(e) => return Response::ReturnErrno(e),
+                Err(e) => return Ok(Response::ReturnErrno(e)),
             }
         } else {
             None
         };
-        let _ = flags; // MSG_* flags other than DONTWAIT are not modeled yet
-
-        let mut fs = t.proc_.files.lock().unwrap();
-        let entry = socket_entry!(fs, fd);
-        let (handle, kind, peer) = (entry.handle, entry.kind, entry.peer);
-        drop(fs);
-        match kind {
-            SockKind::Tcp => {
-                if dest.is_some() {
-                    return Response::ReturnErrno(errno::EISCONN);
-                }
-                let deadline = if entry_nonblocking(t, fd) {
-                    Some(Instant::now())
-                } else {
-                    None
-                };
-                with_net!(self, |ns: &mut NetStack| ns.tcp_send(handle, &data, deadline))
-                    .map_or_else(
-                        |e| Response::ReturnErrno(if e == libc::ETIMEDOUT { errno::EAGAIN } else { e }),
-                        |n| Response::ReturnValue(n as i64),
-                    )
-            }
-            SockKind::Udp => {
-                let Some(sa) = dest.or(peer) else {
-                    return Response::ReturnErrno(errno::ENOTCONN);
-                };
-                with_net!(self, |ns: &mut NetStack| ns.udp_send_to(handle, &data, sa.ip, sa.port))
-                    .map_or_else(
-                        Response::ReturnErrno,
-                        |n| Response::ReturnValue(n as i64),
-                    )
-            }
-        }
+        self.send_bytes(t, fd, data, flags as i32, dest)
     }
 
     /// `recvfrom(sockfd, buf, len, flags, src, srclen)` — `man 2 recvfrom`.
@@ -821,10 +856,16 @@ impl Kernel {
 
     /// `sendmsg(sockfd, msghdr, flags)` — `man 2 sendmsg`. Iovecs and the
     /// destination are supported; ancillary data is refused (`EOPNOTSUPP`).
-    pub(crate) fn sys_sendmsg(&self, t: &Task, fd: u64, msg: u64, flags: u64) -> Response {
+    pub(crate) fn sys_sendmsg(
+        &self,
+        t: std::sync::Arc<Task>,
+        fd: u64,
+        msg: u64,
+        flags: u64,
+    ) -> Result<Response, PendingSyscall> {
         let hdr = match child_mem::read(t.mem_pid(), msg, 56) {
             Ok(h) => h,
-            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
         };
         let name = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
         let namelen = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as u64;
@@ -833,28 +874,42 @@ impl Kernel {
         let controllen = u64::from_le_bytes(hdr[40..48].try_into().unwrap());
         if controllen > 0 {
             trace!("sendmsg with ancillary data -> EOPNOTSUPP");
-            return Response::ReturnErrno(errno::EOPNOTSUPP);
+            return Ok(Response::ReturnErrno(errno::EOPNOTSUPP));
         }
-        // Gather the iovecs into one buffer, then reuse the sendto path via
-        // a scratch write into... simplest: gather and call the socket send
-        // logic directly by re-dispatching with a temporary child buffer is
-        // overkill — we inline the gather and call sys_sendto's core by
-        // writing the data to a bounce buffer in the CHILD is NOT needed:
-        // we already have the bytes, so we re-implement the small dispatch.
+        if iovlen > 1024 {
+            return Ok(Response::ReturnErrno(errno::EINVAL));
+        }
         let mut data = Vec::new();
-        let raw = match child_mem::read(t.mem_pid(), iov, iovlen.min(1024) * 16) {
+        let raw = match child_mem::read(t.mem_pid(), iov, iovlen * 16) {
             Ok(d) => d,
-            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
         };
         for c in raw.chunks_exact(16) {
             let base = u64::from_le_bytes(c[0..8].try_into().unwrap());
             let l = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let Ok(length) = usize::try_from(l) else {
+                return Ok(Response::ReturnErrno(errno::EINVAL));
+            };
+            let Some(total_length) = data.len().checked_add(length) else {
+                return Ok(Response::ReturnErrno(errno::EINVAL));
+            };
+            if total_length > MAX_SEND_COPY as usize {
+                return Ok(Response::ReturnErrno(errno::EINVAL));
+            }
             match child_mem::read(t.mem_pid(), base, l) {
                 Ok(d) => data.extend_from_slice(&d),
-                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+                Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
             }
         }
-        self.send_bytes(t, fd as u32 as i32, data, flags as i32, name, namelen)
+        let destination = if name != 0 {
+            match self.read_sockaddr(&t, name, namelen) {
+                Ok(address) => Some(address),
+                Err(error) => return Ok(Response::ReturnErrno(error)),
+            }
+        } else {
+            None
+        };
+        self.send_bytes(t, fd as u32 as i32, data, flags as i32, destination)
     }
 
     /// `recvmsg(sockfd, msghdr, flags)` — `man 2 recvmsg`. Iovecs are filled
@@ -990,43 +1045,99 @@ impl Kernel {
         RecvSnapshot::Complete(complete_recv_output(t, output, &data, source))
     }
 
-    /// Shared tail of sendmsg: destination + gathered bytes.
-    fn send_bytes(&self, t: &Task, fd: i32, data: Vec<u8>, flags: i32, name: u64, namelen: u64) -> Response {
-        let dest = if name != 0 {
-            match self.read_sockaddr(t, name, namelen) {
-                Ok(sa) => Some(sa),
-                Err(e) => return Response::ReturnErrno(e),
+    /// Shared immediate-or-pending send path for write/sendto/sendmsg.
+    fn send_bytes(
+        &self,
+        t: std::sync::Arc<Task>,
+        fd: i32,
+        data: Vec<u8>,
+        flags: i32,
+        destination: Option<SockAddrIn>,
+    ) -> Result<Response, PendingSyscall> {
+        let (handle, kind, peer, nonblocking) = {
+            let fs = t.proc_.files.lock().unwrap();
+            match fs.get(fd) {
+                Some(FdEntry::Socket(entry)) => {
+                    (entry.handle, entry.kind, entry.peer, entry.nonblocking)
+                }
+                Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+                None => return Ok(Response::ReturnErrno(errno::EBADF)),
             }
-        } else {
-            None
         };
-        let mut fs = t.proc_.files.lock().unwrap();
-        let entry = socket_entry!(fs, fd);
-        let (handle, kind, peer) = (entry.handle, entry.kind, entry.peer);
-        drop(fs);
-        match kind {
-            SockKind::Tcp => {
-                let deadline = if flags & MSG_DONTWAIT != 0 || entry_nonblocking(t, fd) {
-                    Some(Instant::now())
-                } else {
-                    None
-                };
-                with_net!(self, |ns: &mut NetStack| ns.tcp_send(handle, &data, deadline))
-                    .map_or_else(
-                        |e| Response::ReturnErrno(if e == libc::ETIMEDOUT { errno::EAGAIN } else { e }),
-                        |n| Response::ReturnValue(n as i64),
-                    )
+        let destination = match kind {
+            SockKind::Tcp if destination.is_some() => {
+                return Ok(Response::ReturnErrno(errno::EISCONN));
             }
+            SockKind::Tcp => None,
+            SockKind::Udp => match destination.or(peer) {
+                Some(address) => Some(address),
+                None => return Ok(Response::ReturnErrno(errno::ENOTCONN)),
+            },
+        };
+        match self.send_snapshot(&t, fd, handle, kind, &data, destination) {
+            SendSnapshot::Complete(response) => Ok(response),
+            SendSnapshot::Pending
+                if nonblocking || flags & MSG_DONTWAIT != 0 =>
+            {
+                Ok(Response::ReturnErrno(errno::EAGAIN))
+            }
+            SendSnapshot::Pending => Err(PendingSyscall::Send(PendingSend {
+                task: t,
+                fd,
+                handle,
+                kind,
+                data,
+                destination,
+            })),
+        }
+    }
+
+    /// Attempt one socket send without sleeping.
+    ///
+    /// The fd table remains locked through the netstack enqueue so close or
+    /// dup2 cannot destroy/replace the expected handle between validation and
+    /// payload consumption.
+    fn send_snapshot(
+        &self,
+        t: &Task,
+        fd: i32,
+        expected_handle: microvisor_netstack::SocketHandle,
+        expected_kind: SockKind,
+        data: &[u8],
+        destination: Option<SockAddrIn>,
+    ) -> SendSnapshot {
+        let fs = t.proc_.files.lock().unwrap();
+        match fs.get(fd) {
+            Some(FdEntry::Socket(entry))
+                if entry.handle == expected_handle && entry.kind == expected_kind => {}
+            Some(FdEntry::Socket(_)) => {
+                return SendSnapshot::Complete(Response::ReturnErrno(errno::EINVAL));
+            }
+            Some(_) => return SendSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return SendSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+        }
+        let mut net = self.net.lock().unwrap();
+        let Some(ns) = net.as_mut() else {
+            return SendSnapshot::Complete(Response::ReturnErrno(errno::EAFNOSUPPORT));
+        };
+        let result = match expected_kind {
+            SockKind::Tcp => ns.tcp_send_once(expected_handle, data),
             SockKind::Udp => {
-                let Some(sa) = dest.or(peer) else {
-                    return Response::ReturnErrno(errno::ENOTCONN);
+                let Some(destination) = destination else {
+                    return SendSnapshot::Complete(Response::ReturnErrno(errno::ENOTCONN));
                 };
-                with_net!(self, |ns: &mut NetStack| ns.udp_send_to(handle, &data, sa.ip, sa.port))
-                    .map_or_else(
-                        Response::ReturnErrno,
-                        |n| Response::ReturnValue(n as i64),
-                    )
+                ns.udp_send_to_once(
+                    expected_handle,
+                    data,
+                    destination.ip,
+                    destination.port,
+                )
             }
+        };
+        match result {
+            Ok(Some(sent)) => SendSnapshot::Complete(Response::ReturnValue(sent as i64)),
+            Ok(None) => SendSnapshot::Pending,
+            Err(error) => SendSnapshot::Complete(Response::ReturnErrno(error)),
         }
     }
 
@@ -1465,13 +1576,6 @@ impl Kernel {
             }
         }
     }
-}
-
-/// Is this fd's socket non-blocking? (Small helper to avoid holding the fs
-/// lock across netstack calls.)
-fn entry_nonblocking(t: &Task, fd: i32) -> bool {
-    let fs = t.proc_.files.lock().unwrap();
-    matches!(fs.get(fd), Some(FdEntry::Socket(s)) if s.nonblocking)
 }
 
 /// Write a completed receive into its retained guest output shape.

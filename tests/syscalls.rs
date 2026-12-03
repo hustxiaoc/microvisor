@@ -1233,6 +1233,188 @@ fn stage14_recv_pending_reactor_prevents_worker_starvation() {
     assert_eq!(sandbox.0, native.0);
 }
 
+/// Run one send-reactor fixture against a host listener. The server accepts
+/// every connection without reading until the fixture proves its main thread
+/// can run while all send paths are full.
+fn run_send_reactor_fixture(
+    mut command: Command,
+    bind_ip: &str,
+    port: u16,
+) -> (String, String, std::process::ExitStatus) {
+    let listener =
+        std::net::TcpListener::bind(format!("{bind_ip}:{port}")).expect("bind send server");
+    let (release_sender, release_receiver) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || -> io::Result<()> {
+        let mut connections = Vec::new();
+        for _ in 0..16 {
+            let (connection, _) = listener.accept()?;
+            connections.push(connection);
+        }
+        release_receiver
+            .recv()
+            .map_err(|_| io::Error::other("send fixture release channel closed"))?;
+        let readers: Vec<_> = connections
+            .into_iter()
+            .map(|mut connection| {
+                std::thread::spawn(move || -> io::Result<()> {
+                    let mut buffer = [0u8; 65536];
+                    loop {
+                        match connection.read(&mut buffer) {
+                            Ok(0) => return Ok(()),
+                            Ok(_) => {}
+                            Err(error)
+                                if error.kind() == io::ErrorKind::ConnectionReset =>
+                            {
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for reader in readers {
+            reader.join().unwrap()?;
+        }
+        Ok(())
+    });
+
+    command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn send reactor fixture");
+    let stdout = child.stdout.take().expect("capture send fixture stdout");
+    let (line_sender, line_receiver) = std::sync::mpsc::channel();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    output.push_str(&line);
+                    let _ = line_sender.send(line);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok::<_, io::Error>(output)
+    });
+    let stderr = child.stderr.take().expect("capture send fixture stderr");
+    let stderr_reader = std::thread::spawn(move || {
+        let mut output = String::new();
+        BufReader::new(stderr).read_to_string(&mut output)?;
+        Ok::<_, io::Error>(output)
+    });
+
+    let marker = line_receiver
+        .recv_timeout(Duration::from_secs(15))
+        .expect("blocking sends exhausted syscall workers");
+    assert_eq!(marker, "send reactor ready\n");
+    release_sender.send(()).expect("release send server");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        match child.try_wait().expect("wait for send reactor fixture") {
+            Some(status) => break status,
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("send reactor fixture timed out");
+            }
+        }
+    };
+    server.join().unwrap().unwrap();
+    let output = stdout_reader.join().unwrap().unwrap();
+    let errors = stderr_reader.join().unwrap().unwrap();
+    (output, errors, status)
+}
+
+/// Stage 14: more blocking socket sends than the worker-pool maximum must not
+/// prevent unrelated syscalls, and all must resume when peers drain data.
+#[test]
+fn stage14_send_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("send_pending_reactor") else {
+        return;
+    };
+    let port_offset = (std::process::id() % 1000) as u16;
+    let native_port = 48000 + port_offset;
+    let sandbox_port = 49000 + port_offset;
+
+    let mut native_command = Command::new(&binary);
+    native_command.args(["127.0.0.1", &native_port.to_string()]);
+    let native = run_send_reactor_fixture(native_command, "127.0.0.1", native_port);
+    assert!(native.2.success(), "native send fixture failed:\n{}", native.1);
+    assert_eq!(native.0, "send reactor ready\nsend reactor ok\n");
+
+    let Some(tap) = TapGuard::setup("s", "10.217.0") else {
+        return;
+    };
+    let spec = format!("tap:{}=10.217.0.2/30", tap.name);
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    sandbox_command
+        .args(["run", "--net", &spec])
+        .arg(binary)
+        .args(["10.217.0.1", &sandbox_port.to_string()]);
+    let sandbox = run_send_reactor_fixture(sandbox_command, "10.217.0.1", sandbox_port);
+    assert!(
+        sandbox.2.success(),
+        "sandbox send fixture failed with {:?}:\nstdout:\n{}\nstderr:\n{}",
+        sandbox.2,
+        sandbox.0,
+        sandbox.1,
+    );
+    assert_eq!(sandbox.0, native.0);
+}
+
+/// Stage 14: empty-pipe reads and full-pipe writes use reactor continuations
+/// while retaining native nonblocking, EOF, wakeup, and PIPE_BUF behavior.
+#[test]
+fn stage14_pipe_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("pipe_pending_reactor") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        ("pipe reactor ready\npipe reactor ok\n".into(), 0)
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 14: mixed eventfd, timerfd, and signalfd waits exceed the worker
+/// pool without starving unrelated trapped syscalls and resume on readiness.
+#[test]
+fn stage14_pollable_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("pollable_pending_reactor") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        ("pollable reactor ready\npollable reactor ok\n".into(), 0)
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 14: more concurrent `rt_sigsuspend` waits than the worker-pool
+/// maximum must preserve unrelated progress, wakeup, and old-mask restore.
+#[test]
+fn stage14_sigsuspend_pending_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("sigsuspend_pending_reactor") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        ("sigsuspend reactor ready\nsigsuspend reactor ok\n".into(), 0)
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
 /// Stage 5: ioctl per-fd dispatch — the vetted terminal group continues to
 /// a real pty (isatty, TIOCGWINSZ, termios), pipes answer FIONREAD, regular
 /// files answer FIONREAD = size − position, and unknown requests get ENOTTY.

@@ -137,7 +137,8 @@ syscall; compare with `strace -f` on the native binary.
   channel) differ.
 - rlimits are stored but unenforced; advisory locking is a stub; terminal
   state is host-wide; the PRNG is not a CSPRNG; SIGCHLD wakeup can lag by
-  one 5 ms poll interval; `mount`/`unshare` are refused rather than
+  one reactor poll interval (2 ms since Stage 14); `mount`/`unshare` are
+  refused rather than
   virtualized (gVisor implements tmpfs and user namespaces).
 - The full divergence list lives in
   [`docs/design/stage-5-boundaries.md`](../design/stage-5-boundaries.md) and

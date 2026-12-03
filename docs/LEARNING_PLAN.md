@@ -544,9 +544,9 @@ and prints `node-v8-ok` under full supervision.
 > [`docs/stages/stage-14-io-pending-reactor.md`](stages/stage-14-io-pending-reactor.md).
 > The commit link is added after this stage is committed.
 
-Park poll-family readiness waits and blocking TCP handshakes without
-occupying syscall workers, extending the explicit Stage 12 reactor without
-introducing an async runtime.
+Park poll-family readiness waits, blocking TCP handshakes, and blocking
+socket data paths without occupying syscall workers, extending the explicit
+Stage 12 reactor without introducing an async runtime.
 
 **Concepts learned**
 - Linux file wait queues and gVisor waiter registration.
@@ -569,15 +569,40 @@ introducing an async runtime.
 - [x] Add `PendingRecv` and migrate socket-backed `read`, `recvfrom`, and
       `recvmsg`.
 - [x] Add a mixed sixteen-receiver starvation and wakeup regression.
+- [x] Add `PendingSend` and migrate socket-backed `write`, `sendto`, and
+      `sendmsg`.
+- [x] Add a mixed sixteen-sender starvation and wakeup regression.
+- [x] Add `PendingPipeRead` and `PendingPipeWrite` for virtual-pipe `read`,
+      `readv`, `write`, and `writev`.
+- [x] Add a combined empty-reader/full-writer starvation, wakeup, EOF,
+      nonblocking, `EPIPE`, vectored-I/O, and aggregate `PIPE_BUF` regression.
+- [x] Add `PendingPollableRead` for blocking eventfd, timerfd, and signalfd
+      reads.
+- [x] Add `PendingEventFdWrite` for counter-overflow waits.
+- [x] Add a mixed sixteen-operation pollable-fd starvation and wakeup
+      regression.
+- [x] Migrate eventfd, timerfd, and signalfd `readv` with native fixed-record
+      layout rules; preserve native `EINVAL` for eventfd `writev`.
+- [x] Add `PendingSignalSuspend` and migrate `rt_sigsuspend`.
+- [x] Add a twelve-process sigsuspend starvation, wakeup, and mask-restore
+      regression.
 
-**Milestone:** ✅ **PASSED** (2026-12-02) — sixteen concurrent virtual-pipe
+**Milestone:** ✅ **PASSED** (2026-12-03) — sixteen concurrent virtual-pipe
 readiness waits, blocking accepts, blocking connects, or blocking socket
-receives no longer exhaust the eight-worker pool; an unrelated trapped clock
-syscall completes while those operations remain pending.
+receives or sends no longer exhaust the eight-worker pool. Sixteen direct
+or vectored pipe readers and sixteen direct or vectored pipe writers can also
+remain pending together without starving an unrelated trapped clock syscall.
+Mixed eventfd reads/writes, timerfd reads, and signalfd reads preserve the
+same invariant across supported scalar and vectored layouts. Twelve concurrent
+`rt_sigsuspend` waits also preserve unrelated syscall progress and restore
+their old masks after signal delivery.
 
 **Study material**
 - `man 2 poll`, `man 2 epoll_wait`, `man 2 select`, `man 2 accept`,
-  `man 2 connect`, `man 2 recvfrom`, `man 2 recvmsg`, `man 7 epoll`
+  `man 2 connect`, `man 2 recvfrom`, `man 2 recvmsg`, `man 2 sendto`,
+  `man 2 sendmsg`, `man 2 pipe`, `man 2 readv`, `man 2 writev`, `man 7 pipe`,
+  `man 2 eventfd`, `man 2 timerfd_create`, `man 2 signalfd`,
+  `man 2 sigsuspend`, `man 7 epoll`
 - Linux `fs/select.c`, `fs/eventpoll.c`
 - gVisor: `pkg/waiter/`, `pkg/sentry/syscalls/linux/sys_poll.go`
 

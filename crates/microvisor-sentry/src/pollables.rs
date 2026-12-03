@@ -5,11 +5,12 @@
 //!
 //! The design rule: every fd kind answers two questions — "what do
 //! `read`/`write` do" and "when is it ready" — and the answers live next to
-//! each other. Readiness is *snapshot* based (compute, then sleep bounded by
-//! a deadline, then recompute), the same discipline
-//! `crate::sock::poll_common` established in Stage 3: no condition
-//! variables, no background threads, and ~5 ms wake-ups so netstack timers
-//! and lazy timerfds stay serviced.
+//! each other. Readiness is *snapshot* based (compute, then retry after a
+//! bounded delay), the same discipline `crate::sock::poll_common` established
+//! in Stage 3. Stage 14 moves poll-family waits, pipe I/O, direct
+//! eventfd/timerfd/signalfd scalar and vectored reads, and scalar eventfd
+//! writes into the shared reactor. There are no condition variables or
+//! background threads per descriptor.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,290 @@ use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
+
+/// Linux guarantees atomic pipe writes no larger than `PIPE_BUF`.
+///
+/// Linux x86_64 defines this as one page (4096 bytes). The virtual pipe uses
+/// the same threshold even though its total capacity is larger.
+const PIPE_BUF: usize = 4096;
+/// Defensive cap for payload copied from guest iovecs before a pipe write.
+///
+/// This matches `child_mem::read` and direct `write(2)`. It prevents an
+/// untrusted iovec array from retaining unbounded supervisor memory while a
+/// full pipe keeps the syscall pending.
+const MAX_PIPE_WRITE_COPY: usize = 16 * 1024 * 1024;
+
+/// Guest output layout retained by a pending pipe read.
+enum ReadOutput {
+    /// `read(2)` writes one contiguous guest range.
+    Flat {
+        /// Guest destination address.
+        address: u64,
+        /// Maximum byte count.
+        length: usize,
+    },
+    /// `readv(2)` scatters into a copied iovec array.
+    Vector {
+        /// Guest destination ranges in caller order.
+        iovecs: Vec<(u64, usize)>,
+        /// Checked sum of all iovec lengths.
+        capacity: usize,
+    },
+}
+
+impl ReadOutput {
+    /// Return the maximum number of bytes this output layout accepts.
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Flat { length, .. } => *length,
+            Self::Vector { capacity, .. } => *capacity,
+        }
+    }
+
+    /// Copy `data` into guest memory and return bytes successfully scattered.
+    ///
+    /// A fault before progress is returned as an errno. A fault after one or
+    /// more complete/partial iovecs returns that progress, matching Linux's
+    /// vectored-I/O short-result rule.
+    fn write_data(&self, task: &Task, data: &[u8]) -> Result<usize, i32> {
+        match self {
+            Self::Flat { address, .. } => child_mem::write(task.mem_pid(), *address, data)
+                .map(|()| data.len())
+                .map_err(|error| errno_of(&error)),
+            Self::Vector { iovecs, .. } => {
+                let mut copied = 0;
+                for &(address, length) in iovecs {
+                    if copied == data.len() {
+                        break;
+                    }
+                    let length = length.min(data.len() - copied);
+                    if length == 0 {
+                        continue;
+                    }
+                    match child_mem::write_partial(
+                        task.mem_pid(),
+                        address,
+                        &data[copied..copied + length],
+                    ) {
+                        Ok(0) if copied == 0 => return Err(errno::EFAULT),
+                        Ok(0) => break,
+                        Ok(written) => {
+                            copied += written;
+                            if written < length {
+                                break;
+                            }
+                        }
+                        Err(error) if copied == 0 => return Err(errno_of(&error)),
+                        Err(_) => break,
+                    }
+                }
+                Ok(copied)
+            }
+        }
+    }
+
+    /// Copy a complete fixed-size descriptor record into guest memory.
+    ///
+    /// Eventfd, timerfd, and signalfd state is consumed only after the whole
+    /// record is copied. A short `process_vm_writev(2)` transfer is therefore
+    /// reported as `EFAULT`; retry remains safe because the descriptor value
+    /// has not been consumed.
+    fn write_record(&self, task: &Task, data: &[u8]) -> Result<(), i32> {
+        match self.write_data(task, data) {
+            Ok(written) if written == data.len() => Ok(()),
+            Ok(_) => Err(errno::EFAULT),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Deferred state for a blocking virtual-pipe `read(2)`.
+///
+/// The continuation retains the exact open pipe endpoint and a copied guest
+/// output plan. Every retry verifies that the fd still names that endpoint
+/// before inspecting or consuming shared queue data.
+pub struct PendingPipeRead {
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<crate::fs::PipeEnd>,
+    output: ReadOutput,
+}
+
+impl PendingPipeRead {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one pipe read snapshot without sleeping.
+    ///
+    /// Buffered data and EOF win over a simultaneously pending signal.
+    /// `EINTR` is returned only while the queue is empty and writers remain.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        match pipe_read_snapshot(
+            &self.task,
+            self.fd,
+            &self.endpoint,
+            &self.output,
+        ) {
+            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            PipeSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Deferred state for a blocking virtual-pipe `write(2)`.
+///
+/// Payload bytes are copied before suspension. `written` retains progress for
+/// writes larger than `PIPE_BUF`; small writes remain all-or-nothing.
+pub struct PendingPipeWrite {
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<crate::fs::PipeEnd>,
+    data: Vec<u8>,
+    written: Mutex<usize>,
+}
+
+impl PendingPipeWrite {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one pipe write snapshot without sleeping.
+    ///
+    /// Once a large write has committed bytes, signal interruption or reader
+    /// closure returns that partial count rather than discarding progress.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        let mut written = self.written.lock().unwrap();
+        match pipe_write_snapshot(
+            &self.task,
+            self.fd,
+            &self.endpoint,
+            &self.data,
+            &mut written,
+        ) {
+            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => {
+                let response = if *written > 0 {
+                    Response::ReturnValue(*written as i64)
+                } else {
+                    Response::ReturnErrno(errno::EINTR)
+                };
+                Some(crate::signal::deliver_on_answer(&self.task, response))
+            }
+            PipeSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Exact descriptor state retained by a blocking pollable-fd read.
+enum PollableReadState {
+    /// An `eventfd(2)` counter.
+    Counter(Arc<Mutex<EventFdState>>),
+    /// A `timerfd_create(2)` expiration counter.
+    Timer(Arc<Mutex<TimerFdState>>),
+    /// A `signalfd4(2)` mask and process pending-signal source.
+    Signal(Arc<Mutex<SignalFdState>>),
+}
+
+/// Deferred state for blocking eventfd, timerfd, and signalfd `read(2)`.
+///
+/// The continuation retains the exact descriptor state and guest destination.
+/// Every snapshot revalidates fd identity before inspecting readiness.
+pub struct PendingPollableRead {
+    task: Arc<Task>,
+    fd: i32,
+    state: PollableReadState,
+    output: ReadOutput,
+}
+
+impl PendingPollableRead {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one descriptor read without sleeping.
+    ///
+    /// Descriptor readiness wins over signal interruption. A blocked signal
+    /// selected by signalfd is readiness, not a deliverable interruption.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        match pollable_read_snapshot(&self.task, self.fd, &self.state, &self.output) {
+            PollableSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PollableSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            PollableSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Deferred state for an eventfd `write(2)` waiting for counter capacity.
+pub struct PendingEventFdWrite {
+    task: Arc<Task>,
+    fd: i32,
+    state: Arc<Mutex<EventFdState>>,
+    add: u64,
+}
+
+impl PendingEventFdWrite {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one eventfd counter addition without sleeping.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        match eventfd_write_snapshot(&self.task, self.fd, &self.state, self.add) {
+            PollableSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PollableSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            PollableSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Result of one virtual-pipe queue operation.
+enum PipeSnapshot {
+    /// Data, EOF, an error, or a completed/partial write ends the syscall.
+    Complete(Response),
+    /// The same live endpoint cannot currently make progress.
+    Pending,
+}
+
+/// Result of one eventfd, timerfd, or signalfd operation.
+enum PollableSnapshot {
+    /// Data, an error, or a completed counter addition ends the syscall.
+    Complete(Response),
+    /// The same live descriptor cannot currently make progress.
+    Pending,
+}
 
 /// Deferred state for `poll(2)` and `ppoll(2)`.
 ///
@@ -129,8 +414,8 @@ impl PendingEpollWait {
     }
 }
 
-/// How long a blocking read/write on a not-ready Sentry-side fd sleeps
-/// between readiness rechecks.
+/// How long legacy vectored pollable-fd paths sleep between readiness
+/// rechecks.
 const BLOCK_TICK: Duration = Duration::from_millis(5);
 
 // Poll bits as u32 (values per `uapi/asm-generic/poll.h`, identical to the
@@ -457,6 +742,565 @@ pub fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response
     }
 }
 
+/// Start a blocking-capable eventfd, timerfd, or signalfd `read(2)`.
+///
+/// Nonblocking descriptors return immediate `EAGAIN`. Eventfd and timerfd
+/// require an eight-byte destination; signalfd requires 128 bytes.
+pub fn pollable_read(
+    task: Arc<Task>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+) -> Result<Response, PendingSyscall> {
+    pollable_read_output(
+        task,
+        fd,
+        ReadOutput::Flat {
+            address: buf,
+            length: usize::try_from(count).unwrap_or(usize::MAX),
+        },
+    )
+}
+
+/// Start a blocking-capable vectored eventfd, timerfd, or signalfd read.
+///
+/// The iovec metadata is copied before suspension. Its aggregate capacity
+/// must hold the descriptor's complete fixed-size record.
+pub fn pollable_readv(
+    task: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    if iovecs.is_empty() {
+        return Ok(Response::ReturnValue(0));
+    }
+    {
+        let files = task.proc_.files.lock().unwrap();
+        match files.get(fd) {
+            Some(FdEntry::EventFd(_)) => {}
+            // Timerfd and signalfd implement vectored reads through a scalar
+            // fixed-record helper: the complete record must fit in iovec 0.
+            Some(FdEntry::TimerFd(_))
+                if iovecs.first().is_none_or(|&(_, length)| length < 8) =>
+            {
+                return Ok(Response::ReturnErrno(errno::EINVAL));
+            }
+            Some(FdEntry::SignalFd(_))
+                if iovecs.first().is_none_or(|&(_, length)| length < 128) =>
+            {
+                return Ok(Response::ReturnErrno(errno::EINVAL));
+            }
+            Some(FdEntry::TimerFd(_)) | Some(FdEntry::SignalFd(_)) => {}
+            Some(_) | None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        }
+    }
+    let mut capacity = 0usize;
+    for &(_, length) in &iovecs {
+        capacity = match capacity.checked_add(length) {
+            Some(capacity) if capacity <= isize::MAX as usize => capacity,
+            _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        };
+    }
+    pollable_read_output(task, fd, ReadOutput::Vector { iovecs, capacity })
+}
+
+/// Shared immediate-or-pending path for scalar and vectored pollable reads.
+fn pollable_read_output(
+    task: Arc<Task>,
+    fd: i32,
+    output: ReadOutput,
+) -> Result<Response, PendingSyscall> {
+    let (state, nonblocking, record_size) = {
+        let files = task.proc_.files.lock().unwrap();
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        let (state, record_size) = match files.get(fd) {
+            Some(FdEntry::EventFd(state)) => {
+                (PollableReadState::Counter(Arc::clone(state)), 8)
+            }
+            Some(FdEntry::TimerFd(state)) => {
+                (PollableReadState::Timer(Arc::clone(state)), 8)
+            }
+            Some(FdEntry::SignalFd(state)) => {
+                (PollableReadState::Signal(Arc::clone(state)), 128)
+            }
+            Some(_) | None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        (state, nonblocking, record_size)
+    };
+    if output.capacity() < record_size {
+        return Ok(Response::ReturnErrno(errno::EINVAL));
+    }
+    match pollable_read_snapshot(&task, fd, &state, &output) {
+        PollableSnapshot::Complete(response) => Ok(response),
+        PollableSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PollableSnapshot::Pending => Err(PendingSyscall::PollableRead(PendingPollableRead {
+            task,
+            fd,
+            state,
+            output,
+        })),
+    }
+}
+
+/// Start an eventfd `write(2)`, deferring additions that would overflow.
+///
+/// The first eight guest bytes are copied before suspension. `u64::MAX` is
+/// invalid; an addition above the current counter capacity waits unless the
+/// descriptor is nonblocking.
+pub fn eventfd_write(
+    task: Arc<Task>,
+    fd: i32,
+    data: &[u8],
+) -> Result<Response, PendingSyscall> {
+    if data.len() < 8 {
+        return Ok(Response::ReturnErrno(errno::EINVAL));
+    }
+    let add = u64::from_le_bytes(data[..8].try_into().unwrap());
+    if add == u64::MAX {
+        return Ok(Response::ReturnErrno(errno::EINVAL));
+    }
+    let (state, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let state = match files.get(fd) {
+            Some(FdEntry::EventFd(state)) => Arc::clone(state),
+            Some(_) | None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        (state, nonblocking)
+    };
+    match eventfd_write_snapshot(&task, fd, &state, add) {
+        PollableSnapshot::Complete(response) => Ok(response),
+        PollableSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PollableSnapshot::Pending => Err(PendingSyscall::EventFdWrite(PendingEventFdWrite {
+            task,
+            fd,
+            state,
+            add,
+        })),
+    }
+}
+
+/// Validate and reject eventfd `writev(2)` like native Linux.
+///
+/// Eventfd provides a scalar write operation but no `write_iter` method, so
+/// Linux returns zero for an empty iovec array and otherwise `EINVAL` after
+/// validating the array. No request can become pending through this API.
+pub fn eventfd_writev(
+    task: Arc<Task>,
+    _fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) if iovecs.is_empty() => Ok(Response::ReturnValue(0)),
+        Ok(_) => Ok(Response::ReturnErrno(errno::EINVAL)),
+        Err(response) => Ok(response),
+    }
+}
+
+/// Attempt one eventfd, timerfd, or signalfd read snapshot.
+///
+/// Guest output is written before counters or pending bits are consumed, so
+/// an `EFAULT` leaves descriptor state unchanged.
+fn pollable_read_snapshot(
+    task: &Task,
+    fd: i32,
+    expected: &PollableReadState,
+    output: &ReadOutput,
+) -> PollableSnapshot {
+    let files = task.proc_.files.lock().unwrap();
+    let valid = match (files.get(fd), expected) {
+        (Some(FdEntry::EventFd(actual)), PollableReadState::Counter(expected)) => {
+            Arc::ptr_eq(actual, expected)
+        }
+        (Some(FdEntry::TimerFd(actual)), PollableReadState::Timer(expected)) => {
+            Arc::ptr_eq(actual, expected)
+        }
+        (Some(FdEntry::SignalFd(actual)), PollableReadState::Signal(expected)) => {
+            Arc::ptr_eq(actual, expected)
+        }
+        _ => false,
+    };
+    if !valid {
+        return PollableSnapshot::Complete(Response::ReturnErrno(errno::EBADF));
+    }
+    match expected {
+        PollableReadState::Counter(state) => {
+            let mut event = state.lock().unwrap();
+            drop(files);
+            if event.counter == 0 {
+                return PollableSnapshot::Pending;
+            }
+            let value = if event.semaphore { 1 } else { event.counter };
+            if let Err(error) = output.write_record(task, &value.to_le_bytes()) {
+                return PollableSnapshot::Complete(Response::ReturnErrno(error));
+            }
+            if event.semaphore {
+                event.counter -= 1;
+            } else {
+                event.counter = 0;
+            }
+            PollableSnapshot::Complete(Response::ReturnValue(8))
+        }
+        PollableReadState::Timer(state) => {
+            let mut timer = state.lock().unwrap();
+            drop(files);
+            timer.fire_due();
+            if timer.expirations == 0 {
+                return PollableSnapshot::Pending;
+            }
+            let expirations = timer.expirations;
+            if let Err(error) = output.write_record(task, &expirations.to_le_bytes()) {
+                return PollableSnapshot::Complete(Response::ReturnErrno(error));
+            }
+            timer.expirations = 0;
+            PollableSnapshot::Complete(Response::ReturnValue(8))
+        }
+        PollableReadState::Signal(state) => {
+            let mask = state.lock().unwrap().mask;
+            drop(files);
+            let mut signals = task.proc_.signals.lock().unwrap();
+            let hit = signals.pending & mask;
+            if hit == 0 {
+                return PollableSnapshot::Pending;
+            }
+            let signo = hit.trailing_zeros() as i32 + 1;
+            let sender = signals
+                .pending_thread
+                .iter()
+                .find_map(|(&tid, &set)| sigismember(set, signo).then_some(tid));
+            let mut bytes = [0u8; 128];
+            bytes[..4].copy_from_slice(&(signo as u32).to_le_bytes());
+            bytes[12..16].copy_from_slice(&sender.unwrap_or(0).to_le_bytes());
+            if let Err(error) = output.write_record(task, &bytes) {
+                return PollableSnapshot::Complete(Response::ReturnErrno(error));
+            }
+            signals.pending = sigdelset(signals.pending, signo);
+            PollableSnapshot::Complete(Response::ReturnValue(128))
+        }
+    }
+}
+
+/// Attempt one eventfd counter addition against the expected descriptor.
+fn eventfd_write_snapshot(
+    task: &Task,
+    fd: i32,
+    expected: &Arc<Mutex<EventFdState>>,
+    add: u64,
+) -> PollableSnapshot {
+    let files = task.proc_.files.lock().unwrap();
+    match files.get(fd) {
+        Some(FdEntry::EventFd(actual)) if Arc::ptr_eq(actual, expected) => {}
+        Some(_) | None => {
+            return PollableSnapshot::Complete(Response::ReturnErrno(errno::EBADF));
+        }
+    }
+    let mut event = expected.lock().unwrap();
+    drop(files);
+    if event.counter > event.max - add {
+        return PollableSnapshot::Pending;
+    }
+    event.counter += add;
+    PollableSnapshot::Complete(Response::ReturnValue(8))
+}
+
+/// Start a direct virtual-pipe `read(2)` or return its deferred continuation.
+///
+/// A zero-length read completes immediately. Empty blocking pipes transfer
+/// notification ownership to the reactor; nonblocking pipes return `EAGAIN`.
+pub fn pipe_read(
+    t: Arc<Task>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+) -> Result<Response, PendingSyscall> {
+    let count = usize::try_from(count).unwrap_or(usize::MAX);
+    pipe_read_output(
+        t,
+        fd,
+        ReadOutput::Flat {
+            address: buf,
+            length: count,
+        },
+    )
+}
+
+/// Start a virtual-pipe `readv(2)` using a copied iovec output plan.
+///
+/// The iovec array is imported before suspension. Empty arrays and arrays
+/// whose aggregate capacity is zero complete immediately, as on Linux.
+pub fn pipe_readv(
+    t: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&t, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let mut capacity = 0usize;
+    for &(_, length) in &iovecs {
+        capacity = match capacity.checked_add(length) {
+            Some(capacity) if capacity <= isize::MAX as usize => capacity,
+            _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        };
+    }
+    pipe_read_output(
+        t,
+        fd,
+        ReadOutput::Vector { iovecs, capacity },
+    )
+}
+
+/// Shared immediate-or-pending path for flat and vectored pipe reads.
+fn pipe_read_output(
+    t: Arc<Task>,
+    fd: i32,
+    output: ReadOutput,
+) -> Result<Response, PendingSyscall> {
+    if output.capacity() == 0 {
+        return Ok(Response::ReturnValue(0));
+    }
+    let (endpoint, nonblocking) = {
+        let files = t.proc_.files.lock().unwrap();
+        match files.get(fd) {
+            Some(FdEntry::PipeRead { inner }) => (
+                Arc::clone(inner),
+                files
+                    .slot(fd)
+                    .is_some_and(|slot| slot.status & O_NONBLOCK != 0),
+            ),
+            Some(_) => return Ok(Response::ReturnErrno(errno::EBADF)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        }
+    };
+    match pipe_read_snapshot(&t, fd, &endpoint, &output) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::PipeRead(PendingPipeRead {
+            task: t,
+            fd,
+            endpoint,
+            output,
+        })),
+    }
+}
+
+/// Start a direct virtual-pipe `write(2)` or return its deferred continuation.
+///
+/// The payload is copied before this function is called. Small writes wait
+/// for `PIPE_BUF` atomic capacity; large writes retain committed progress.
+pub fn pipe_write(
+    t: Arc<Task>,
+    fd: i32,
+    data: Vec<u8>,
+) -> Result<Response, PendingSyscall> {
+    if data.is_empty() {
+        return Ok(Response::ReturnValue(0));
+    }
+    let (endpoint, nonblocking) = {
+        let files = t.proc_.files.lock().unwrap();
+        match files.get(fd) {
+            Some(FdEntry::PipeWrite { inner }) => (
+                Arc::clone(inner),
+                files
+                    .slot(fd)
+                    .is_some_and(|slot| slot.status & O_NONBLOCK != 0),
+            ),
+            Some(_) => return Ok(Response::ReturnErrno(errno::EBADF)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        }
+    };
+    let mut written = 0;
+    match pipe_write_snapshot(&t, fd, &endpoint, &data, &mut written) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => {
+            if written > 0 {
+                Ok(Response::ReturnValue(written as i64))
+            } else {
+                Ok(Response::ReturnErrno(errno::EAGAIN))
+            }
+        }
+        PipeSnapshot::Pending => Err(PendingSyscall::PipeWrite(PendingPipeWrite {
+            task: t,
+            fd,
+            endpoint,
+            data,
+            written: Mutex::new(written),
+        })),
+    }
+}
+
+/// Start a virtual-pipe `writev(2)` after copying its iovec payload.
+///
+/// Aggregate payload length controls `PIPE_BUF` atomicity. Payloads above the
+/// supervisor's 16 MiB copy cap return `EINVAL` rather than retaining
+/// unbounded memory while the pipe is full.
+pub fn pipe_writev(
+    t: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&t, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let mut total = 0usize;
+    for &(_, length) in &iovecs {
+        total = match total.checked_add(length) {
+            Some(total) if total <= MAX_PIPE_WRITE_COPY => total,
+            _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        };
+    }
+    let mut data = Vec::with_capacity(total);
+    for (address, length) in iovecs {
+        if length == 0 {
+            continue;
+        }
+        match child_mem::read(t.mem_pid(), address, length as u64) {
+            Ok(segment) => data.extend_from_slice(&segment),
+            Err(error) => return Ok(Response::ReturnErrno(errno_of(&error))),
+        }
+    }
+    pipe_write(t, fd, data)
+}
+
+/// Import and validate an x86_64 `struct iovec` array from guest memory.
+fn read_guest_iovecs(
+    task: &Task,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Vec<(u64, usize)>, Response> {
+    if iovcnt > 1024 {
+        return Err(Response::ReturnErrno(errno::EINVAL));
+    }
+    if iovcnt == 0 {
+        return Ok(Vec::new());
+    }
+    let raw = child_mem::read(task.mem_pid(), iov_ptr, iovcnt * 16)
+        .map_err(|error| Response::ReturnErrno(errno_of(&error)))?;
+    let mut iovecs = Vec::with_capacity(iovcnt as usize);
+    for entry in raw.chunks_exact(16) {
+        let address = u64::from_le_bytes(entry[0..8].try_into().unwrap());
+        let length = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+        let length = usize::try_from(length)
+            .map_err(|_| Response::ReturnErrno(errno::EINVAL))?;
+        iovecs.push((address, length));
+    }
+    Ok(iovecs)
+}
+
+/// Attempt one read from the expected virtual pipe endpoint.
+///
+/// Guest memory is written before queue bytes are removed. An `EFAULT`
+/// therefore leaves pipe contents untouched, matching Linux's copy-to-user
+/// ordering rather than losing data on a bad destination.
+fn pipe_read_snapshot(
+    t: &Task,
+    fd: i32,
+    expected: &Arc<crate::fs::PipeEnd>,
+    output: &ReadOutput,
+) -> PipeSnapshot {
+    let files = t.proc_.files.lock().unwrap();
+    match files.get(fd) {
+        Some(FdEntry::PipeRead { inner }) if Arc::ptr_eq(inner, expected) => {}
+        Some(_) => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+        None => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+    }
+    let mut pipe = expected.queue.lock().unwrap();
+    drop(files);
+    if pipe.buf.is_empty() {
+        return if pipe.write_open {
+            PipeSnapshot::Pending
+        } else {
+            PipeSnapshot::Complete(Response::ReturnValue(0))
+        };
+    }
+    let length = output.capacity().min(pipe.buf.len());
+    let data: Vec<u8> = pipe.buf.iter().take(length).copied().collect();
+    match output.write_data(t, &data) {
+        Ok(0) => PipeSnapshot::Complete(Response::ReturnErrno(errno::EFAULT)),
+        Ok(written) => {
+            pipe.buf.drain(..written);
+            PipeSnapshot::Complete(Response::ReturnValue(written as i64))
+        }
+        Err(error) => PipeSnapshot::Complete(Response::ReturnErrno(error)),
+    }
+}
+
+/// Attempt to append bytes to the expected virtual pipe endpoint.
+///
+/// Small writes are committed only when the complete payload fits. Large
+/// writes consume all currently available capacity and retain their offset
+/// for the next reactor pass.
+fn pipe_write_snapshot(
+    t: &Task,
+    fd: i32,
+    expected: &Arc<crate::fs::PipeEnd>,
+    data: &[u8],
+    written: &mut usize,
+) -> PipeSnapshot {
+    let files = t.proc_.files.lock().unwrap();
+    match files.get(fd) {
+        Some(FdEntry::PipeWrite { inner }) if Arc::ptr_eq(inner, expected) => {}
+        Some(_) | None if *written > 0 => {
+            return PipeSnapshot::Complete(Response::ReturnValue(*written as i64));
+        }
+        Some(_) => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+        None => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+    }
+    let mut pipe = expected.queue.lock().unwrap();
+    drop(files);
+    if !pipe.read_open {
+        if *written > 0 {
+            return PipeSnapshot::Complete(Response::ReturnValue(*written as i64));
+        }
+        drop(pipe);
+        raise_sigpipe_if_default(t);
+        return PipeSnapshot::Complete(Response::ReturnErrno(errno::EPIPE));
+    }
+    let remaining = data.len() - *written;
+    let space = PIPE_CAPACITY - pipe.buf.len();
+    if data.len() <= PIPE_BUF && space < remaining {
+        return PipeSnapshot::Pending;
+    }
+    let length = space.min(remaining);
+    if length == 0 {
+        return PipeSnapshot::Pending;
+    }
+    pipe.buf.extend(&data[*written..*written + length]);
+    *written += length;
+    if *written == data.len() {
+        PipeSnapshot::Complete(Response::ReturnValue(*written as i64))
+    } else {
+        PipeSnapshot::Pending
+    }
+}
+
+/// Deliver Linux's default `SIGPIPE` action before returning `EPIPE`.
+fn raise_sigpipe_if_default(t: &Task) {
+    let disposition = {
+        let signals = t.proc_.signals.lock().unwrap();
+        signals.handler_of(microvisor_abi::signal::SIGPIPE)
+    };
+    if disposition == microvisor_abi::signal::SIG_DFL {
+        // SAFETY: the target is the sandbox descendant that issued this
+        // write, and SIGPIPE is the native default-action carrier.
+        unsafe { libc::kill(t.real_tid, microvisor_abi::signal::SIGPIPE) };
+    }
+}
+
 /// `write` on a PipeWrite/EventFd fd.
 pub fn write_fd(_k: &Kernel, t: &Task, fd: i32, data: &[u8]) -> Response {
     let files = t.proc_.files.lock().unwrap();
@@ -469,18 +1313,8 @@ pub fn write_fd(_k: &Kernel, t: &Task, fd: i32, data: &[u8]) -> Response {
             while written < data.len() {
                 let mut p = inner.queue.lock().unwrap();
                 if !p.read_open {
-                    // SIGPIPE semantics: raise the real signal when the
-                    // program keeps the default disposition (the kernel's
-                    // default action terminates it); catchers/ignorers get
-                    // plain EPIPE like Linux.
-                    let disposition = {
-                        let signals = t.proc_.signals.lock().unwrap();
-                        signals.handler_of(microvisor_abi::signal::SIGPIPE)
-                    };
-                    if disposition == microvisor_abi::signal::SIG_DFL {
-                        // SAFETY: kill on our own descendant task.
-                        unsafe { libc::kill(t.real_tid, microvisor_abi::signal::SIGPIPE) };
-                    }
+                    drop(p);
+                    raise_sigpipe_if_default(t);
                     return Response::ReturnErrno(errno::EPIPE);
                 }
                 let space = PIPE_CAPACITY - p.buf.len();

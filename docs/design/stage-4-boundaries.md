@@ -11,7 +11,8 @@
 - `SIGUSR2` is reserved at the native layer. Virtual dispositions apply to
   sandbox-originated signals, and only at notification boundaries. Signal masks
   are per process, real-time signals coalesce, `SA_ONSTACK` and `SA_RESTART`
-  are not implemented, and `sigsuspend` occupies a worker. A virtual default
+  are not implemented. Stage 14 moved `sigsuspend` to the pending-syscall
+  reactor. A virtual default
   `SIGUSR2` uses native `SIGKILL`; `SIGSTOP` is not implemented.
 - Gofer-backed files and pipes share open-description lifetimes across clone
   snapshots and dup. Some fd status flags remain per-slot, socket lifetimes

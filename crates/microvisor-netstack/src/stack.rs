@@ -273,15 +273,32 @@ impl NetStack {
         deadline: Option<StdInstant>,
     ) -> Result<usize, i32> {
         loop {
-            self.poll_once();
-            let socket = self.sockets.get_mut::<tcp::Socket>(h);
-            match socket.send_slice(data) {
-                Ok(n) if n > 0 => return Ok(n),
-                // send_slice returns Ok(0) when the tx buffer is full; wait
-                // for the window to open. Its only error is InvalidState.
-                Ok(_) => self.wait_io(deadline)?,
-                Err(tcp::SendError::InvalidState) => return Err(libc::EPIPE),
+            if let Some(sent) = self.tcp_send_once(h, data)? {
+                return Ok(sent);
             }
+            self.wait_io(deadline)?;
+        }
+    }
+
+    /// Attempt one nonblocking TCP send-buffer enqueue.
+    ///
+    /// Any positive partial write completes `send(2)` immediately. `None`
+    /// means the connection remains valid but its send buffer currently has
+    /// no room, allowing the Sentry reactor to park the guest without a
+    /// blocking OS thread.
+    pub fn tcp_send_once(&mut self, h: SocketHandle, data: &[u8]) -> Result<Option<usize>, i32> {
+        if data.is_empty() {
+            return Ok(Some(0));
+        }
+        self.poll_once();
+        let socket = self.sockets.get_mut::<tcp::Socket>(h);
+        match socket.send_slice(data) {
+            Ok(n) if n > 0 => {
+                self.poll_once();
+                Ok(Some(n))
+            }
+            Ok(_) => Ok(None),
+            Err(tcp::SendError::InvalidState) => Err(libc::EPIPE),
         }
     }
 
@@ -424,23 +441,40 @@ impl NetStack {
         ip: std::net::Ipv4Addr,
         port: u16,
     ) -> Result<usize, i32> {
-        // Auto-bind on first send, as the kernel does.
+        loop {
+            if let Some(sent) = self.udp_send_to_once(h, data, ip, port)? {
+                return Ok(sent);
+            }
+            self.wait_io(None)?;
+        }
+    }
+
+    /// Attempt one nonblocking atomic UDP datagram enqueue.
+    ///
+    /// The first send auto-binds an ephemeral local port. `None` reports a
+    /// full datagram queue without consuming any payload, preserving UDP's
+    /// all-or-nothing send semantics across reactor retries.
+    pub fn udp_send_to_once(
+        &mut self,
+        h: SocketHandle,
+        data: &[u8],
+        ip: std::net::Ipv4Addr,
+        port: u16,
+    ) -> Result<Option<usize>, i32> {
         if self.udp_local_port(h).is_none() {
             self.udp_bind(h, 0)?;
         }
-        loop {
-            self.poll_once();
-            let socket = self.sockets.get_mut::<udp::Socket>(h);
-            let meta = smoltcp::wire::IpEndpoint::from((IpAddress::from(ip), port));
-            match socket.send(data.len(), meta) {
-                Ok(buf) => {
-                    buf.copy_from_slice(data);
-                    self.poll_once(); // push it out promptly
-                    return Ok(data.len());
-                }
-                Err(udp::SendError::BufferFull) => self.wait_io(None)?,
-                Err(_) => return Err(libc::EADDRNOTAVAIL),
+        self.poll_once();
+        let socket = self.sockets.get_mut::<udp::Socket>(h);
+        let meta = smoltcp::wire::IpEndpoint::from((IpAddress::from(ip), port));
+        match socket.send(data.len(), meta) {
+            Ok(buf) => {
+                buf.copy_from_slice(data);
+                self.poll_once();
+                Ok(Some(data.len()))
             }
+            Err(udp::SendError::BufferFull) => Ok(None),
+            Err(_) => Err(libc::EADDRNOTAVAIL),
         }
     }
 

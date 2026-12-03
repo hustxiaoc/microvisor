@@ -44,7 +44,8 @@
 //! it); RT signals coalesce instead of queueing; `SA_ONSTACK` and
 //! `SA_RESTART` are not implemented.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use microvisor_abi::errno;
 use microvisor_abi::signal::*;
@@ -52,6 +53,7 @@ use microvisor_abi::signal::*;
 use crate::child_mem;
 use crate::exec::{SIGNAL_OFF, STAGING_BASE, StagingKind};
 use crate::handlers::{errno_of, Kernel};
+use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
@@ -373,18 +375,90 @@ pub fn sys_sigaltstack(k: &Kernel, t: &Task, ss: u64, old_ss: u64) -> Response {
     Response::ReturnValue(0)
 }
 
+/// Deferred state for an `rt_sigsuspend(2)` wait.
+///
+/// The temporary mask remains installed while seccomp keeps the guest task
+/// blocked. Successful delivery transfers restoration to
+/// [`deliver_on_answer`]; every non-delivery destruction path restores the
+/// old mask in [`Drop`].
+pub struct PendingSignalSuspend {
+    task: Arc<Task>,
+    old_mask: SigSet,
+    cleanup_armed: AtomicBool,
+}
+
+impl PendingSignalSuspend {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Check for a zombified child and for signals unblocked by the temporary
+    /// suspension mask.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        synthesize_pending_sigchld(&self.task);
+        if !deliverable_pending(&self.task) {
+            return None;
+        }
+        {
+            let mut signals = self.task.proc_.signals.lock().unwrap();
+            signals.suspend_restore = Some(self.old_mask);
+        }
+        let response = deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR));
+        let delivered = {
+            let mut signals = self.task.proc_.signals.lock().unwrap();
+            if signals.suspend_restore.is_none() {
+                true
+            } else {
+                // A concurrent signalfd read can consume the selected signal
+                // between the readiness check and delivery. Keep waiting
+                // under the temporary mask rather than returning a spurious
+                // EINTR with no staged handler.
+                signals.suspend_restore = None;
+                false
+            }
+        };
+        if delivered {
+            // Delivery consumed `suspend_restore` and restored the old mask.
+            // Disarming prevents Drop from repeating that transition.
+            self.cleanup_armed.store(false, Ordering::Release);
+            Some(response)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for PendingSignalSuspend {
+    fn drop(&mut self) {
+        if !self.cleanup_armed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        // Registration failure, invalid notification, task cancellation, and
+        // reactor shutdown all destroy the continuation without delivery.
+        // None may leave the process-wide teaching-model mask suspended.
+        let mut signals = self.task.proc_.signals.lock().unwrap();
+        signals.mask = self.old_mask;
+        if signals.suspend_restore == Some(self.old_mask) {
+            signals.suspend_restore = None;
+        }
+    }
+}
+
 /// `rt_sigsuspend(mask, sigsetsize)` — `man 2 rt_sigsuspend`. Atomically
-/// swaps the mask and waits for a signal that is unblocked *under the new
-/// mask*; the wait blocks this worker (Stage 4 has no cross-task wakeup —
-/// documented; pools ≥ 2 workers keep a concurrent kill serviceable).
-pub fn sys_rt_sigsuspend(k: &Kernel, t: &Task, mask_ptr: u64, sigsetsize: u64) -> Response {
-    let _ = k;
+/// install the temporary mask and transfer the wait to the Stage 14 reactor.
+pub fn sys_rt_sigsuspend(
+    k: &Kernel,
+    t: Arc<Task>,
+    mask_ptr: u64,
+    sigsetsize: u64,
+) -> Result<Response, PendingSyscall> {
     if sigsetsize != SIGSET_SIZE {
-        return Response::ReturnErrno(errno::EINVAL);
+        return Ok(Response::ReturnErrno(errno::EINVAL));
     }
     let new_mask = match child_mem::read(t.mem_pid(), mask_ptr, 8) {
         Ok(b) => u64::from_le_bytes(b[0..8].try_into().unwrap()) & !(u64::MAX << (NSIG - 1)),
-        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
     };
     let old_mask = {
         let mut signals = t.proc_.signals.lock().unwrap();
@@ -392,41 +466,28 @@ pub fn sys_rt_sigsuspend(k: &Kernel, t: &Task, mask_ptr: u64, sigsetsize: u64) -
         signals.mask = new_mask;
         old
     };
-    // Wait until a pending signal becomes deliverable under the new mask,
-    // then deliver through the normal answer path (EINTR + trampoline).
-    loop {
-        // A child of this process dying is a SIGCHLD the Sentry must
-        // synthesize: the child is a REAL kernel child, so the kernel posts
-        // a real SIGCHLD — but the parent's SIGCHLD disposition is virtual
-        // (we never installed a real handler), so the real signal is
-        // ignored and would never wake this loop. Poll the kernel's own
-        // zombie list instead: a child in state Z has an exit status ready
-        // for the parent's wait4, which is exactly the moment Linux delivers
-        // SIGCHLD. This covers every death cause (exit, kill, fault) with
-        // no exit-path bookkeeping.
-        if has_zombie_child(t.real_tid) {
-            let mut signals = t.proc_.signals.lock().unwrap();
-            if signals.handler_of(SIGCHLD) > SIG_DFL {
-                signals.pending = sigaddset(signals.pending, SIGCHLD);
-            }
+    let pending = PendingSignalSuspend {
+        task: t,
+        old_mask,
+        cleanup_armed: AtomicBool::new(true),
+    };
+    if let Some(response) = pending.poll(k) {
+        Ok(response)
+    } else {
+        Err(PendingSyscall::SignalSuspend(pending))
+    }
+}
+
+/// Record virtual SIGCHLD when the host kernel exposes a zombie child.
+fn synthesize_pending_sigchld(t: &Task) {
+    // Sandbox children are real kernel children, but their parent's signal
+    // disposition is virtual. Observing the zombie list recreates the point
+    // at which native Linux would wake sigsuspend for SIGCHLD.
+    if has_zombie_child(t.real_tid) {
+        let mut signals = t.proc_.signals.lock().unwrap();
+        if signals.handler_of(SIGCHLD) > SIG_DFL {
+            signals.pending = sigaddset(signals.pending, SIGCHLD);
         }
-        let deliverable = {
-            let signals = t.proc_.signals.lock().unwrap();
-            signals.pending & !signals.mask
-        };
-        if deliverable != 0 {
-            // POSIX sigsuspend: the old mask is restored only AFTER the
-            // waking handler runs. Leave the temporary (new) mask in place
-            // so deliver_on_answer sees the signal as deliverable, and defer
-            // the restore to delivery time (see SignalState::suspend_restore).
-            let mut signals = t.proc_.signals.lock().unwrap();
-            signals.suspend_restore = Some(old_mask);
-            drop(signals);
-            // deliver_on_answer runs after we return, sees the pending
-            // signal, and answers EINTR with the trampoline staged.
-            return Response::ReturnErrno(errno::EINTR);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 

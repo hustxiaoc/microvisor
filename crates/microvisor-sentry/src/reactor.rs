@@ -15,8 +15,9 @@
 //! deadlines, fd readiness, and virtual signals, then sends the final seccomp
 //! response.
 //! This is not an async runtime: there are no futures, executors, or hidden
-//! blocking pools. Stage 12 introduced sleeps; Stage 14 adds readiness waits
-//! and blocking `accept(2)` continuations.
+//! blocking pools. Stage 12 introduced sleeps; Stage 14 adds readiness waits,
+//! blocking socket operations, and scalar/vectored virtual-pipe I/O
+//! continuations.
 
 use std::io;
 use std::os::fd::RawFd;
@@ -26,8 +27,12 @@ use std::time::Duration;
 
 use crate::seccomp;
 use crate::handlers::Kernel;
-use crate::pollables::{PendingEpollWait, PendingPoll};
-use crate::sock::{PendingAccept, PendingConnect, PendingRecv, PendingSelect};
+use crate::pollables::{
+    PendingEpollWait, PendingEventFdWrite, PendingPipeRead, PendingPipeWrite,
+    PendingPoll, PendingPollableRead,
+};
+use crate::signal::PendingSignalSuspend;
+use crate::sock::{PendingAccept, PendingConnect, PendingRecv, PendingSelect, PendingSend};
 use crate::time::PendingSleep;
 use crate::trace;
 
@@ -59,6 +64,18 @@ pub enum PendingSyscall {
     Connect(PendingConnect),
     /// A blocking socket `read(2)`, `recvfrom(2)`, or `recvmsg(2)`.
     Recv(PendingRecv),
+    /// A blocking socket `write(2)`, `sendto(2)`, or `sendmsg(2)`.
+    Send(PendingSend),
+    /// A blocking virtual-pipe `read(2)`.
+    PipeRead(PendingPipeRead),
+    /// A blocking virtual-pipe `write(2)`.
+    PipeWrite(PendingPipeWrite),
+    /// A blocking eventfd, timerfd, or signalfd `read(2)`.
+    PollableRead(PendingPollableRead),
+    /// A blocking eventfd `write(2)`.
+    EventFdWrite(PendingEventFdWrite),
+    /// An `rt_sigsuspend(2)` wait under a temporary signal mask.
+    SignalSuspend(PendingSignalSuspend),
 }
 
 impl PendingSyscall {
@@ -72,6 +89,12 @@ impl PendingSyscall {
             Self::Accept(accept) => accept.tid(),
             Self::Connect(connect) => connect.tid(),
             Self::Recv(recv) => recv.tid(),
+            Self::Send(send) => send.tid(),
+            Self::PipeRead(read) => read.tid(),
+            Self::PipeWrite(write) => write.tid(),
+            Self::PollableRead(read) => read.tid(),
+            Self::EventFdWrite(write) => write.tid(),
+            Self::SignalSuspend(suspend) => suspend.tid(),
         }
     }
 
@@ -86,6 +109,12 @@ impl PendingSyscall {
             Self::Accept(accept) => accept.poll(kernel),
             Self::Connect(connect) => connect.poll(kernel),
             Self::Recv(recv) => recv.poll(kernel),
+            Self::Send(send) => send.poll(kernel),
+            Self::PipeRead(read) => read.poll(kernel),
+            Self::PipeWrite(write) => write.poll(kernel),
+            Self::PollableRead(read) => read.poll(kernel),
+            Self::EventFdWrite(write) => write.poll(kernel),
+            Self::SignalSuspend(suspend) => suspend.poll(kernel),
         }
     }
 }
