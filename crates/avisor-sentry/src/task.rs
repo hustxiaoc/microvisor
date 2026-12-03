@@ -32,7 +32,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::Mutex;
 
-use avisor_abi::signal::{NSIG, SigAction, SigSet};
+use avisor_abi::signal::{NSIG, SigAction, SigSet, sigaddset, sigdelset, sigismember};
 
 use crate::fs::FdTable;
 use crate::loader::LoadPlan;
@@ -305,13 +305,25 @@ impl TaskTable {
         }
         let ppid = parent_of(tid).unwrap_or(1);
         let tgid = tgid_of(tid).unwrap_or(tid);
-        let (proc_, keepcaps) = match self.claim_snapshot(ppid, tgid) {
-            Some(snapshot) => snapshot,
+        let (proc_, keepcaps, creator) = match self.claim_snapshot(ppid, tgid) {
+            Some((proc_, keepcaps, parent)) => (proc_, keepcaps, Some(parent)),
             None => {
                 crate::trace!("task {tid}: no fork snapshot from ppid {ppid}; fallback process");
-                (Process::fallback(), false)
+                (Process::fallback(), false, None)
             }
         };
+        // Stage 17 per-thread signal state: a recycled tid starts clean,
+        // and a new task inherits its creator's blocked set (Linux: the
+        // mask is copied at clone/fork time; we copy at first sight of the
+        // child, which is equivalent for well-behaved creators).
+        {
+            let mut signals = proc_.signals.lock().unwrap();
+            signals.drop_thread(tid);
+            if let Some(parent) = creator {
+                let inherited = signals.mask_of(parent);
+                signals.set_mask(tid, inherited);
+            }
+        }
         let task = Arc::new(Task {
             real_tid: tid,
             real_tgid: tgid,
@@ -324,7 +336,8 @@ impl TaskTable {
         task
     }
 
-    /// Claim the snapshot queued for a new task. Two shapes:
+    /// Claim the snapshot queued for a new task, returning it together with
+    /// the creating task's tid (for signal-mask inheritance). Two shapes:
     ///
     /// - **fork/vfork**: `/proc/<tid>/stat`'s ppid IS the forking task's tid
     ///   — an exact match.
@@ -335,14 +348,14 @@ impl TaskTable {
     ///   concurrently by the same group may claim each other's snapshot —
     ///   harmless, because CLONE_THREAD snapshots are `Arc::clone`s of the
     ///   same shared Process.
-    fn claim_snapshot(&mut self, ppid: i32, child_tgid: i32) -> Option<(Arc<Process>, bool)> {
+    fn claim_snapshot(&mut self, ppid: i32, child_tgid: i32) -> Option<(Arc<Process>, bool, i32)> {
         if let Some(index) = self.pending.iter().position(|(parent, _, _)| *parent == ppid) {
-            return self.pending.remove(index).map(|(_, snapshot, keepcaps)| (snapshot, keepcaps));
+            return self.pending.remove(index).map(|(parent, snapshot, keepcaps)| (snapshot, keepcaps, parent));
         }
         let index = self.pending.iter().position(|(parent, _, _)| {
             self.tasks.get(parent).is_some_and(|p| p.real_tgid == child_tgid)
         })?;
-        self.pending.remove(index).map(|(_, snapshot, keepcaps)| (snapshot, keepcaps))
+        self.pending.remove(index).map(|(parent, snapshot, keepcaps)| (snapshot, keepcaps, parent))
     }
 
     /// Fetch an existing task.
@@ -355,14 +368,25 @@ impl TaskTable {
         self.tasks.keys().copied().collect()
     }
 
-    /// Remove a task (thread exit or eager `exit_group` cleanup).
+    /// Remove a task (thread exit or eager `exit_group` cleanup), dropping
+    /// its per-thread signal state.
     pub fn remove(&mut self, tid: i32) {
-        self.tasks.remove(&tid);
+        if let Some(t) = self.tasks.remove(&tid) {
+            t.proc_.signals.lock().unwrap().drop_thread(tid);
+        }
     }
 
     /// Remove every task of the given thread group (`exit_group`).
     pub fn remove_tgid(&mut self, tgid: i32) {
-        self.tasks.retain(|_, t| t.real_tgid != tgid);
+        let removed: Vec<i32> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.real_tgid == tgid)
+            .map(|(tid, _)| *tid)
+            .collect();
+        for tid in removed {
+            self.remove(tid);
+        }
     }
 
     /// Whether any sandbox task is still known — the run loop's termination
@@ -378,19 +402,24 @@ impl TaskTable {
 pub struct SignalState {
     /// Dispositions per signal, indexed `signo - 1`.
     pub actions: Vec<SigAction>,
-    /// The thread's blocked set. Linux keeps masks per-thread; Avisor's
-    /// thread support is minimal, so the mask is per-process (documented).
-    pub mask: SigSet,
-    /// Signals sent to the process that no handler has consumed yet.
+    /// Blocked sets, per thread (Stage 17: Linux keeps masks per-thread —
+    /// glibc's setxid rendezvous blocks everything in the CALLING thread
+    /// only, and a process-wide mask swallowed the broadcast). A tid with
+    /// no entry has an empty mask.
+    pub masks: BTreeMap<i32, SigSet>,
+    /// Signals sent to the process that no handler has consumed yet
+    /// (process-directed: `kill(2)` and friends).
     pub pending: SigSet,
-    /// Pending signals targeted at specific threads, by tid.
+    /// Pending signals targeted at specific threads, by tid
+    /// (`tkill`/`tgkill`) — per-thread because a broadcast to N threads
+    /// must deliver N times; a shared bit would coalesce (Stage 17).
     pub pending_thread: BTreeMap<i32, SigSet>,
     /// `sigaltstack`: `(sp, size)` when an alternate stack is installed.
     pub altstack: Option<(u64, u64, i32)>,
-    /// `rt_sigsuspend` semantics: the mask to restore once the waking signal
-    /// has been delivered (Linux restores the old mask only *after* the
-    /// handler runs; `deliver_on_answer` applies this at delivery time).
-    pub suspend_restore: Option<SigSet>,
+    /// `rt_sigsuspend` semantics: `(tid, mask)` to restore once the waking
+    /// signal has been delivered (Linux restores the old mask only *after*
+    /// the handler runs; `deliver_on_answer` applies this at delivery time).
+    pub suspend_restore: Option<(i32, SigSet)>,
     /// Absolute sandbox-uptime deadline for `ITIMER_REAL`, in nanoseconds.
     ///
     /// Linux interval timers are process-scoped and survive `execve(2)`.
@@ -405,7 +434,7 @@ impl Default for SignalState {
     fn default() -> Self {
         Self {
             actions: vec![SigAction::default(); NSIG],
-            mask: 0,
+            masks: BTreeMap::new(),
             pending: 0,
             pending_thread: BTreeMap::new(),
             altstack: None,
@@ -425,12 +454,66 @@ impl SignalState {
         self.actions[signo as usize - 1].handler
     }
 
+    /// The blocked set of thread `tid` (empty when it never set one).
+    pub fn mask_of(&self, tid: i32) -> SigSet {
+        self.masks.get(&tid).copied().unwrap_or(0)
+    }
+
+    /// Install `tid`'s blocked set (an empty set drops the entry).
+    pub fn set_mask(&mut self, tid: i32, mask: SigSet) {
+        if mask == 0 {
+            self.masks.remove(&tid);
+        } else {
+            self.masks.insert(tid, mask);
+        }
+    }
+
+    /// Every signal pending for `tid`: process-directed plus its own
+    /// thread-directed set.
+    pub fn pending_for(&self, tid: i32) -> SigSet {
+        self.pending | self.pending_thread.get(&tid).copied().unwrap_or(0)
+    }
+
+    /// Consume one delivered signal for `tid`: the thread-directed set has
+    /// priority (a directed send is for this thread specifically).
+    pub fn clear_pending(&mut self, tid: i32, signo: i32) {
+        if let Some(set) = self.pending_thread.get_mut(&tid)
+            && sigismember(*set, signo)
+        {
+            *set = sigdelset(*set, signo);
+            if *set == 0 {
+                self.pending_thread.remove(&tid);
+            }
+            return;
+        }
+        self.pending = sigdelset(self.pending, signo);
+    }
+
+    /// Record a pending signal: thread-directed for tkill/tgkill, shared
+    /// otherwise.
+    pub fn add_pending(&mut self, tid: i32, signo: i32, directed: bool) {
+        if directed {
+            let set = self.pending_thread.entry(tid).or_insert(0);
+            *set = sigaddset(*set, signo);
+        } else {
+            self.pending = sigaddset(self.pending, signo);
+        }
+    }
+
+    /// Drop per-thread state when a task dies (or before a recycled tid is
+    /// reused): its mask and any thread-directed pending signals.
+    pub fn drop_thread(&mut self, tid: i32) {
+        self.masks.remove(&tid);
+        self.pending_thread.remove(&tid);
+    }
+
     /// Fork semantics: pending signals are not inherited; dispositions and
-    /// the mask are.
+    /// the mask map are (the forking thread's entry is what matters — the
+    /// child task inherits it by tid at instantiation).
     fn clone_for_fork(&self) -> Self {
         Self {
             actions: self.actions.clone(),
-            mask: self.mask,
+            masks: self.masks.clone(),
             pending: 0,
             pending_thread: BTreeMap::new(),
             altstack: self.altstack,

@@ -242,7 +242,10 @@ fn reactor_loop(notify_raw: RawFd, receiver: Receiver<Command>, kernel: std::syn
                 notification_id,
                 syscall,
             }),
-            Ok(Command::CancelTask(tid)) => pending.retain(|entry| entry.syscall.tid() != tid),
+            Ok(Command::CancelTask(tid)) => {
+                pending.retain(|entry| entry.syscall.tid() != tid);
+                kernel.awaiting_answer.lock().unwrap().remove(&tid);
+            }
             Ok(Command::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -264,6 +267,7 @@ fn reactor_loop(notify_raw: RawFd, receiver: Receiver<Command>, kernel: std::syn
                 continue;
             };
             let entry = pending.swap_remove(index);
+            kernel.awaiting_answer.lock().unwrap().remove(&entry.syscall.tid());
             if let Err(error) = seccomp::respond(notify_raw, entry.notification_id, response)
                 && error.raw_os_error() != Some(libc::ENOENT)
             {

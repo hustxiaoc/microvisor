@@ -110,6 +110,68 @@ Integration tests (`cargo test --test syscalls stage17`):
 semantics, and `stage15_unix_ancillary_semantics` now exercises the virtual
 ucred path.
 
+## Redis as the forcing function (follow-up)
+
+Getting `redis-server` (Redis 8.10, Debian 13 rootfs) to serve from inside
+the container drove five more fixes, each a real kernel-behavior lesson:
+
+1. **`epoll_create(2)` (nr 213)** — redis's ae loop uses the legacy
+   interface; only `epoll_create1` existed. Now an alias with the `man 2`
+   `size > 0` validation.
+2. **`epoll_wait` maxevents cap removed** — the teaching cap of 1024
+   rejected redis's `maxclients + 128`; native rejects only
+   `maxevents <= 0`. The write is bounded by READY events, not maxevents.
+3. **The netstack pump** — smoltcp is poll-driven; nothing ingested frames
+   unless the guest made socket calls, so an inbound ARP/SYN sat unanswered
+   while redis slept in `epoll_wait` ("No route to host" from the host). A
+   supervisor thread now drives `poll_once` on packet-fd readability plus a
+   10 ms timer tick; reactor-parked socket waits observe the progress on
+   their next re-check.
+4. **Per-thread signal state** — glibc's `set*id` wrapper broadcasts
+   SIGSETXID (32) to every thread and futex-waits for acknowledgements. The
+   process-wide mask let the caller's "block everything" swallow the whole
+   broadcast, and the shared pending bit coalesced N directed sends into
+   one delivery — a guaranteed deadlock. `SignalState` now keeps `masks`
+   per tid and thread-directed `pending_thread` (with mask inheritance at
+   task instantiation, per-thread `rt_sigprocmask`/`rt_sigpending`/
+   `rt_sigsuspend`, signalfd reading the caller's sets, and exec keeping
+   only the surviving thread's mask).
+5. **The signal kick** — virtual signals pend until the target's next
+   trapped syscall, but a thread parked in a CONTINUE'd host wait (the
+   setxid futex) makes none. `deliver_to` now sends a real `SIGWINCH` whose
+   sandbox disposition is a no-op handler that performs one trapped
+   `getpid`; the answer path delivers the pending virtual signal. The kick
+   is suppressed for tasks with an in-flight notification
+   (`Kernel.awaiting_answer`, maintained by the workers and the reactor):
+   a real signal during a seccomp wait makes the guest syscall fail with a
+   spurious EINTR (`sig_hand`) and corrupts staged deliveries
+   (`sigsuspend` reactor) — both caught by the existing test suite.
+
+The result, verified from the host:
+
+```text
+$ python3 -c 'socket.create_connection(("10.0.1.2", 6379)) ...'
+PING  -> +PONG
+SET k v-on-avisor -> +OK
+GET k -> v-on-avisor
+LPUSH list a -> :1
+LRANGE list 0 -1 -> a
+```
+
+with the container started as:
+
+```bash
+sudo ip tuntap add dev mv-redis mode tap user $USER   # once
+sudo ip addr add 10.0.1.1/30 dev mv-redis && sudo ip link set mv-redis up
+./target/debug/avisor run --root /path/to/redis-rootfs \
+    --net tap:mv-redis=10.0.1.2/30,10.0.1.1 \
+    --env LC_ALL=C --env LANG=C --workdir /data \
+    /usr/local/bin/redis-server --port 6379 --bind 0.0.0.0 --dir /data
+```
+
+(`LC_ALL=C` because the minimal rootfs has no generated locales and the
+inherited host `LANG` makes Redis 8's startup locale check fail.)
+
 ## Known Limitations and Divergences
 
 - **Unmapped host gids show as `nogroup` (65534).** A rootless single-entry

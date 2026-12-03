@@ -640,6 +640,9 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
         }
         signals.pending = 0;
         signals.pending_thread.clear();
+        // Exec de-threads the process: only the surviving thread's mask
+        // remains meaningful (Linux keeps that thread's mask across exec).
+        signals.masks.retain(|tid, _| *tid == t.real_tid);
         drop(signals);
         *t.proc_.exe.lock().unwrap() = resolved.clone();
         *t.proc_.argv.lock().unwrap() = argv.clone();

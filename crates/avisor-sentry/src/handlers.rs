@@ -99,6 +99,13 @@ pub struct Kernel {
     /// behind `uname`, `sethostname`/`setdomainname`, and the
     /// /proc/sys/kernel and /sys/kernel hostname files.
     pub(crate) identity: std::sync::RwLock<crate::container::Identity>,
+    /// Tids with an in-flight trapped syscall — being dispatched by a
+    /// worker or parked in the reactor (Stage 17). Their next ANSWER path
+    /// delivers pending signals already, so the signal layer must not send
+    /// the real-SIGWINCH kick: a real signal landing during a seccomp wait
+    /// makes the guest syscall fail with a spurious EINTR and corrupts
+    /// staged deliveries (the sig_hand and sigsuspend tests caught both).
+    pub(crate) awaiting_answer: Mutex<std::collections::BTreeSet<i32>>,
 }
 
 impl Kernel {
@@ -127,6 +134,7 @@ impl Kernel {
             shared: Mutex::new(crate::shared::SharedState::new()),
             unix_sockets: Mutex::new(crate::sock::UnixSocketNamespace::default()),
             identity: std::sync::RwLock::new(prepared.identity.clone()),
+            awaiting_answer: Mutex::new(std::collections::BTreeSet::new()),
         }
     }
 
@@ -954,6 +962,15 @@ impl Kernel {
             SYS_TIMERFD_GETTIME => pollables::sys_timerfd_gettime(self, &t, a[0], a[1]),
             SYS_SIGNALFD4 => pollables::sys_signalfd4(&t, a[0], a[1], a[2], a[3] as i32),
             SYS_EPOLL_CREATE1 => pollables::sys_epoll_create1(self, &t, a[0] as i32),
+            SYS_EPOLL_CREATE => {
+                // Legacy epoll_create(size): size must be positive (man 2),
+                // then it is ignored — same instance as epoll_create1(0).
+                if (a[0] as i32) <= 0 {
+                    Response::ReturnErrno(errno::EINVAL)
+                } else {
+                    pollables::sys_epoll_create1(self, &t, 0)
+                }
+            }
             SYS_EPOLL_CTL => pollables::sys_epoll_ctl(self, &t, a[0], a[1] as i32, a[2], a[3]),
             // -- Virtualized: cwd and misc process state ---------------------
             SYS_CHDIR => pollables::sys_chdir(self, &t, a[0]),
@@ -2539,6 +2556,7 @@ fn syscall_name(nr: i32) -> String {
         SYS_TIMERFD_GETTIME => "timerfd_gettime",
         SYS_SIGNALFD4 => "signalfd4",
         SYS_EPOLL_CREATE1 => "epoll_create1",
+        SYS_EPOLL_CREATE => "epoll_create",
         SYS_EPOLL_CTL => "epoll_ctl",
         SYS_EPOLL_WAIT => "epoll_wait",
         SYS_EPOLL_PWAIT => "epoll_pwait",

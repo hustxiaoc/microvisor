@@ -347,6 +347,12 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
                     libc::_exit(127);
                 }
             }
+            // The signal-kick disposition (Stage 17; see signal_kick_handler).
+            if libc::signal(libc::SIGWINCH, signal_kick_handler as *const () as libc::sighandler_t)
+                == libc::SIG_ERR
+            {
+                libc::_exit(127);
+            }
         }
         // This branch never returns; every failure exits the process.
         let err = child_main(gofer_sock, net_fd, handoff, &plan, &prepared.argv, &prepared.envp);
@@ -526,6 +532,23 @@ fn container_home(client: &mut P9Client, uid: u32) -> String {
     "/".into()
 }
 
+/// The real SIGWINCH disposition inside the sandbox: a "signal kick"
+/// (Stage 17). Virtual signals pend until the target's next trapped
+/// syscall — but a thread parked in a CONTINUE'd host wait (a futex, a
+/// stdio read) makes no syscalls, so a handled signal (glibc's setxid
+/// rendezvous is the canonical victim) would never fire. `deliver_to`
+/// therefore sends a REAL SIGWINCH to the target: this no-op handler runs,
+/// its `getpid` traps, and the answer path delivers the pending virtual
+/// signal (`deliver_on_answer`). SIGWINCH is chosen because its default is
+/// "ignore" and the guest's `rt_sigaction` is virtual — the real
+/// disposition installed here can never be replaced by the guest.
+extern "C" fn signal_kick_handler(_sig: libc::c_int) {
+    // SAFETY: getpid takes no arguments; the trap-and-answer is the point.
+    unsafe {
+        libc::syscall(libc::SYS_getpid);
+    }
+}
+
 /// The child's launch sequence; returns an error string only on failure
 /// (success ends in `jump_to_entry`, which never returns).
 fn child_main(
@@ -695,6 +718,36 @@ impl Sandbox {
             crate::reactor::Reactor::start(self.notify.raw(), Arc::clone(&self.kernel));
         let reactor_handle = reactor.handle();
 
+        // The netstack pump (Stage 17): smoltcp is poll-driven — nothing
+        // ingests frames unless the guest makes socket calls, so an inbound
+        // ARP/SYN would sit unanswered while a server sleeps in epoll_wait
+        // (a redis container never saw its first connection attempt). The
+        // pump drives the stack on packet-fd readability plus a 10ms timer
+        // tick (retransmits, delayed ACKs); parked socket waits in the
+        // reactor observe the progress on their next re-check.
+        let pump = self.kernel.net.lock().unwrap().is_some().then(|| {
+            let kernel = Arc::clone(&self.kernel);
+            let shutdown = Arc::clone(&shutdown);
+            std::thread::spawn(move || {
+                while !shutdown.load(Ordering::Relaxed) {
+                    let fd = {
+                        let guard = kernel.net.lock().unwrap();
+                        match guard.as_ref() {
+                            Some(ns) => ns.raw_fd(),
+                            None => break,
+                        }
+                    };
+                    // Wait OUTSIDE the lock so guest socket operations are
+                    // never blocked behind the pump's poll.
+                    let _ = poll_readable(fd, 10);
+                    let mut guard = kernel.net.lock().unwrap();
+                    if let Some(ns) = guard.as_mut() {
+                        ns.poll_once();
+                    }
+                }
+            })
+        });
+
         let mut workers = Vec::with_capacity(worker_count);
         for id in 0..worker_count {
             let notify_raw = self.notify.raw();
@@ -806,6 +859,10 @@ impl Sandbox {
             std::thread::sleep(Duration::from_millis(10));
         }
         reactor.shutdown();
+        if let Some(pump) = pump {
+            // The pump notices the shutdown flag within one 10ms tick.
+            let _ = pump.join();
+        }
 
         // Shut the Gofer down: closing the 9P socket gives it EOF, and it
         // exits; we reap it so no zombie outlives the sandbox.
@@ -883,9 +940,16 @@ fn worker_loop(
             }
         }; // lock released here
         if let Some(notif) = notif {
+            // Stage 17: mark the task as awaiting its answer. The signal
+            // layer must not kick it with a real SIGWINCH — this answer
+            // path (or the reactor, once the notification is transferred)
+            // delivers pending signals already, and a real signal during a
+            // seccomp wait breaks the guest syscall with a spurious EINTR.
+            kernel.awaiting_answer.lock().unwrap().insert(notif.pid as i32);
             match kernel.dispatch(&notif) {
                 crate::reactor::DispatchResult::Immediate(response) => {
                     answer(notify_raw, notif.id, response);
+                    kernel.awaiting_answer.lock().unwrap().remove(&(notif.pid as i32));
                 }
                 crate::reactor::DispatchResult::Pending(pending) => {
                     if reactor.register(notif.id, pending).is_err() {
@@ -894,7 +958,10 @@ fn worker_loop(
                             notif.id,
                             Response::ReturnErrno(avisor_abi::errno::EINTR),
                         );
+                        kernel.awaiting_answer.lock().unwrap().remove(&(notif.pid as i32));
                     }
+                    // On successful registration the reactor owns the answer
+                    // and removes the mark when it responds.
                 }
             }
         }

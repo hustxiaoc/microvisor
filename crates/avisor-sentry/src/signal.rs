@@ -82,7 +82,7 @@ pub fn sys_kill(k: &Kernel, t: &Task, pid: i32, sig: i32) -> Response {
         return Response::ReturnErrno(errno::EINVAL);
     }
     if pid > 0 {
-        return deliver_to(k, pid, sig);
+        return deliver_to(k, pid, sig, false);
     }
     if pid == 0 || pid == -1 {
         let tids: Vec<i32> = {
@@ -101,7 +101,7 @@ pub fn sys_kill(k: &Kernel, t: &Task, pid: i32, sig: i32) -> Response {
         };
         let mut any = false;
         for tid in tids {
-            if !matches!(deliver_to(k, tid, sig), Response::ReturnErrno(errno::ESRCH)) {
+            if !matches!(deliver_to(k, tid, sig, false), Response::ReturnErrno(errno::ESRCH)) {
                 any = true;
             }
         }
@@ -124,7 +124,7 @@ pub fn sys_kill(k: &Kernel, t: &Task, pid: i32, sig: i32) -> Response {
         return Response::ReturnErrno(errno::ESRCH);
     }
     for tid in tids {
-        let _ = deliver_to(k, tid, sig);
+        let _ = deliver_to(k, tid, sig, false);
     }
     Response::ReturnValue(0)
 }
@@ -134,7 +134,7 @@ pub fn sys_tkill(k: &Kernel, _t: &Task, tid: i32, sig: i32) -> Response {
     if !valid_signo(sig) {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    deliver_to(k, tid, sig)
+    deliver_to(k, tid, sig, true)
 }
 
 /// `tgkill(tgid, tid, sig)` — tgid/tid must name a real thread group member.
@@ -144,19 +144,23 @@ pub fn sys_tgkill(k: &Kernel, _t: &Task, tgid: i32, tid: i32, sig: i32) -> Respo
     }
     let target = k.tasks.lock().unwrap().get(tid);
     match target {
-        Some(target) if target.real_tgid == tgid => deliver_to(k, tid, sig),
+        Some(target) if target.real_tgid == tgid => deliver_to(k, tid, sig, true),
         _ => Response::ReturnErrno(errno::ESRCH),
     }
 }
 
 /// Shared tail of the kill family: validate, apply the disposition, record
-/// the pending signal (handlers) or run the default action.
+/// the pending signal (handlers) or run the default action. `directed`
+/// distinguishes `tkill`/`tgkill` (the pending bit is recorded for the
+/// TARGET THREAD — a broadcast to N threads must deliver N times) from
+/// process-directed `kill` (any unblocked thread may take it).
 ///
 /// Linux defers BOTH handling and default actions for **blocked** signals:
 /// they become pending until unblocked. So the blocked check comes first —
 /// a blocked SIGTERM must not kill the task (the pollables fixture's
-/// block-then-signalfd pattern depends on this).
-fn deliver_to(k: &Kernel, tid: i32, sig: i32) -> Response {
+/// block-then-signalfd pattern depends on this). The mask is per-thread
+/// (Stage 17): only the TARGET's own blocked set defers delivery.
+fn deliver_to(k: &Kernel, tid: i32, sig: i32, directed: bool) -> Response {
     let target = match k.tasks.lock().unwrap().get(tid) {
         Some(target) => target,
         None => return Response::ReturnErrno(errno::ESRCH),
@@ -166,11 +170,11 @@ fn deliver_to(k: &Kernel, tid: i32, sig: i32) -> Response {
     }
     let (handler, blocked) = {
         let signals = target.proc_.signals.lock().unwrap();
-        (signals.handler_of(sig), sigismember(signals.mask, sig))
+        (signals.handler_of(sig), sigismember(signals.mask_of(tid), sig))
     };
     if blocked {
         let mut signals = target.proc_.signals.lock().unwrap();
-        signals.pending = sigaddset(signals.pending, sig);
+        signals.add_pending(tid, sig, directed);
         return Response::ReturnValue(0);
     }
     match handler {
@@ -180,8 +184,27 @@ fn deliver_to(k: &Kernel, tid: i32, sig: i32) -> Response {
             // Handler registered: record pending; it fires on the target's
             // next trapped syscall (see deliver_on_answer).
             let mut signals = target.proc_.signals.lock().unwrap();
-            signals.pending = sigaddset(signals.pending, sig);
+            signals.add_pending(tid, sig, directed);
+            drop(signals);
             trace!("signal {sig} pending on tid {tid}");
+            // Stage 17: kick the target out of any CONTINUE'd host wait
+            // (futex, stdio read) so that "next trapped syscall" actually
+            // happens — the real SIGWINCH runs the no-op kick handler whose
+            // getpid traps, and the answer path delivers the signal. Native
+            // semantics: a handled signal interrupts an interruptible wait.
+            // A target with an in-flight notification must NOT be kicked:
+            // its answer path delivers pending signals already, and a real
+            // signal during a seccomp wait makes the guest syscall fail
+            // with a spurious EINTR (sig_hand) or corrupts a staged
+            // delivery (sigsuspend reactor).
+            // SAFETY: tgkill on our own sandbox thread; the real SIGWINCH
+            // disposition is our kick handler, which the guest cannot
+            // replace (its rt_sigaction is virtual).
+            if !k.awaiting_answer.lock().unwrap().contains(&tid) {
+                unsafe {
+                    libc::tgkill(target.real_tgid, target.real_tid, libc::SIGWINCH);
+                }
+            }
             Response::ReturnValue(0)
         }
     }
@@ -305,18 +328,20 @@ pub fn sys_rt_sigprocmask(
     };
     let mut signals = t.proc_.signals.lock().unwrap();
     if oldset != 0
-        && let Err(e) = child_mem::write(t.mem_pid(), oldset, &signals.mask.to_le_bytes())
+        && let Err(e) = child_mem::write(t.mem_pid(), oldset, &signals.mask_of(t.real_tid).to_le_bytes())
     {
         return Response::ReturnErrno(errno_of(&e));
     }
     if set != 0 {
         let sanitized = sigdelset(sigdelset(new_set, SIGKILL), SIGSTOP);
-        match how as i32 {
-            SIG_BLOCK => signals.mask |= sanitized,
-            SIG_UNBLOCK => signals.mask &= !sanitized,
-            SIG_SETMASK => signals.mask = sanitized,
+        let cur = signals.mask_of(t.real_tid);
+        let next = match how as i32 {
+            SIG_BLOCK => cur | sanitized,
+            SIG_UNBLOCK => cur & !sanitized,
+            SIG_SETMASK => sanitized,
             _ => unreachable!(),
-        }
+        };
+        signals.set_mask(t.real_tid, next);
     }
     Response::ReturnValue(0)
 }
@@ -328,7 +353,7 @@ pub fn sys_rt_sigpending(k: &Kernel, t: &Task, set: u64, sigsetsize: u64) -> Res
         return Response::ReturnErrno(errno::EINVAL);
     }
     let signals = t.proc_.signals.lock().unwrap();
-    let blocked_pending = signals.pending & signals.mask;
+    let blocked_pending = signals.pending_for(t.real_tid) & signals.mask_of(t.real_tid);
     drop(signals);
     match child_mem::write(t.mem_pid(), set, &blocked_pending.to_le_bytes()) {
         Ok(()) => Response::ReturnValue(0),
@@ -402,7 +427,7 @@ impl PendingSignalSuspend {
         }
         {
             let mut signals = self.task.proc_.signals.lock().unwrap();
-            signals.suspend_restore = Some(self.old_mask);
+            signals.suspend_restore = Some((self.task.real_tid, self.old_mask));
         }
         let response = deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR));
         let delivered = {
@@ -436,10 +461,10 @@ impl Drop for PendingSignalSuspend {
         }
         // Registration failure, invalid notification, task cancellation, and
         // reactor shutdown all destroy the continuation without delivery.
-        // None may leave the process-wide teaching-model mask suspended.
+        // None may leave the thread's mask suspended.
         let mut signals = self.task.proc_.signals.lock().unwrap();
-        signals.mask = self.old_mask;
-        if signals.suspend_restore == Some(self.old_mask) {
+        signals.set_mask(self.task.real_tid, self.old_mask);
+        if signals.suspend_restore == Some((self.task.real_tid, self.old_mask)) {
             signals.suspend_restore = None;
         }
     }
@@ -462,8 +487,8 @@ pub fn sys_rt_sigsuspend(
     };
     let old_mask = {
         let mut signals = t.proc_.signals.lock().unwrap();
-        let old = signals.mask;
-        signals.mask = new_mask;
+        let old = signals.mask_of(t.real_tid);
+        signals.set_mask(t.real_tid, new_mask);
         old
     };
     let pending = PendingSignalSuspend {
@@ -518,7 +543,7 @@ fn has_zombie_child(tid: i32) -> bool {
 /// and by `deliver_on_answer` below.
 pub fn deliverable_pending(t: &Task) -> bool {
     let signals = t.proc_.signals.lock().unwrap();
-    signals.pending & !signals.mask != 0
+    signals.pending_for(t.real_tid) & !signals.mask_of(t.real_tid) != 0
 }
 
 /// Wrap the computed answer: if the task has a deliverable pending signal,
@@ -532,7 +557,7 @@ pub fn deliver_on_answer(t: &Task, response: Response) -> Response {
     }
     let (signo, action) = {
         let signals = t.proc_.signals.lock().unwrap();
-        let deliverable = signals.pending & !signals.mask;
+        let deliverable = signals.pending_for(t.real_tid) & !signals.mask_of(t.real_tid);
         if deliverable == 0 {
             return response;
         }
@@ -545,13 +570,16 @@ pub fn deliver_on_answer(t: &Task, response: Response) -> Response {
     // hook we get).
     {
         let mut signals = t.proc_.signals.lock().unwrap();
-        if let Some(old) = signals.suspend_restore.take() {
-            signals.mask = old;
+        if let Some((tid, old)) = signals.suspend_restore
+            && tid == t.real_tid
+        {
+            signals.suspend_restore = None;
+            signals.set_mask(tid, old);
         }
     }
     if action.handler <= SIG_IGN {
         let mut signals = t.proc_.signals.lock().unwrap();
-        signals.pending = sigdelset(signals.pending, signo);
+        signals.clear_pending(t.real_tid, signo);
         drop(signals);
         if action.handler == SIG_DFL {
             default_action(t, signo);
@@ -583,7 +611,7 @@ pub fn deliver_on_answer(t: &Task, response: Response) -> Response {
 fn stage_signal(t: &Task, signo: i32, action: &SigAction) {
     {
         let mut signals = t.proc_.signals.lock().unwrap();
-        signals.pending = sigdelset(signals.pending, signo);
+        signals.clear_pending(t.real_tid, signo);
     }
     let info = SigInfo::user(signo, t.real_tid, 0);
 

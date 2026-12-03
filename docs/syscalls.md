@@ -28,6 +28,16 @@ Legend:
 | `capget`, `capset` | 125, 126 | 🟡 | Derived from the virtual euid: root reports/keeps the full effective+permitted set; individual cap sets are not tracked. |
 | Unix `SCM_CREDENTIALS` | (ancillary) | ✅ | Carries the virtual euid/egid, consistent with `getuid`. |
 | `statx` | 332 | 🟡 | Now accepts `AT_NO_AUTOMOUNT` (glibc's lstat) and answers for synthetic mounts and container files; mask stays advisory. |
+| `epoll_create` | 213 | ✅ | Legacy alias of `epoll_create1(0)` with the `man 2` `size > 0` check (redis's ae loop uses it). |
+| `epoll_wait`, `epoll_pwait` | 232, 271 | ✅ | The `maxevents <= 1024` teaching cap is gone (native rejects only `maxevents <= 0`); redis passes `maxclients + 128`. |
+
+Signal delivery gained two Stage 17 mechanisms: **per-thread masks and
+thread-directed pending sets** (glibc's setxid broadcast requires both), and
+the **signal kick** — a real `SIGWINCH` whose sandbox disposition is a no-op
+handler performing one trapped `getpid`, sent to targets blocked in
+CONTINUE'd host waits so pending virtual signals actually deliver. Tasks
+with an in-flight notification are never kicked (their answer path delivers;
+a real signal during a seccomp wait would corrupt the syscall with EINTR).
 
 File-ownership presentation: the Gofer translates stat uid/gid for the
 rootless view — files the host user owns appear `0:0`, unmapped host ids

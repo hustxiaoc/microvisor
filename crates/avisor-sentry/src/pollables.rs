@@ -936,12 +936,12 @@ pub fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response
                 let mask = state.lock().unwrap().mask;
                 let info = {
                     let mut signals = t.proc_.signals.lock().unwrap();
-                    let hit = signals.pending & mask;
+                    let hit = signals.pending_for(t.real_tid) & mask;
                     if hit == 0 {
                         None
                     } else {
                         let signo = hit.trailing_zeros() as i32 + 1;
-                        signals.pending = sigdelset(signals.pending, signo);
+                        signals.clear_pending(t.real_tid, signo);
                         let sender = signals
                             .pending_thread
                             .iter()
@@ -1226,7 +1226,7 @@ fn pollable_read_snapshot(
             let mask = state.lock().unwrap().mask;
             drop(files);
             let mut signals = task.proc_.signals.lock().unwrap();
-            let hit = signals.pending & mask;
+            let hit = signals.pending_for(task.real_tid) & mask;
             if hit == 0 {
                 return PollableSnapshot::Pending;
             }
@@ -1241,7 +1241,7 @@ fn pollable_read_snapshot(
             if let Err(error) = output.write_record(task, &bytes) {
                 return PollableSnapshot::Complete(Response::ReturnErrno(error));
             }
-            signals.pending = sigdelset(signals.pending, signo);
+            signals.clear_pending(task.real_tid, signo);
             PollableSnapshot::Complete(Response::ReturnValue(128))
         }
     }
@@ -3089,7 +3089,11 @@ pub fn sys_epoll_wait(
     timeout_ms: i32,
 ) -> Result<Response, PendingSyscall> {
     let epfd = epfd as u32 as i32;
-    if maxevents == 0 || maxevents > 1024 {
+    // Native epoll_wait rejects only maxevents <= 0; there is no upper
+    // bound (redis passes maxclients+128, far above the old 1024 teaching
+    // cap). The write below is bounded by the number of READY events, not
+    // by maxevents, so no huge buffer is ever produced.
+    if maxevents == 0 {
         return Ok(Response::ReturnErrno(errno::EINVAL));
     }
     let deadline = if timeout_ms < 0 {

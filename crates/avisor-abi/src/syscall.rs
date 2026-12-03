@@ -234,6 +234,10 @@ pub const SYS_SETSID: i32 = 112;
 pub const SYS_GETSID: i32 = 124;
 /// `epoll_create1(flags)`.
 pub const SYS_EPOLL_CREATE1: i32 = 291;
+/// `epoll_create(size)` — the legacy pre-`epoll_create1` interface (still
+/// used by e.g. redis's ae event loop); `size > 0` is validated per
+/// `man 2 epoll_create` and then ignored, exactly like modern kernels.
+pub const SYS_EPOLL_CREATE: i32 = 213;
 /// `epoll_ctl(epfd, op, fd, event)`.
 pub const SYS_EPOLL_CTL: i32 = 233;
 /// `epoll_wait(epfd, events, maxevents, timeout)`.
