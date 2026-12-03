@@ -142,8 +142,9 @@ read-only start failure (`stage16_workdir_creation_and_read_only_failure`).
 
 ## Known Limitations and Divergences
 
-- **No real PID/USER namespaces.** `getpid`/`getuid` still CONTINUE to the
-  host values; presenting pid 1 / uid 0 to the guest is a future stage.
+- **No real PID/USER namespaces.** Stage 17 virtualizes credentials and Stage
+  19 virtualizes process IDs in the Sentry rather than wrapping tasks in host
+  namespaces.
 - **EROFS precedes existence checks.** On a read-only mount we return
   `EROFS` even where native Linux would first report `ENOENT` (e.g.
   `unlink` of a nonexistent file) — the check runs before the backing store

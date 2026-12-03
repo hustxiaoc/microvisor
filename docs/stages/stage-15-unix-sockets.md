@@ -230,8 +230,8 @@ cargo test --workspace -- --test-threads=1
 - Datagram disconnect through `connect(AF_UNSPEC)` and all sequenced-packet
   Unix sockets remain unavailable.
 - Ancillary types other than `SCM_RIGHTS` and `SCM_CREDENTIALS` are refused.
-- Credentials expose real pid/uid/gid because Avisor has no pid or user
-  namespace virtualization.
+- Credentials expose the Sentry's virtual pid/uid/gid, matching the Stage 17
+  credential model and Stage 19 PID namespace.
 - `shutdown(2)` cannot half-close a Unix stream endpoint yet.
 - A full listen queue returns `EAGAIN`; native blocking connect would wait for
   backlog capacity.

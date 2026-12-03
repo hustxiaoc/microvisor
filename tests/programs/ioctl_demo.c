@@ -7,6 +7,8 @@
 //  4. pipes answer FIONREAD with the buffered count on either end;
 //  5. regular files answer FIONREAD with size - position;
 //  6. a pipe is not a tty: TIOCGWINSZ and unknown ioctls fail ENOTTY.
+//  7. terminal foreground-process-group IDs use the virtual PID namespace
+//     on both stdin and a duplicated tty descriptor.
 // Exit code 0 + "ioctl ok" means every check passed.
 
 #define _GNU_SOURCE
@@ -68,6 +70,13 @@ int main(void) {
     if (guarded.term.c_lflag & (ICANON | ECHO)) return 28;
     guarded.term.c_lflag = raw_saved_lflag;
     if (ioctl(255, TCSETS, &guarded.term) != 0) return 29;
+
+    pid_t process_group = getpgrp();
+    if (process_group != 1) return 30;
+    if (tcgetpgrp(0) != process_group) return 31;
+    if (tcgetpgrp(255) != process_group) return 32;
+    if (tcsetpgrp(0, process_group) != 0) return 33;
+    if (tcsetpgrp(255, process_group) != 0) return 34;
     close(255);
 
     int p[2];

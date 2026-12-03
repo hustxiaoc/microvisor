@@ -83,7 +83,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | Unix-datagram naming/options/ioctl | 51, 52, 55, 16 | 🟡 | Bound and connected names are reported; unnamed socket pairs report family-only names. `SO_TYPE` returns `SOCK_DGRAM`, `SO_ERROR` returns zero, and `FIONREAD` reports the first queued packet length. |
 | Unix `sendmsg`, `recvmsg` | 46, 47 | ✅ | Stream and datagram iovecs use the reactor-backed Unix transport paths. Datagrams preserve destination/source names and `MSG_TRUNC`; stream controls are anchored to the first associated byte. |
 | Unix `SCM_RIGHTS` | 46, 47 | ✅ | Sends clone virtual fd slots at send time; receives install lowest-free virtual fds transactionally. `MSG_CMSG_CLOEXEC`, partial control-buffer delivery, `MSG_CTRUNC`, descriptor sharing, and dropped excess rights are preserved without exposing host fds. |
-| Unix `SCM_CREDENTIALS` / `SO_PASSCRED` | 46, 47, 54, 55 | ✅ | Receivers enabling `SO_PASSCRED` obtain sender real pid/uid/gid, matching Avisor's non-user-namespaced identity model. Explicit credentials must exactly match the sender; the option round-trips through `getsockopt`. |
+| Unix `SCM_CREDENTIALS` / `SO_PASSCRED` | 46, 47, 54, 55 | ✅ | Receivers enabling `SO_PASSCRED` obtain the sender's virtual pid/uid/gid. Explicit credentials must exactly match the sender; the option round-trips through `getsockopt`. |
 
 ## Stage 14 coverage (additions)
 
@@ -179,18 +179,19 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `mount`, `umount2` | 165, 166 | ⛔ | `EPERM` — the native unprivileged answer; no tmpfs virtualization. |
 | `unshare`, `setns` | 272, 308 | ⛔ | `ENOSYS` by design (namespaces). |
 | `/dev/null`, `/dev/zero` | via `openat` | ✅ | Virtual device nodes in the Sentry; no host device touched. |
-| `/dev/tty` | via `openat` | ✅ | Supervisor-owned host fd (`FdEntry::Tty`); terminal ioctls performed supervisor-side; `ENXIO` when the CLI has no controlling terminal. |
-| `getpgrp` | 111 | 🔁 | Real process group (busybox job-control init compares it against `tcgetpgrp`). |
+| `/dev/tty` | via `openat` | ✅ | Supervisor-owned host fd (`FdEntry::Tty`); terminal ioctls are performed supervisor-side; `TIOCGPGRP`, `TIOCSPGRP`, and `TIOCGSID` translate virtual IDs while retaining host-backed job control; `ENXIO` when the CLI has no controlling terminal. |
+| `getpgrp`, `getpgid`, `setpgid`, `getsid`, `setsid` | 111, 121, 109, 124, 112 | 🟡 | Host process-group/session operations execute under the lifecycle tracer; PID arguments and positive results are translated through the Sentry PID namespace. Terminal foreground-group ioctls use the same translation. |
 | `mkdir`, `rmdir`, `unlink` (legacy nrs) | 83, 84, 87 | ✅ | Aliases of the `*at` handlers; `mkdir("/")` is `EEXIST`. |
 
 ## Stage 4 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `clone`, `fork`, `vfork`, `clone3` | 56–58, 435 | 🟡 | Real clone plus virtual fd/state snapshot; namespace flags refused; `clone3` returns `ENOSYS`. vfork waits until exit. |
+| `clone`, `fork`, `vfork`, `clone3` | 56–58, 435 | 🟡 | The host creates the real task, while the Sentry allocates monotonic virtual PIDs/TIDs starting at 1 and rewrites parent-visible results through the narrow lifecycle tracer. Namespace flags are refused; `clone3` returns `ENOSYS`; vfork waits until exit. |
 | `execve` | 59 | 🟡 | Static ELF via Gofer and in-process trampoline; no native exec. |
-| `wait4`, `waitid`, `exit`, `exit_group` | 61, 247, 60, 231 | 🔁 | Real parent/child relationships and exit-status encoding; exit drops tracked tasks. |
-| `kill`, `tkill`, `tgkill` | 62, 200, 234 | 🟡 | Virtual dispositions for tracked tasks; caught signals delivered at notification boundaries. |
+| `wait4`, `waitid`, `exit`, `exit_group` | 61, 247, 60, 231 | 🟡 | Real parent/child relationships and exit-status encoding remain host-backed; selectors, returned child PIDs, and `waitid` `si_pid` are translated to virtual IDs. |
+| `getpid`, `getppid`, `gettid` | 39, 110, 186 | ✅ | Sentry-owned IDs: init is PID/TID 1 with PPID 0; processes and threads receive monotonic namespace-local IDs. |
+| `kill`, `tkill`, `tgkill` | 62, 200, 234 | 🟡 | Positive PID/TID arguments resolve through the virtual namespace; virtual dispositions for tracked tasks are delivered at notification boundaries. |
 | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending` | 13, 14, 127 | 🟡 | Native x86-64 wire layout, toy per-process signal state. |
 | `rt_sigreturn` | 15 | 🔁 | Kernel restores its own unmodified context. |
 | `rt_sigsuspend`, `sigaltstack` | 130, 131 | 🟡 | Suspend uses the Stage 14 reactor with old-mask restoration; alternate-stack metadata is stored but not used for delivery. |
@@ -198,7 +199,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, and one pending signal per read; blocking eventfd reads/writes and timerfd/signalfd reads use the Stage 14 reactor; no complete timer clock/flag support. |
 | `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, inherited host descriptors preserve requested read/write readiness, `epoll_pwait` mask ignored. |
 | `chdir`, `fchdir`, `getcwd`, `umask`, `ioctl` | 80, 81, 79, 95, 16 | 🟡 | Virtual cwd and umask; narrow ioctl subset. |
-| `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat` | 257, 0, 5, 267 | 🟡 | Synthetic read-only files; see the [Stage 4 design notes](design/stage-4-boundaries.md). |
+| `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat`, `getdents64` | 257, 0, 5, 267, 217 | 🟡 | Synthetic read-only files; `/proc` enumerates namespace-local process leaders and reports virtual PID/TGID/PPID/process-group fields. See the [Stage 19 design notes](design/stage-19-virtual-pid-namespace.md). |
 
 ## Stage 3 coverage (additions)
 

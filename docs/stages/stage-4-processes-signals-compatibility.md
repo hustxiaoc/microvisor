@@ -13,9 +13,11 @@ and [design boundaries](../design/stage-4-boundaries.md).
 ## From fork to a working pipeline
 
 Linux performs `clone` and keeps the real parent/child relationship. The Sentry
-snapshots the virtual resource table when it continues the syscall; on the
-child's first notification it selects the snapshot using procfs parent
-metadata. All descendants inherit the same seccomp listener. In contrast,
+snapshots the virtual resource table before the host executes the syscall; on
+the child's first notification it selects the snapshot using procfs parent
+metadata. All descendants inherit the same seccomp listener. Stage 19 later
+added namespace-local PID allocation and narrow clone/wait return translation.
+In contrast,
 [gVisor](https://github.com/google/gvisor/blob/master/pkg/sentry/syscalls/linux/sys_clone.go)
 creates tasks in its own kernel model.
 

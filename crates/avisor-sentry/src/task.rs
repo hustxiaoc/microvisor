@@ -10,10 +10,12 @@
 //!   are the unit of sharing: `clone(CLONE_VM)` shares the memory model,
 //!   `clone(CLONE_FILES)` the fd table, `clone(CLONE_SIGHAND)` the signal
 //!   table. Non-shared parts are deep-copied at fork time.
-//! - A **Task** is one schedulable thread: a real kernel tid plus an `Arc`
-//!   to its Process. Sandbox tasks are *real* host tasks (Stage 4 answers
-//!   `clone` with `CONTINUE`, so the kernel does the real clone and pids are
-//!   real — see the stage document for why virtual pids were rejected).
+//! - A **Task** is one schedulable thread: a real host tid used only by the
+//!   platform plus a Sentry-owned virtual tid/tgid visible to the guest.
+//!   This mirrors gVisor's PID namespace
+//!   ([`pkg/sentry/kernel/pid_namespace.go`](https://github.com/google/gvisor/blob/master/pkg/sentry/kernel/pid_namespace.go)):
+//!   init is virtual PID 1, forked processes receive new tgids, and threads
+//!   receive distinct tids in their process leader's tgid.
 //!
 //! ## The fork-snapshot protocol
 //!
@@ -29,8 +31,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 
 use avisor_abi::signal::{NSIG, SigAction, SigSet, sigaddset, sigdelset, sigismember};
 
@@ -136,7 +138,13 @@ impl Process {
     /// Build the process state for a freshly loaded image. `creds` is the
     /// container's initial virtual identity (Stage 17: root by default,
     /// `--user` otherwise).
-    pub fn from_plan(plan: &LoadPlan, files: FdTable, exe: String, argv: Vec<String>, creds: Creds) -> Arc<Self> {
+    pub fn from_plan(
+        plan: &LoadPlan,
+        files: FdTable,
+        exe: String,
+        argv: Vec<String>,
+        creds: Creds,
+    ) -> Arc<Self> {
         Arc::new(Self {
             mem: Mutex::new(ToyMemory::from_plan(plan)),
             files: Mutex::new(files),
@@ -242,8 +250,14 @@ pub struct Task {
     /// `process_vm_*` access (the Sentry is an ancestor of every sandbox
     /// task, so the descendant check passes for the whole tree).
     pub real_tid: libc::pid_t,
-    /// Real thread-group id (what `getpid()` CONTINUEs return).
+    /// Real thread-group id used only for host lifecycle operations.
     pub real_tgid: libc::pid_t,
+    /// Guest-visible thread ID allocated by the Sentry PID namespace.
+    pub virtual_tid: i32,
+    /// Guest-visible thread-group ID (`getpid(2)`).
+    pub virtual_tgid: i32,
+    /// Guest-visible parent process ID (`getppid(2)`), or zero for init.
+    pub virtual_parent_tgid: i32,
     /// The process this task belongs to.
     pub proc_: Arc<Process>,
     /// `PR_SET_NAME` storage (the task's comm, 16 bytes NUL-padded).
@@ -277,24 +291,111 @@ pub fn default_comm() -> [u8; 16] {
 }
 
 /// The pid↔task registry plus the fork-snapshot queue.
-#[derive(Default)]
 pub struct TaskTable {
     /// Live tasks by real tid.
     tasks: BTreeMap<i32, Arc<Task>>,
-    /// `(parent_tid, snapshot)` taken at clone time, claimed FIFO by the
-    /// child's first notification.
-    pending: VecDeque<(i32, Arc<Process>, bool)>,
+    /// Guest-visible tid to real-tid mapping. The reverse direction is the
+    /// `tasks` map itself, so both lookups remain explicit and auditable.
+    virtual_to_real: BTreeMap<i32, i32>,
+    /// Historical real process leader to virtual tgid mapping. Entries
+    /// survive task removal so `wait4(2)` can translate the PID after the
+    /// child has become a zombie and disappeared from the live task table.
+    real_to_virtual_process: BTreeMap<i32, i32>,
+    /// Historical virtual tgid to real process leader mapping. Clone exit
+    /// binds this before the child runs, and the entry survives live-task
+    /// removal so a parent can still select an already-exited child in
+    /// `wait4(2)` or `waitid(2)`.
+    virtual_to_real_process: BTreeMap<i32, i32>,
+    /// Next never-before-used virtual task ID. IDs start at 1; reuse is
+    /// intentionally deferred because PID wraparound is irrelevant at the
+    /// learning sandbox's scale and monotonic IDs simplify diagnostics.
+    next_virtual_id: i32,
+    /// Clone snapshots reserved before the host clone executes. Reserving
+    /// the virtual ID at syscall entry gives the lifecycle return translator
+    /// the exact value that the parent must observe at syscall exit.
+    pending: VecDeque<PendingTask>,
+}
+
+/// State reserved for one kernel-created child before its first trapped call.
+struct PendingTask {
+    parent_real_tid: i32,
+    process: Arc<Process>,
+    keepcaps: bool,
+    virtual_tid: i32,
+    virtual_tgid: i32,
+    virtual_parent_tgid: i32,
+}
+
+impl Default for TaskTable {
+    fn default() -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+            virtual_to_real: BTreeMap::new(),
+            real_to_virtual_process: BTreeMap::new(),
+            virtual_to_real_process: BTreeMap::new(),
+            next_virtual_id: 1,
+            pending: VecDeque::new(),
+        }
+    }
 }
 
 impl TaskTable {
     /// Register the init task at spawn.
     pub fn register_init(&mut self, task: Arc<Task>) {
+        self.next_virtual_id = self.next_virtual_id.max(task.virtual_tid.saturating_add(1));
+        self.virtual_to_real.insert(task.virtual_tid, task.real_tid);
+        self.real_to_virtual_process
+            .insert(task.real_tgid, task.virtual_tgid);
+        self.virtual_to_real_process
+            .insert(task.virtual_tgid, task.real_tgid);
         self.tasks.insert(task.real_tid, task);
     }
 
-    /// Queue a fork snapshot taken when a clone was CONTINUE'd.
-    pub fn queue_fork_child(&mut self, parent_tid: i32, snapshot: Arc<Process>, keepcaps: bool) {
-        self.pending.push_back((parent_tid, snapshot, keepcaps));
+    /// Reserve an identity and queue a clone snapshot.
+    ///
+    /// Returns the guest-visible child tid (also the tgid for a new process).
+    pub fn queue_fork_child(
+        &mut self,
+        parent: &Task,
+        snapshot: Arc<Process>,
+        keepcaps: bool,
+        thread: bool,
+    ) -> i32 {
+        let virtual_tid = self.allocate_virtual_id();
+        let virtual_tgid = if thread {
+            parent.virtual_tgid
+        } else {
+            virtual_tid
+        };
+        self.pending.push_back(PendingTask {
+            parent_real_tid: parent.real_tid,
+            process: snapshot,
+            keepcaps,
+            virtual_tid,
+            virtual_tgid,
+            virtual_parent_tgid: parent.virtual_tgid,
+        });
+        virtual_tid
+    }
+
+    /// Bind a successfully created host process to its reserved virtual PID.
+    ///
+    /// Clone threads do not call this because their virtual tid is not a
+    /// process selector and their tgid already maps to the existing leader.
+    pub fn bind_process_id(&mut self, virtual_tgid: i32, real_tgid: i32) {
+        self.virtual_to_real_process.insert(virtual_tgid, real_tgid);
+        self.real_to_virtual_process.insert(real_tgid, virtual_tgid);
+    }
+
+    /// Drop a reservation after the host clone syscall failed.
+    pub fn cancel_fork_child(&mut self, virtual_tid: i32) {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.virtual_tid == virtual_tid)
+        {
+            self.pending.remove(index);
+        }
     }
 
     /// Look up the task for a notification source tid, instantiating it from
@@ -305,11 +406,19 @@ impl TaskTable {
         }
         let ppid = parent_of(tid).unwrap_or(1);
         let tgid = tgid_of(tid).unwrap_or(tid);
-        let (proc_, keepcaps, creator) = match self.claim_snapshot(ppid, tgid) {
-            Some((proc_, keepcaps, parent)) => (proc_, keepcaps, Some(parent)),
+        let pending = match self.claim_snapshot(ppid, tgid) {
+            Some(pending) => pending,
             None => {
                 crate::trace!("task {tid}: no fork snapshot from ppid {ppid}; fallback process");
-                (Process::fallback(), false, None)
+                let virtual_tid = self.allocate_virtual_id();
+                PendingTask {
+                    parent_real_tid: ppid,
+                    process: Process::fallback(),
+                    keepcaps: false,
+                    virtual_tid,
+                    virtual_tgid: virtual_tid,
+                    virtual_parent_tgid: 0,
+                }
             }
         };
         // Stage 17 per-thread signal state: a recycled tid starts clean,
@@ -317,22 +426,33 @@ impl TaskTable {
         // mask is copied at clone/fork time; we copy at first sight of the
         // child, which is equivalent for well-behaved creators).
         {
-            let mut signals = proc_.signals.lock().unwrap();
+            let mut signals = pending.process.signals.lock().unwrap();
             signals.drop_thread(tid);
-            if let Some(parent) = creator {
-                let inherited = signals.mask_of(parent);
-                signals.set_mask(tid, inherited);
-            }
+            let inherited = signals.mask_of(pending.parent_real_tid);
+            signals.set_mask(tid, inherited);
         }
         let task = Arc::new(Task {
             real_tid: tid,
             real_tgid: tgid,
-            proc_,
+            virtual_tid: pending.virtual_tid,
+            virtual_tgid: pending.virtual_tgid,
+            virtual_parent_tgid: pending.virtual_parent_tgid,
+            proc_: pending.process,
             comm: std::sync::Mutex::new(default_comm()),
-            keepcaps: AtomicBool::new(keepcaps),
+            keepcaps: AtomicBool::new(pending.keepcaps),
         });
+        self.virtual_to_real.insert(task.virtual_tid, tid);
+        self.real_to_virtual_process
+            .insert(task.real_tgid, task.virtual_tgid);
+        self.virtual_to_real_process
+            .insert(task.virtual_tgid, task.real_tgid);
         self.tasks.insert(tid, Arc::clone(&task));
-        crate::trace!("task {tid} instantiated (tgid {tgid}, {} pending snapshots left)", self.pending.len());
+        crate::trace!(
+            "task real={tid}/{tgid} virtual={}/{} instantiated ({} pending snapshots left)",
+            task.virtual_tid,
+            task.virtual_tgid,
+            self.pending.len()
+        );
         task
     }
 
@@ -348,19 +468,60 @@ impl TaskTable {
     ///   concurrently by the same group may claim each other's snapshot —
     ///   harmless, because CLONE_THREAD snapshots are `Arc::clone`s of the
     ///   same shared Process.
-    fn claim_snapshot(&mut self, ppid: i32, child_tgid: i32) -> Option<(Arc<Process>, bool, i32)> {
-        if let Some(index) = self.pending.iter().position(|(parent, _, _)| *parent == ppid) {
-            return self.pending.remove(index).map(|(parent, snapshot, keepcaps)| (snapshot, keepcaps, parent));
+    fn claim_snapshot(&mut self, ppid: i32, child_tgid: i32) -> Option<PendingTask> {
+        if let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| pending.parent_real_tid == ppid)
+        {
+            return self.pending.remove(index);
         }
-        let index = self.pending.iter().position(|(parent, _, _)| {
-            self.tasks.get(parent).is_some_and(|p| p.real_tgid == child_tgid)
+        let index = self.pending.iter().position(|pending| {
+            self.tasks
+                .get(&pending.parent_real_tid)
+                .is_some_and(|parent| parent.real_tgid == child_tgid)
         })?;
-        self.pending.remove(index).map(|(parent, snapshot, keepcaps)| (snapshot, keepcaps, parent))
+        self.pending.remove(index)
     }
 
     /// Fetch an existing task.
     pub fn get(&self, tid: i32) -> Option<Arc<Task>> {
         self.tasks.get(&tid).map(Arc::clone)
+    }
+
+    /// Look up a task by guest-visible tid.
+    pub fn get_virtual(&self, tid: i32) -> Option<Arc<Task>> {
+        self.virtual_to_real
+            .get(&tid)
+            .and_then(|real| self.tasks.get(real))
+            .map(Arc::clone)
+    }
+
+    /// Resolve a guest process ID to its thread-group leader.
+    pub fn get_virtual_process(&self, tgid: i32) -> Option<Arc<Task>> {
+        self.tasks
+            .values()
+            .find(|task| task.virtual_tgid == tgid && task.virtual_tid == tgid)
+            .map(Arc::clone)
+    }
+
+    /// Translate a virtual process ID to its real thread-group leader.
+    ///
+    /// The historical mapping remains valid after task removal until the
+    /// sandbox ends, which is required for waiting on an exited child.
+    pub fn real_process_id(&self, virtual_tgid: i32) -> Option<i32> {
+        self.virtual_to_real_process.get(&virtual_tgid).copied()
+    }
+
+    /// Translate a real process leader to its virtual PID, including exited
+    /// children retained for wait-result translation.
+    pub fn virtual_process_id(&self, real_tgid: i32) -> Option<i32> {
+        self.real_to_virtual_process.get(&real_tgid).copied()
+    }
+
+    /// All known tasks, used by synthetic procfs and process-wide delivery.
+    pub fn all_tasks(&self) -> Vec<Arc<Task>> {
+        self.tasks.values().map(Arc::clone).collect()
     }
 
     /// All known tids (for process-group/broadcast kills).
@@ -372,6 +533,7 @@ impl TaskTable {
     /// its per-thread signal state.
     pub fn remove(&mut self, tid: i32) {
         if let Some(t) = self.tasks.remove(&tid) {
+            self.virtual_to_real.remove(&t.virtual_tid);
             t.proc_.signals.lock().unwrap().drop_thread(tid);
         }
     }
@@ -393,6 +555,15 @@ impl TaskTable {
     /// condition together with the reaper's findings.
     pub fn is_empty(&self) -> bool {
         self.tasks.is_empty() && self.pending.is_empty()
+    }
+
+    fn allocate_virtual_id(&mut self) -> i32 {
+        let id = self.next_virtual_id;
+        self.next_virtual_id = self
+            .next_virtual_id
+            .checked_add(1)
+            .expect("virtual PID namespace exhausted");
+        id
     }
 }
 
@@ -566,15 +737,29 @@ mod tests {
         let mut table = TaskTable::default();
         let first = Process::fallback();
         let second = Process::fallback();
-        table.queue_fork_child(100, Arc::clone(&first), true);
-        table.queue_fork_child(100, Arc::clone(&second), false);
+        table.pending.push_back(PendingTask {
+            parent_real_tid: 100,
+            process: Arc::clone(&first),
+            keepcaps: true,
+            virtual_tid: 2,
+            virtual_tgid: 2,
+            virtual_parent_tgid: 1,
+        });
+        table.pending.push_back(PendingTask {
+            parent_real_tid: 100,
+            process: Arc::clone(&second),
+            keepcaps: false,
+            virtual_tid: 3,
+            virtual_tgid: 3,
+            virtual_parent_tgid: 1,
+        });
         assert!(table.claim_snapshot(101, 101).is_none());
         let first_snapshot = table.claim_snapshot(100, 100).unwrap();
-        assert!(Arc::ptr_eq(&first_snapshot.0, &first));
-        assert!(first_snapshot.1);
+        assert!(Arc::ptr_eq(&first_snapshot.process, &first));
+        assert!(first_snapshot.keepcaps);
         let second_snapshot = table.claim_snapshot(100, 100).unwrap();
-        assert!(Arc::ptr_eq(&second_snapshot.0, &second));
-        assert!(!second_snapshot.1);
+        assert!(Arc::ptr_eq(&second_snapshot.process, &second));
+        assert!(!second_snapshot.keepcaps);
         assert!(table.is_empty());
     }
 

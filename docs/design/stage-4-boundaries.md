@@ -1,10 +1,13 @@
 # Stage 4 Design Boundaries
 
-- Linux supplies real PIDs, waits, and the seccomp listener inherited across
-  fork. The Sentry associates a child with the parent's queued snapshot at its
-  first notification. This FIFO assumes first-notification order matches clone
-  order when a parent creates children with differing state. Failed clones and
-  partial `CLONE_THREAD` support are not a full Linux thread model.
+- Linux supplies the real tasks, parent/child relationship, waits, and the
+  seccomp listener inherited across fork. Stage 19 overlays a Sentry-owned
+  virtual PID namespace: clone and wait arguments/results pass through a
+  narrow ptrace lifecycle translator while ordinary syscalls remain seccomp
+  user notifications. The Sentry associates a child with the parent's queued
+  snapshot at its first notification. This FIFO assumes first-notification
+  order matches clone order when a parent creates children with differing
+  state. Partial `CLONE_THREAD` support is not a full Linux thread model.
 - An in-process exec cannot wake a `vfork` parent as a native `execve` would.
   `minish` uses fork for pipelines. Exec supports static ELF images, can leave
   old mappings (including the stack), and does not remove sibling threads.
@@ -22,8 +25,8 @@
   and epoll use cases outside the smoke test are not promised.
 - `/proc` files are open-time snapshots. `cpuinfo` identifies one toy CPU,
   `meminfo` reports the configured brk arena, and `mounts` lists the logical
-  root/proc/sys layout. They do not expose host configuration or arbitrary PIDs;
-  directory enumeration is not implemented for these trees.
+  root/proc/sys layout. Stage 19 enumerates tracked virtual process leaders,
+  but does not implement every Linux procfs process or thread entry.
 - The CLI catches `SIGTERM` and `SIGINT` with a fatal handler that kills the
   sandbox init's private process group (`kill(-init_pid)`: the init called
   `setpgid(0, 0)` at spawn, so fork grandchildren share its group) and the

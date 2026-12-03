@@ -31,8 +31,10 @@ and the reason. See `security-boundary.md` for the privilege analysis and
 
 - **No devpts.** gVisor implements terminals in the Sentry; we CONTINUE a
   vetted terminal ioctl set (`TCGETS`, `TCSETS[W/F]`, `TIOCGWINSZ`,
-  `TIOCSWINSZ`, `TIOCGPGRP`, `TIOCSPGRP`, `TIOCGSID`, `TIOCEXCL`, `TIOCNXCL`,
-  `FIONREAD`) on stdio/pre-jump fds to the real kernel. A pty is honestly a
+  `TIOCSWINSZ`, `TIOCEXCL`, `TIOCNXCL`, `FIONREAD`) on stdio/pre-jump fds
+  to the real kernel. Stage 19 handles `TIOCGPGRP`, `TIOCSPGRP`, and
+  `TIOCGSID` supervisor-side because their payloads require virtual PID
+  translation. A pty is honestly a
   pty (isatty, window size, raw mode all work); a pipe answers `ENOTTY`
   natively. Divergences: guest termios mutations are host-visible (the
   supervisor saves/restores the tty around interactive runs; a SIGKILLed
@@ -42,9 +44,10 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   shares the CLI's session, so the host `/dev/tty` is the same terminal; the
   virtual fd number differs from the host fd, so CONTINUE is impossible and
   the supervisor performs the terminal ioctl set on the host fd, copying
-  termios/winsize/pgrp across. `TIOCSPGRP` works for real: sandbox process
-  groups are real kernel process groups in the same session, so keyboard
-  signals reach the guest's foreground job. When the CLI has no controlling
+  termios/winsize across. PID-bearing job-control ioctls translate between
+  virtual guest IDs and the real process groups stored by the host terminal,
+  so keyboard signals still reach the guest's foreground job. When the CLI
+  has no controlling
   terminal the open fails `ENXIO`, exactly like a terminal-less native
   session. This is the terminal half of the stdio identity exception to the
   Sentry/Gofer separation (AGENTS.md): terminals are serviced by the Sentry,
@@ -70,9 +73,10 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   layouts; copying the libc structure directly would overwrite a guest's
   kernel-sized buffer. `TCSETS*` starts from the current host termios so
   host-only control-character slots and speed fields remain unchanged.
-- **`getpgrp` (nr 111) is CONTINUE'd** — busybox compares `tcgetpgrp`
-  against it during job-control init; the default `ENOSYS` arm sent it down
-  the self-`SIGTTIN` path.
+- **`getpgrp` (nr 111) must agree with `TIOCGPGRP`.** Stage 5 initially
+  continued both to the host; Stage 19 translates both into the virtual PID
+  namespace. Returning IDs from different domains sends BusyBox down the
+  self-`SIGTTIN` path.
 - **Unknown ioctls are `ENOTTY` everywhere**, never forwarded. Per-kind
   support: pipes answer `FIONREAD` with the buffered count; regular files
   answer `size − position`; TCP sockets answer `FIONREAD` from the smoltcp

@@ -48,7 +48,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use avisor_abi::syscall::SYS_GETPID;
+use avisor_abi::syscall::{
+    SYS_CLONE, SYS_FORK, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETSID, SYS_SETPGID, SYS_SETSID,
+    SYS_VFORK, SYS_WAIT4, SYS_WAITID,
+};
 
 use crate::exec;
 use crate::fs::FdTable;
@@ -96,6 +99,21 @@ struct HandoffPage {
     /// Set (release) once `notify_fd` is valid.
     ready: AtomicI32,
 }
+
+/// Syscalls whose host-side lifecycle effect must execute while PID-bearing
+/// arguments and return values are translated by the narrow ptrace hook.
+const PID_LIFECYCLE_SYSCALLS: &[i32] = &[
+    SYS_CLONE,
+    SYS_FORK,
+    SYS_VFORK,
+    SYS_WAIT4,
+    SYS_WAITID,
+    SYS_GETPGID,
+    SYS_SETPGID,
+    SYS_GETPGRP,
+    SYS_SETSID,
+    SYS_GETSID,
+];
 
 /// A running sandbox: the child pid, the notification fd, the kernel state
 /// answering its syscalls, and the Gofer process serving its files.
@@ -200,7 +218,11 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
         kill_gofer(gofer_pid);
         return Err(io::Error::new(
             e.kind(),
-            format!("workdir /{} inside root {}: {e}", prepared.cwd, root.display()),
+            format!(
+                "workdir /{} inside root {}: {e}",
+                prepared.cwd,
+                root.display()
+            ),
         ));
     }
     // Stage 16: classify mask targets now that the Gofer can stat them: a
@@ -209,20 +231,25 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     let mut mounts = Vec::with_capacity(prepared.mounts.len());
     for m in prepared.mounts.drain(..) {
         match m {
-            crate::container::MountPlan::MaskDir { point } => match client.getattr_path(&point, false) {
-                Ok(stat) => {
-                    let is_dir = stat
-                        .get(24..28)
-                        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
-                        .unwrap_or(false);
-                    if is_dir {
-                        mounts.push(crate::container::MountPlan::MaskDir { point });
-                    } else {
-                        mounts.push(crate::container::MountPlan::NullMask { point });
+            crate::container::MountPlan::MaskDir { point } => {
+                match client.getattr_path(&point, false) {
+                    Ok(stat) => {
+                        let is_dir = stat
+                            .get(24..28)
+                            .map(|b| {
+                                u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT
+                                    == libc::S_IFDIR
+                            })
+                            .unwrap_or(false);
+                        if is_dir {
+                            mounts.push(crate::container::MountPlan::MaskDir { point });
+                        } else {
+                            mounts.push(crate::container::MountPlan::NullMask { point });
+                        }
                     }
+                    Err(_) => trace!("mask {point}: no such path in the rootfs; dropping"),
                 }
-                Err(_) => trace!("mask {point}: no such path in the rootfs; dropping"),
-            },
+            }
             other => mounts.push(other),
         }
     }
@@ -247,12 +274,16 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
             kill_gofer(gofer_pid);
             return Err(io::Error::new(
                 e.kind(),
-                format!("cannot load {:?} inside root {}: {e}", program, root.display()),
+                format!(
+                    "cannot load {:?} inside root {}: {e}",
+                    program,
+                    root.display()
+                ),
             ));
         }
     };
-    let image = elf::parse(&file_bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let image =
+        elf::parse(&file_bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut plan = loader::plan(&image)?;
     if let Some(interpreter) = plan.interpreter_path.as_deref() {
         let relative = interpreter.strip_prefix('/').unwrap_or(interpreter);
@@ -262,7 +293,10 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
                 kill_gofer(gofer_pid);
                 return Err(io::Error::new(
                     e.kind(),
-                    format!("cannot load interpreter {interpreter:?} inside root {}: {e}", root.display()),
+                    format!(
+                        "cannot load interpreter {interpreter:?} inside root {}: {e}",
+                        root.display()
+                    ),
                 ));
             }
         };
@@ -342,20 +376,45 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
             }
             // Rust installs crash handlers in the supervisor. They cannot
             // reset their dispositions once rt_sigaction is virtualized.
-            for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGPIPE, libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            for signal in [
+                libc::SIGSEGV,
+                libc::SIGBUS,
+                libc::SIGPIPE,
+                libc::SIGTERM,
+                libc::SIGINT,
+                libc::SIGHUP,
+            ] {
                 if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
                     libc::_exit(127);
                 }
             }
             // The signal-kick disposition (Stage 17; see signal_kick_handler).
-            if libc::signal(libc::SIGWINCH, signal_kick_handler as *const () as libc::sighandler_t)
-                == libc::SIG_ERR
+            if libc::signal(
+                libc::SIGWINCH,
+                signal_kick_handler as *const () as libc::sighandler_t,
+            ) == libc::SIG_ERR
             {
                 libc::_exit(127);
             }
         }
+        // The Sentry owns guest PIDs, but the host kernel must still execute
+        // clone/wait/process-group operations. Stop here so the parent can
+        // install the narrow lifecycle ptrace hook before any guest code
+        // runs. Ordinary syscall interception remains seccomp notification.
+        if crate::pidns::trace_me_and_stop().is_err() {
+            unsafe {
+                libc::_exit(127);
+            }
+        }
         // This branch never returns; every failure exits the process.
-        let err = child_main(gofer_sock, net_fd, handoff, &plan, &prepared.argv, &prepared.envp);
+        let err = child_main(
+            gofer_sock,
+            net_fd,
+            handoff,
+            &plan,
+            &prepared.argv,
+            &prepared.envp,
+        );
         // child_main returns only on failure.
         let msg = format!("avisor-child: {err}\n");
         // SAFETY: msg is valid for its length; stderr is inherited.
@@ -366,6 +425,25 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     }
 
     // ------------------------------ parent ------------------------------
+    // Complete the child's PTRACE_TRACEME handshake before waiting for the
+    // seccomp notification fd. At this point no Sentry Kernel is needed:
+    // the child has not installed the filter, so no lifecycle event can fire.
+    let mut trace_status = 0;
+    if unsafe { libc::waitpid(child, &mut trace_status, libc::WUNTRACED) } != child
+        || !libc::WIFSTOPPED(trace_status)
+        || crate::pidns::start_initial_tracee(child).is_err()
+    {
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            libc::waitpid(child, &mut trace_status, 0);
+            libc::munmap(page, avisor_abi::PAGE_SIZE as usize);
+        }
+        kill_gofer(gofer_pid);
+        return Err(io::Error::other(
+            "failed to initialize PID lifecycle tracer",
+        ));
+    }
+
     // 5. Steal the notification fd. pidfd_open gives us a handle to the
     //    child; we spin (bounded) until the child publishes the fd number,
     //    then duplicate the fd out of the child with pidfd_getfd. The child
@@ -401,7 +479,9 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
                 unsafe {
                     libc::close(pidfd);
                 }
-                return Err(io::Error::other("child did not publish its notification fd"));
+                return Err(io::Error::other(
+                    "child did not publish its notification fd",
+                ));
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -448,10 +528,19 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     // Stage 16: the container's initial working directory (validated or
     // created by ensure_workdir before the fork).
     fs.set_cwd(prepared.cwd.clone());
-    let proc_ = Process::from_plan(&plan, fs, program.to_string(), prepared.argv.clone(), prepared.creds.clone());
+    let proc_ = Process::from_plan(
+        &plan,
+        fs,
+        program.to_string(),
+        prepared.argv.clone(),
+        prepared.creds.clone(),
+    );
     let init_task = Arc::new(Task {
         real_tid: child,
         real_tgid: child,
+        virtual_tid: 1,
+        virtual_tgid: 1,
+        virtual_parent_tgid: 0,
         proc_,
         comm: std::sync::Mutex::new(crate::task::default_comm()),
         keepcaps: AtomicBool::new(false),
@@ -486,7 +575,10 @@ fn ensure_workdir(client: &mut P9Client, cwd: &str, read_only: bool) -> io::Resu
     match client.getattr_path(cwd, false) {
         Ok(stat) if is_dir(&stat) => return Ok(()),
         Ok(_) => {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a directory"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a directory",
+            ));
         }
         Err(_) => {}
     }
@@ -497,7 +589,11 @@ fn ensure_workdir(client: &mut P9Client, cwd: &str, read_only: bool) -> io::Resu
     // may exist as we descend).
     let mut cur = String::new();
     for comp in cwd.split('/') {
-        cur = if cur.is_empty() { comp.to_string() } else { format!("{cur}/{comp}") };
+        cur = if cur.is_empty() {
+            comp.to_string()
+        } else {
+            format!("{cur}/{comp}")
+        };
         match client.mkdir(&cur, 0o755) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
@@ -599,7 +695,10 @@ fn child_main(
 
     // Install the trap-all filter with an EMPTY allow-list: every syscall
     // from here on is mediated by the Sentry.
-    let notify = match seccomp::install_filter(FilterPolicy::TrapAllExcept(&[])) {
+    let notify = match seccomp::install_filter(FilterPolicy::TrapAllExceptWithTrace {
+        allow: &[],
+        trace: PID_LIFECYCLE_SYSCALLS,
+    }) {
         Ok(n) => n,
         Err(e) => return format!("filter install failed: {e}"),
     };
@@ -686,7 +785,10 @@ impl Sandbox {
             if fg > 0 {
                 // SAFETY: child_pid is a live process group in our session.
                 let rc = unsafe { libc::tcsetpgrp(0, self.child_pid) };
-                trace!("fg handoff: tcgetpgrp={fg} tcsetpgrp({}) -> rc={rc}", self.child_pid);
+                trace!(
+                    "fg handoff: tcgetpgrp={fg} tcsetpgrp({}) -> rc={rc}",
+                    self.child_pid
+                );
                 Some(fg)
             } else {
                 trace!("fg handoff skipped: tcgetpgrp={fg}");
@@ -714,8 +816,7 @@ impl Sandbox {
         // Serializes poll+RECV across workers; see the module docs.
         let recv_lock = Arc::new(std::sync::Mutex::new(()));
         let finished = Arc::new(AtomicUsize::new(0));
-        let reactor =
-            crate::reactor::Reactor::start(self.notify.raw(), Arc::clone(&self.kernel));
+        let reactor = crate::reactor::Reactor::start(self.notify.raw(), Arc::clone(&self.kernel));
         let reactor_handle = reactor.handle();
 
         // The netstack pump (Stage 17): smoltcp is poll-driven — nothing
@@ -768,15 +869,29 @@ impl Sandbox {
         let mut init_exit_at: Option<Instant> = None;
         let mut last_table_note = Instant::now();
         let mut shutdown_at = None;
+        let mut lifecycle_tracer = crate::pidns::LifecycleTracer::new(Arc::clone(&self.kernel));
         loop {
-            // Reap every child that has exited (our direct children plus
-            // reparented sandbox orphans).
+            // Consume every ptrace stop and reap every child that has
+            // actually exited (our direct children plus reparented sandbox
+            // orphans). __WALL is required because clone-created threads
+            // and traced descendants are otherwise invisible to waitpid.
             loop {
                 let mut status = 0;
-                // SAFETY: `status` valid; WNOHANG returns 0 when none ready.
-                let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+                // SAFETY: `status` is valid; __WALL asks for traced tasks
+                // and clone children, and WNOHANG returns 0 when none wait.
+                let r = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG | libc::__WALL) };
                 if r <= 0 {
                     break;
+                }
+                if lifecycle_tracer.handle_stop(r, status)? {
+                    continue;
+                }
+                if lifecycle_tracer.release_exited_tracee(r) {
+                    trace!("released exited tracee {r} to its sandbox parent");
+                    self.kernel.tasks.lock().unwrap().remove(r);
+                    reactor_handle.cancel_task(r);
+                    exec::reap_staging(r);
+                    continue;
                 }
                 let st = ExitStatus::from_raw(status);
                 trace!("reaped pid {r}: {st:?}");
@@ -824,8 +939,8 @@ impl Sandbox {
             // After cancellation, also wait for unregistered group members
             // to disappear; they may have died before their first syscall.
             // SAFETY: signal zero checks existence of the private child group.
-            let group_gone = shutdown_at.is_none()
-                || unsafe { libc::kill(-self.child_pid, 0) } != 0;
+            let group_gone =
+                shutdown_at.is_none() || unsafe { libc::kill(-self.child_pid, 0) } != 0;
             if init_status.is_some() && group_gone && (table_empty || shutdown_at.is_some()) {
                 break;
             }
@@ -945,11 +1060,19 @@ fn worker_loop(
             // path (or the reactor, once the notification is transferred)
             // delivers pending signals already, and a real signal during a
             // seccomp wait breaks the guest syscall with a spurious EINTR.
-            kernel.awaiting_answer.lock().unwrap().insert(notif.pid as i32);
+            kernel
+                .awaiting_answer
+                .lock()
+                .unwrap()
+                .insert(notif.pid as i32);
             match kernel.dispatch(&notif) {
                 crate::reactor::DispatchResult::Immediate(response) => {
                     answer(notify_raw, notif.id, response);
-                    kernel.awaiting_answer.lock().unwrap().remove(&(notif.pid as i32));
+                    kernel
+                        .awaiting_answer
+                        .lock()
+                        .unwrap()
+                        .remove(&(notif.pid as i32));
                 }
                 crate::reactor::DispatchResult::Pending(pending) => {
                     if reactor.register(notif.id, pending).is_err() {
@@ -958,7 +1081,11 @@ fn worker_loop(
                             notif.id,
                             Response::ReturnErrno(avisor_abi::errno::EINTR),
                         );
-                        kernel.awaiting_answer.lock().unwrap().remove(&(notif.pid as i32));
+                        kernel
+                            .awaiting_answer
+                            .lock()
+                            .unwrap()
+                            .remove(&(notif.pid as i32));
                     }
                     // On successful registration the reactor owns the answer
                     // and removes the mark when it responds.
@@ -1114,7 +1241,9 @@ pub fn demo_getpid() -> io::Result<()> {
         if let Some(status) = try_reap(child)? {
             println!("supervisor: child exited ({status:?})");
             println!();
-            println!("milestone: the child's getpid() returned {FAKE_PID}, a value the kernel never");
+            println!(
+                "milestone: the child's getpid() returned {FAKE_PID}, a value the kernel never"
+            );
             println!("chose — the supervisor intercepted the syscall and wrote the result.");
             return Ok(());
         }
@@ -1135,7 +1264,11 @@ pub fn demo_getpid() -> io::Result<()> {
             );
             answer(notify.raw(), notif.id, Response::ReturnValue(FAKE_PID));
         } else {
-            answer(notify.raw(), notif.id, Response::ReturnErrno(avisor_abi::errno::ENOSYS));
+            answer(
+                notify.raw(),
+                notif.id,
+                Response::ReturnErrno(avisor_abi::errno::ENOSYS),
+            );
         }
     }
 }

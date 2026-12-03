@@ -341,11 +341,20 @@ impl Vfs {
                 .readlink(rel)
                 .map_err(|e| crate::handlers::errno_of(&e)),
             MountKind::Proc => {
-                if rel == "self/exe" || rel.ends_with("/exe") {
-                    Ok(t.proc_.exe.lock().unwrap().clone())
+                let who = rel.strip_suffix("/exe").ok_or(errno::ENOENT)?;
+                let target = if who == "self" {
+                    k.tasks
+                        .lock()
+                        .unwrap()
+                        .get_virtual_process(t.virtual_tgid)
                 } else {
-                    Err(errno::ENOENT)
+                    who.parse::<i32>()
+                        .ok()
+                        .and_then(|pid| k.tasks.lock().unwrap().get_virtual_process(pid))
                 }
+                .ok_or(errno::ENOENT)?;
+                let exe = target.proc_.exe.lock().unwrap().clone();
+                Ok(exe)
             }
             MountKind::Tmpfs(fs) => {
                 let node = fs.lookup(rel)?.ok_or(errno::ENOENT)?;

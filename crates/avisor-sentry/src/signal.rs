@@ -52,7 +52,7 @@ use avisor_abi::signal::*;
 
 use crate::child_mem;
 use crate::exec::{SIGNAL_OFF, STAGING_BASE, StagingKind};
-use crate::handlers::{errno_of, Kernel};
+use crate::handlers::{Kernel, errno_of};
 use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
 use crate::task::Task;
@@ -76,15 +76,20 @@ const SIG_DATA: u64 = 16;
 /// `kill(pid, sig)` — `man 2 kill`. `sig == 0` is the existence probe.
 /// Positive pid: one process. pid 0: the caller's process group. pid -1:
 /// every sandbox task except the caller. pid < -1: the process group `|pid|`
-/// (matched by real host pgid, best effort).
+/// after translating its virtual group leader to the backing host pgid.
 pub fn sys_kill(k: &Kernel, t: &Task, pid: i32, sig: i32) -> Response {
     if !valid_signo(sig) {
         return Response::ReturnErrno(errno::EINVAL);
     }
     if pid > 0 {
-        return deliver_to(k, pid, sig, false);
+        let target = k.tasks.lock().unwrap().get_virtual_process(pid);
+        return match target {
+            Some(target) => deliver_to(k, target.real_tid, sig, false),
+            None => Response::ReturnErrno(errno::ESRCH),
+        };
     }
     if pid == 0 || pid == -1 {
+        let caller_pgid = (pid == 0).then(|| host_pgid(t.real_tid)).flatten();
         let tids: Vec<i32> = {
             let table = k.tasks.lock().unwrap();
             table
@@ -92,7 +97,7 @@ pub fn sys_kill(k: &Kernel, t: &Task, pid: i32, sig: i32) -> Response {
                 .into_iter()
                 .filter(|tid| {
                     if pid == 0 {
-                        table.get(*tid).is_some_and(|x| x.real_tgid == t.real_tgid)
+                        caller_pgid.is_some_and(|pgid| host_pgid(*tid) == Some(pgid))
                     } else {
                         *tid != t.real_tid
                     }
@@ -101,7 +106,10 @@ pub fn sys_kill(k: &Kernel, t: &Task, pid: i32, sig: i32) -> Response {
         };
         let mut any = false;
         for tid in tids {
-            if !matches!(deliver_to(k, tid, sig, false), Response::ReturnErrno(errno::ESRCH)) {
+            if !matches!(
+                deliver_to(k, tid, sig, false),
+                Response::ReturnErrno(errno::ESRCH)
+            ) {
                 any = true;
             }
         }
@@ -111,13 +119,17 @@ pub fn sys_kill(k: &Kernel, t: &Task, pid: i32, sig: i32) -> Response {
             Response::ReturnErrno(errno::ESRCH)
         };
     }
-    let pgid = -pid;
+    let virtual_pgid = -pid;
+    let real_pgid = match k.tasks.lock().unwrap().real_process_id(virtual_pgid) {
+        Some(pgid) => pgid,
+        None => return Response::ReturnErrno(errno::ESRCH),
+    };
     let tids: Vec<i32> = {
         let table = k.tasks.lock().unwrap();
         table
             .tids()
             .into_iter()
-            .filter(|tid| host_pgid(*tid) == Some(pgid))
+            .filter(|tid| host_pgid(*tid) == Some(real_pgid))
             .collect()
     };
     if tids.is_empty() {
@@ -134,7 +146,11 @@ pub fn sys_tkill(k: &Kernel, _t: &Task, tid: i32, sig: i32) -> Response {
     if !valid_signo(sig) {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    deliver_to(k, tid, sig, true)
+    let target = k.tasks.lock().unwrap().get_virtual(tid);
+    match target {
+        Some(target) => deliver_to(k, target.real_tid, sig, true),
+        None => Response::ReturnErrno(errno::ESRCH),
+    }
 }
 
 /// `tgkill(tgid, tid, sig)` — tgid/tid must name a real thread group member.
@@ -142,9 +158,9 @@ pub fn sys_tgkill(k: &Kernel, _t: &Task, tgid: i32, tid: i32, sig: i32) -> Respo
     if !valid_signo(sig) {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let target = k.tasks.lock().unwrap().get(tid);
+    let target = k.tasks.lock().unwrap().get_virtual(tid);
     match target {
-        Some(target) if target.real_tgid == tgid => deliver_to(k, tid, sig, true),
+        Some(target) if target.virtual_tgid == tgid => deliver_to(k, target.real_tid, sig, true),
         _ => Response::ReturnErrno(errno::ESRCH),
     }
 }
@@ -170,7 +186,10 @@ fn deliver_to(k: &Kernel, tid: i32, sig: i32, directed: bool) -> Response {
     }
     let (handler, blocked) = {
         let signals = target.proc_.signals.lock().unwrap();
-        (signals.handler_of(sig), sigismember(signals.mask_of(tid), sig))
+        (
+            signals.handler_of(sig),
+            sigismember(signals.mask_of(tid), sig),
+        )
     };
     if blocked {
         let mut signals = target.proc_.signals.lock().unwrap();
@@ -291,7 +310,8 @@ pub fn sys_rt_sigaction(
     if oldact != 0 {
         let old = signals.actions[signo as usize - 1];
         // SAFETY: SigAction is a plain 32-byte repr(C) struct.
-        let bytes = unsafe { std::slice::from_raw_parts(&old as *const SigAction as *const u8, 32) };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(&old as *const SigAction as *const u8, 32) };
         if let Err(e) = child_mem::write(t.mem_pid(), oldact, bytes) {
             return Response::ReturnErrno(errno_of(&e));
         }
@@ -328,7 +348,11 @@ pub fn sys_rt_sigprocmask(
     };
     let mut signals = t.proc_.signals.lock().unwrap();
     if oldset != 0
-        && let Err(e) = child_mem::write(t.mem_pid(), oldset, &signals.mask_of(t.real_tid).to_le_bytes())
+        && let Err(e) = child_mem::write(
+            t.mem_pid(),
+            oldset,
+            &signals.mask_of(t.real_tid).to_le_bytes(),
+        )
     {
         return Response::ReturnErrno(errno_of(&e));
     }
@@ -600,7 +624,10 @@ pub fn deliver_on_answer(t: &Task, response: Response) -> Response {
         crate::exec::release_staging();
         return response;
     }
-    trace!("signal {signo} routed to handler {:#x} in tid {}", action.handler, t.real_tid);
+    trace!(
+        "signal {signo} routed to handler {:#x} in tid {}",
+        action.handler, t.real_tid
+    );
     match response {
         Response::Continue => Response::ReturnErrno(errno::EINTR),
         completed => completed,
@@ -613,7 +640,7 @@ fn stage_signal(t: &Task, signo: i32, action: &SigAction) {
         let mut signals = t.proc_.signals.lock().unwrap();
         signals.clear_pending(t.real_tid, signo);
     }
-    let info = SigInfo::user(signo, t.real_tid, 0);
+    let info = SigInfo::user(signo, t.virtual_tgid, 0);
 
     // SAFETY: the signal page is mapped (installed at spawn); the siginfo
     // slot is within the page.

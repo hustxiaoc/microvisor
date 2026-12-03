@@ -1001,6 +1001,9 @@ impl Kernel {
             SYS_TIME => time::sys_time(self, &t, a[0]),
             SYS_GETTIMEOFDAY => time::sys_gettimeofday(self, &t, a[0], a[1]),
             SYS_GETRANDOM => time::sys_getrandom(self, &t, a[0], a[1], a[2]),
+            SYS_GETPID => Response::ReturnValue(i64::from(t.virtual_tgid)),
+            SYS_GETTID => Response::ReturnValue(i64::from(t.virtual_tid)),
+            SYS_GETPPID => Response::ReturnValue(i64::from(t.virtual_parent_tgid)),
 
             // -- CONTINUE: must execute in the sandboxed thread --------------
             SYS_ARCH_PRCTL
@@ -1035,10 +1038,7 @@ impl Kernel {
             }
 
             // -- CONTINUE: transparent pass-through for now ------------------
-            SYS_GETPID
-            | SYS_GETTID
-            | SYS_GETPPID
-            | SYS_SCHED_YIELD
+            SYS_SCHED_YIELD
             | SYS_TIMES
             | SYS_GETRUSAGE => Response::Continue,
 
@@ -2001,7 +2001,7 @@ impl Kernel {
         if let Some(FdEntry::SynthDir { kind, rel, offset }) = fs.get(fd) {
             let (kind, rel, offset) = (*kind, rel.clone(), offset.clone());
             drop(fs);
-            let entries = match procfs::dir_entries(t, kind, &rel) {
+            let entries = match procfs::dir_entries(self, t, kind, &rel) {
                 Ok(e) => e,
                 Err(e) => return Response::ReturnErrno(e),
             };
@@ -2079,7 +2079,7 @@ impl Kernel {
             Err(e) => return Response::ReturnErrno(e),
         };
         if let Some((kind, rel)) = self.synth_of(&resolved) {
-            return procfs::readlink_path(t, kind, &rel, buf, bufsiz);
+            return procfs::readlink_path(self, t, kind, &rel, buf, bufsiz);
         }
         if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
             let target = match fs.lookup(&rel) {

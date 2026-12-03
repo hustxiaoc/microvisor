@@ -155,8 +155,9 @@ the architecture:
   CLI's session, so the host `/dev/tty` *is* the sandbox's controlling
   terminal. The virtual fd number differs from the host fd, so the terminal
   ioctl set is performed supervisor-side (`FdEntry::Tty`), and
-  `TIOCSPGRP` works for real — sandbox process groups are kernel process
-  groups in the same session, so Ctrl-C reaches the guest's foreground job.
+  `TIOCSPGRP` updates the real backing process group, so Ctrl-C reaches the
+  guest's foreground job. Stage 19 later added virtual-ID translation for
+  `TIOCGPGRP`, `TIOCSPGRP`, and `TIOCGSID`.
 - **The launcher must own the foreground.** The supervisor puts the sandbox
   init's process group in the terminal's foreground at `run()` start
   (restored on exit). Without it, busybox `setjobctl` sees itself in the
@@ -166,9 +167,10 @@ the architecture:
   handoff the supervisor is a *background* process and its tty reads fail,
   while the guest reads in the foreground with real `SIGTTIN` semantics.
 - **The long tail is where the bugs live.** `getpgrp` (nr 111) was
-  unhandled — busybox compares it against `tcgetpgrp` during job-control
+  unhandled — BusyBox compares it against `tcgetpgrp` during job-control
   init, and the default `ENOSYS` arm sent the shell down the self-`SIGTTIN`
-  path. And the reaper had to learn about children that die by signal and
+  path. Stage 19 kept that invariant by translating the tty ioctl result to
+  the same virtual group ID. And the reaper had to learn about children that die by signal and
   are reaped by their *sandbox* parent: those exits produce no notification
   and no `waitpid` of our own, so their task entries leaked until the
   shutdown grace (an 8-second stall on every interactive exit).

@@ -107,9 +107,16 @@ pub(crate) fn stat_of(k: &Kernel, t: &Task, kind: SynthKind, rel: &str) -> Resul
 }
 
 /// `readlinkat` on a synthetic path (only `/proc/*/exe` is a link).
-pub fn readlink_path(t: &Task, kind: SynthKind, rel: &str, buf: u64, bufsiz: u64) -> Response {
+pub fn readlink_path(
+    k: &Kernel,
+    t: &Task,
+    kind: SynthKind,
+    rel: &str,
+    buf: u64,
+    bufsiz: u64,
+) -> Response {
     if kind == SynthKind::Proc
-        && let Some(target) = exe_link_target(t, rel)
+        && let Some(target) = exe_link_target(k, t, rel)
     {
         let n = target.len().min(bufsiz as usize);
         return match child_mem::write(t.mem_pid(), buf, &target.as_bytes()[..n]) {
@@ -122,14 +129,11 @@ pub fn readlink_path(t: &Task, kind: SynthKind, rel: &str, buf: u64, bufsiz: u64
 
 /// If `rel` is `<x>/exe` (self or a sandbox pid), the target is the task's
 /// virtual executable path.
-fn exe_link_target(t: &Task, rel: &str) -> Option<String> {
+fn exe_link_target(k: &Kernel, t: &Task, rel: &str) -> Option<String> {
     let name = rel.strip_suffix("/exe")?;
-    if name == "self" {
-        let exe = t.proc_.exe.lock().unwrap().clone();
-        return (!exe.is_empty()).then_some(format!("/{exe}"));
-    }
-    let pid: i32 = name.parse().ok()?;
-    (pid == t.real_tgid).then(|| format!("/{}", t.proc_.exe.lock().unwrap()))
+    let target = process_for_name(k, t, name)?;
+    let exe = target.proc_.exe.lock().unwrap().clone();
+    (!exe.is_empty()).then_some(format!("/{exe}"))
 }
 
 /// Generate the content of a synthetic file. `Err` carries the errno
@@ -170,16 +174,11 @@ fn generate(k: &Kernel, t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<u8>,
         Some((w, rest)) => (w, rest),
         None => return Err(errno::ENOENT),
     };
-    if who != "self" {
-        let pid: i32 = who.parse().map_err(|_| errno::ENOENT)?;
-        if pid != t.real_tgid {
-            return Err(errno::ENOENT); // other host processes are invisible
-        }
-    }
+    let target = process_for_name(k, t, who).ok_or(errno::ENOENT)?;
     match what {
-        "status" => Ok(status(t)),
-        "stat" => Ok(stat(t)),
-        "cmdline" => Ok(cmdline(t)),
+        "status" => Ok(status(&target)),
+        "stat" => Ok(stat(k, &target)),
+        "cmdline" => Ok(cmdline(&target)),
         "exe" => Err(errno::EINVAL), // opened as a file: use readlink
         _ => Err(errno::ENOENT),
     }
@@ -224,8 +223,9 @@ fn status(t: &Task) -> Vec<u8> {
     let argv = t.proc_.argv.lock().unwrap();
     let mut out = String::new();
     out.push_str(&format!("Name:\t{}\n", exe.rsplit('/').next().unwrap_or("?")));
-    out.push_str(&format!("Pid:\t{}\n", t.real_tgid));
-    out.push_str(&format!("PPid:\t{}\n", ppid_of(t.real_tgid).unwrap_or(0)));
+    out.push_str(&format!("Tgid:\t{}\n", t.virtual_tgid));
+    out.push_str(&format!("Pid:\t{}\n", t.virtual_tgid));
+    out.push_str(&format!("PPid:\t{}\n", t.virtual_parent_tgid));
     // Stage 17: the virtual credentials, in the kernel's r/e/s/fs order —
     // `ps -o user`, systemd, and friends read these.
     {
@@ -249,17 +249,17 @@ fn status(t: &Task) -> Vec<u8> {
 
 /// `/proc/<pid>/stat` — the one-line format; field 2 (comm) must not
 /// contain spaces or the parsers break, so report the bare name.
-fn stat(t: &Task) -> Vec<u8> {
+fn stat(k: &Kernel, t: &Task) -> Vec<u8> {
     let exe = t.proc_.exe.lock().unwrap().clone();
     let name = exe.rsplit('/').next().unwrap_or("?");
     // pid (comm) state ppid pgrp session tty_nr tpgid flags ...
     format!(
         "{} ({}) {} {} {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-        t.real_tgid,
+        t.virtual_tgid,
         name,
         state_char(t.real_tid),
-        ppid_of(t.real_tgid).unwrap_or(0),
-        host_pgid(t.real_tgid).unwrap_or(0),
+        t.virtual_parent_tgid,
+        virtual_pgid(k, t),
     )
     .into_bytes()
 }
@@ -283,12 +283,29 @@ fn state_char(tid: i32) -> char {
     }
 }
 
-fn ppid_of(tid: i32) -> Option<i32> {
-    let stat = std::fs::read_to_string(format!("/proc/{tid}/stat")).ok()?;
-    let tail = stat.rsplit(')').next()?;
-    let mut fields = tail.split_whitespace();
-    let _state = fields.next()?;
-    fields.next()?.parse().ok()
+fn process_for_name(k: &Kernel, caller: &Task, name: &str) -> Option<Arc<Task>> {
+    if name == "self" {
+        return k
+            .tasks
+            .lock()
+            .unwrap()
+            .get_virtual_process(caller.virtual_tgid);
+    }
+    let pid = name.parse::<i32>().ok()?;
+    k.tasks.lock().unwrap().get_virtual_process(pid)
+}
+
+fn virtual_pgid(k: &Kernel, t: &Task) -> i32 {
+    let Some(real_pgid) = host_pgid(t.real_tgid) else {
+        return 0;
+    };
+    k.tasks
+        .lock()
+        .unwrap()
+        .all_tasks()
+        .into_iter()
+        .find(|task| task.real_tgid == real_pgid)
+        .map_or(0, |task| task.virtual_tgid)
 }
 
 fn host_pgid(tid: i32) -> Option<i32> {
@@ -373,18 +390,38 @@ pub fn is_dir(kind: SynthKind, rel: &str) -> bool {
 ///
 /// # Errors
 /// `ENOENT` for paths that are not directories (or do not exist).
-pub fn dir_entries(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<(String, EntryKind)>, i32> {
+pub fn dir_entries(
+    k: &Kernel,
+    t: &Task,
+    kind: SynthKind,
+    rel: &str,
+) -> Result<Vec<(String, EntryKind)>, i32> {
     match kind {
         SynthKind::Proc => {
             if rel.is_empty() {
-                return Ok(vec![
+                let mut entries = vec![
                     ("cpuinfo".into(), EntryKind::File),
                     ("meminfo".into(), EntryKind::File),
                     ("mounts".into(), EntryKind::File),
                     ("self".into(), EntryKind::Dir),
                     ("sys".into(), EntryKind::Dir),
-                    (t.real_tgid.to_string(), EntryKind::Dir),
-                ]);
+                ];
+                let mut pids: Vec<i32> = k
+                    .tasks
+                    .lock()
+                    .unwrap()
+                    .all_tasks()
+                    .into_iter()
+                    .filter(|task| task.virtual_tid == task.virtual_tgid)
+                    .map(|task| task.virtual_tgid)
+                    .collect();
+                pids.sort_unstable();
+                pids.dedup();
+                entries.extend(
+                    pids.into_iter()
+                        .map(|pid| (pid.to_string(), EntryKind::Dir)),
+                );
+                return Ok(entries);
             }
             // /proc/sys and /proc/sys/kernel (Stage 16: the UTS identity).
             if rel == "sys" {
@@ -399,10 +436,7 @@ pub fn dir_entries(t: &Task, kind: SynthKind, rel: &str) -> Result<Vec<(String, 
                     ("version".into(), EntryKind::File),
                 ]);
             }
-            let who = if rel == "self" { t.real_tgid.to_string() } else { rel.to_string() };
-            if who.parse::<i32>().map_err(|_| errno::ENOENT)? != t.real_tgid {
-                return Err(errno::ENOENT); // other host processes are invisible
-            }
+            process_for_name(k, t, rel).ok_or(errno::ENOENT)?;
             Ok(vec![
                 ("status".into(), EntryKind::File),
                 ("stat".into(), EntryKind::File),

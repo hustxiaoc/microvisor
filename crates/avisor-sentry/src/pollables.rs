@@ -2332,12 +2332,11 @@ fn unix_datagram_write_snapshot(
 
 /// Snapshot the sender identity attached to Unix ancillary metadata.
 fn credentials_of(task: &Task) -> UnixCredentials {
-    // SAFETY: credential getters take no pointers and cannot violate memory
-    // safety. Avisor intentionally shares the host uid/gid namespace.
+    let credentials = task.proc_.creds.lock().unwrap();
     UnixCredentials {
-        pid: task.real_tgid,
-        uid: unsafe { libc::getuid() },
-        gid: unsafe { libc::getgid() },
+        pid: task.virtual_tgid,
+        uid: credentials.euid,
+        gid: credentials.egid,
     }
 }
 

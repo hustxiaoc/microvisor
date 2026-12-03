@@ -583,7 +583,7 @@ fn read_unix_ancillary(
         // comparing ucred against its own id space sees consistency.
         let c = task.proc_.creds.lock().unwrap();
         UnixCredentials {
-            pid: task.real_tgid,
+            pid: task.virtual_tgid,
             uid: c.euid,
             gid: c.egid,
         }

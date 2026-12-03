@@ -99,7 +99,7 @@ conscious decision, reviewed per stage:
   credentials; the honest answer is the real one (`setgroups` as non-root
   fails EPERM natively, which is exactly right).
 - **Terminal ioctls on stdio** (Stage 5): the vetted set (`TCGETS`, `TCSETS`,
-  `TIOCGWINSZ`, `TIOCGPGRP`, ...) continues to the real fd so a pty behaves
+  `TIOCGWINSZ`, ...) continues to the real fd so a pty behaves
   like a pty. Everything outside the set is `ENOTTY` without touching the
   kernel. `/dev/tty` is opened by the supervisor and its ioctls are
   performed supervisor-side on the host fd (the virtual fd number differs,

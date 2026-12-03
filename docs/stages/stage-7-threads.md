@@ -21,7 +21,8 @@ See the [learning plan](../LEARNING_PLAN.md#stage-7--threads-and-futexes).
 as far as `getpid` is concerned) with shared VM, fd table, and signal
 dispositions. Avisor's Task/Process model already had the right shape:
 the Stage 4 `snapshot_for_clone` shares everything when `CLONE_VM` is set,
-and `getpid`/`gettid` CONTINUE to real ids. What was missing was the
+and, at Stage 7, `getpid`/`gettid` continued to real IDs. Stage 19 later
+replaced that guest-visible identity with Sentry-owned IDs. What was missing was the
 *claiming* of that shared snapshot.
 
 **`/proc` cannot tell you who created a thread.** The fork-snapshot

@@ -62,5 +62,5 @@ RUST_LOG=avisor=trace ./target/debug/avisor run --root ROOT /bin/true 2>&1 | gre
 - The fallback (neither Landlock nor user namespaces) is plain 9P
   confinement — logged, documented, and the reason the 9P layer stays the
   primary boundary.
-- The namespace is per-Gofer; the sandbox processes themselves are not
-  namespaced (that is the Stage 4 design: real ids, real process groups).
+- The mount namespace is per-Gofer. Sandbox processes still use host tasks,
+  while Stage 19 overlays Sentry-owned virtual process and thread IDs.

@@ -33,7 +33,7 @@ use avisor_abi::errno;
 
 use crate::child_mem;
 use crate::fs::FdEntry;
-use crate::handlers::{errno_of, Kernel};
+use crate::handlers::{Kernel, errno_of};
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
@@ -78,19 +78,16 @@ const KERNEL_TERMIOS_SIZE: usize = 4 * 4 + 1 + KERNEL_NCCS;
 /// guest cannot execute any other ioctl against a host fd: everything
 /// outside this list is answered `ENOTTY` without touching the kernel.
 const TERMINAL_CONTINUE: [u64; 12] = [
-    TCGETS,
-    TCSETS,
-    TCSETSW,
-    TCSETSF,
-    TIOCEXCL,
-    TIOCNXCL,
-    TIOCGPGRP,
-    TIOCSPGRP,
-    TIOCGWINSZ,
-    TIOCSWINSZ,
-    TIOCGSID,
-    FIONREAD,
+    TCGETS, TCSETS, TCSETSW, TCSETSF, TIOCEXCL, TIOCNXCL, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ,
+    TIOCSWINSZ, TIOCGSID, FIONREAD,
 ];
+
+/// Terminal requests whose payload contains a process or session ID.
+///
+/// These requests must never `CONTINUE` on an identity fd after Stage 19:
+/// the host terminal stores real IDs, while the guest ABI exposes virtual
+/// IDs. The Sentry performs the host ioctl and translates the payload.
+const TERMINAL_PID_REQUESTS: [u64; 3] = [TIOCGPGRP, TIOCSPGRP, TIOCGSID];
 
 /// `ioctl(fd, request, arg)` — route by fd kind.
 ///
@@ -133,9 +130,7 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         }
         if request == FIONREAD {
             let pending = match &slot.entry {
-                FdEntry::UnixStream(endpoint) => {
-                    endpoint.incoming.lock().unwrap().buf.len() as i32
-                }
+                FdEntry::UnixStream(endpoint) => endpoint.incoming.lock().unwrap().buf.len() as i32,
                 FdEntry::UnixDatagram(endpoint) => endpoint
                     .incoming
                     .lock()
@@ -157,6 +152,10 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         // vetted terminal set and generic nonblocking toggle execute for
         // real on the identity descriptor.
         FdEntry::RealFd { .. } => {
+            if TERMINAL_PID_REQUESTS.contains(&request) {
+                drop(files);
+                return tty_ioctl_via_host(k, t, fd, request, arg);
+            }
             if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
                 trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (identity fd)");
                 Response::Continue
@@ -172,6 +171,10 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         FdEntry::Stdio { host_fd } => {
             let host_fd = *host_fd;
             if host_fd == fd {
+                if TERMINAL_PID_REQUESTS.contains(&request) {
+                    drop(files);
+                    return tty_ioctl_via_host(k, t, host_fd, request, arg);
+                }
                 if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
                     trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (identity fd)");
                     return Response::Continue;
@@ -179,7 +182,7 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
                 return Response::ReturnErrno(errno::ENOTTY);
             }
             drop(files);
-            tty_ioctl_via_host(t, host_fd, request, arg)
+            tty_ioctl_via_host(k, t, host_fd, request, arg)
         }
         // /dev/tty: the virtual fd number is not the host fd, so CONTINUE
         // would hit the wrong descriptor — the supervisor performs the
@@ -187,7 +190,7 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         FdEntry::Tty { host_fd } => {
             let host_fd = *host_fd;
             drop(files);
-            tty_ioctl_via_host(t, host_fd, request, arg)
+            tty_ioctl_via_host(k, t, host_fd, request, arg)
         }
         // Regular files: FIONREAD reports size − position, like the kernel's
         // generic path; no other request exists for files.
@@ -362,13 +365,11 @@ fn apply_kernel_termios(raw: &[u8], term: &mut libc::termios) {
 /// child memory; the requests are exactly the [`TERMINAL_CONTINUE`] set —
 /// anything else is `ENOTTY` without touching the host terminal.
 ///
-/// `TIOCSPGRP` deserves a note: the guest passes a sandbox process group,
-/// which is a REAL host process group (Stage 4 forks are real), in the same
-/// session as the terminal (the sandbox never calls setsid). So the host
-/// `tcsetpgrp` succeeds and keyboard signals (Ctrl-C) are delivered by the
-/// kernel to the guest's foreground job — real job control, not an
-/// emulation.
-fn tty_ioctl_via_host(t: &Task, host_fd: i32, request: u64, arg: u64) -> Response {
+/// PID-bearing job-control requests translate between the Stage 19 virtual
+/// PID namespace and the real process groups/sessions stored by the host tty.
+/// The terminal still performs real job control and keyboard signal routing;
+/// only the identifiers crossing the guest ABI are virtualized.
+fn tty_ioctl_via_host(k: &Kernel, t: &Task, host_fd: i32, request: u64, arg: u64) -> Response {
     match request {
         TCGETS => {
             // SAFETY: zeroed termios is a valid out-buffer; tcgetattr fills it.
@@ -410,9 +411,8 @@ fn tty_ioctl_via_host(t: &Task, host_fd: i32, request: u64, arg: u64) -> Respons
                 return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
             }
             // SAFETY: reading the bytes of a valid winsize.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(&ws as *const libc::winsize as *const u8, 8)
-            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(&ws as *const libc::winsize as *const u8, 8) };
             match child_mem::write(t.mem_pid(), arg, bytes) {
                 Ok(()) => Response::ReturnValue(0),
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -432,20 +432,33 @@ fn tty_ioctl_via_host(t: &Task, host_fd: i32, request: u64, arg: u64) -> Respons
         }
         TIOCGPGRP => {
             // SAFETY: tcgetpgrp on a live terminal fd.
-            let pgid = unsafe { libc::tcgetpgrp(host_fd) };
-            if pgid < 0 {
+            let real_pgid = unsafe { libc::tcgetpgrp(host_fd) };
+            if real_pgid < 0 {
                 return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
             }
-            write_i32(t, arg, pgid)
+            let virtual_pgid = k
+                .tasks
+                .lock()
+                .unwrap()
+                .virtual_process_id(real_pgid)
+                .ok_or(errno::ESRCH);
+            match virtual_pgid {
+                Ok(pgid) => write_i32(t, arg, pgid),
+                Err(error) => Response::ReturnErrno(error),
+            }
         }
         TIOCSPGRP => {
-            let pgid = match read_i32(t, arg) {
+            let virtual_pgid = match read_i32(t, arg) {
                 Ok(v) => v,
                 Err(e) => return Response::ReturnErrno(e),
             };
-            // SAFETY: tcsetpgrp on a live terminal fd; the pgid is a real
-            // sandbox process group (see the function docs).
-            if unsafe { libc::tcsetpgrp(host_fd, pgid) } != 0 {
+            let real_pgid = match k.tasks.lock().unwrap().real_process_id(virtual_pgid) {
+                Some(pgid) => pgid,
+                None => return Response::ReturnErrno(errno::ESRCH),
+            };
+            // SAFETY: tcsetpgrp on a live terminal fd with the translated
+            // real process-group leader.
+            if unsafe { libc::tcsetpgrp(host_fd, real_pgid) } != 0 {
                 return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
             }
             Response::ReturnValue(0)
@@ -455,7 +468,28 @@ fn tty_ioctl_via_host(t: &Task, host_fd: i32, request: u64, arg: u64) -> Respons
             if unsafe { libc::ioctl(host_fd, TIOCGSID as _, &mut sid) } != 0 {
                 return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
             }
-            write_i32(t, arg, sid)
+            // The CLI may be the real session leader, so `sid` need not be
+            // a sandbox PID. Resolve it through any tracked process in that
+            // host session; the oldest virtual process is namespace init
+            // and therefore the virtual session leader.
+            let virtual_sid = k
+                .tasks
+                .lock()
+                .unwrap()
+                .all_tasks()
+                .into_iter()
+                .filter(|task| {
+                    // SAFETY: getsid reads process metadata for a tracked
+                    // descendant and has no pointer arguments.
+                    (unsafe { libc::getsid(task.real_tgid) }) == sid
+                })
+                .map(|task| task.virtual_tgid)
+                .min()
+                .ok_or(errno::ESRCH);
+            match virtual_sid {
+                Ok(sid) => write_i32(t, arg, sid),
+                Err(error) => Response::ReturnErrno(error),
+            }
         }
         TIOCEXCL | TIOCNXCL => {
             if unsafe { libc::ioctl(host_fd, request as _) } != 0 {

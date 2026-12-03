@@ -170,9 +170,8 @@ fn rlimit_of(t: &Task, res: u32) -> [u64; 2] {
 /// 0 or the caller (cross-process limits are out of scope — ESRCH, which is
 /// also what Linux says for a pid that does not exist).
 pub fn sys_prlimit64(k: &Kernel, t: &Task, pid: u64, res: u64, new: u64, old: u64) -> Response {
-    let _ = k;
     let pid = pid as u32 as i32;
-    if pid != 0 && pid != t.real_tgid && pid != t.real_tid {
+    if pid != 0 && k.tasks.lock().unwrap().get_virtual_process(pid).is_none() {
         return Response::ReturnErrno(errno::ESRCH);
     }
     let res = res as u32;

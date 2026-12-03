@@ -38,6 +38,11 @@ const SECCOMP_FILTER_FLAG_NEW_LISTENER: i32 = 1 << 3;
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 /// seccomp return value: queue a notification and block the caller.
 const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+/// Seccomp action that reports `PTRACE_EVENT_SECCOMP` to an attached tracer.
+///
+/// Avisor uses this only for PID-lifecycle calls whose real kernel side
+/// effects are required but whose arguments/results contain guest PIDs.
+const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
 /// seccomp return value: run the syscall normally.
 const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 /// Response flag: ignore `val`/`error` and execute the syscall for real
@@ -85,6 +90,14 @@ pub enum FilterPolicy<'a> {
     /// *between installing the filter and jumping to the program entry*
     /// (the fd handoff) — every entry is a documented, deliberate hole.
     TrapAllExcept(&'a [i32]),
+    /// Trap ordinary syscalls through user notification, but route the
+    /// listed PID-lifecycle calls through a narrow ptrace return translator.
+    TrapAllExceptWithTrace {
+        /// Calls that execute without either interception mechanism.
+        allow: &'a [i32],
+        /// Calls reported as `PTRACE_EVENT_SECCOMP`.
+        trace: &'a [i32],
+    },
 }
 
 /// Build the classic-BPF program for `policy`.
@@ -97,9 +110,29 @@ pub enum FilterPolicy<'a> {
 ///   otherwise:                       return <the other action>
 /// ```
 fn build_filter_program(policy: &FilterPolicy) -> Vec<libc::sock_filter> {
+    if let FilterPolicy::TrapAllExceptWithTrace { allow, trace } = policy {
+        let mut prog = Vec::with_capacity(allow.len() * 2 + trace.len() * 2 + 5);
+        prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARCH_OFFSET));
+        prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0));
+        prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
+        prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
+        // A one-instruction skip keeps the control flow obvious: mismatch
+        // skips the action, match falls into it.
+        for nr in *trace {
+            prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, *nr as u32, 0, 1));
+            prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_TRACE));
+        }
+        for nr in *allow {
+            prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, *nr as u32, 0, 1));
+            prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        }
+        prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF));
+        return prog;
+    }
     let (list, trap_when_listed) = match policy {
         FilterPolicy::TrapOnly(l) => (*l, true),
         FilterPolicy::TrapAllExcept(l) => (*l, false),
+        FilterPolicy::TrapAllExceptWithTrace { .. } => unreachable!("handled above"),
     };
     // BPF jump offsets are a single byte; refuse absurd lists rather than wrap.
     debug_assert!(list.len() <= 200, "too many syscalls for one BPF jump table");

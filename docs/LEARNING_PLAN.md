@@ -846,6 +846,43 @@ work through glibc; idle redis-server holds +PONG at 0.00 s CPU per
 
 ---
 
+## Stage 19 — Virtual PID Namespace
+
+> ✅ Guest process IDs are allocated and translated by the Sentry — learning
+> document:
+> [`docs/stages/stage-19-virtual-pid-namespace.md`](stages/stage-19-virtual-pid-namespace.md).
+
+Add a Sentry-owned PID namespace without wrapping the sandbox in a host PID
+namespace. Linux continues to provide real tasks and parent/child mechanics;
+the guest observes only monotonic namespace-local process and thread IDs.
+
+**Concepts to learn**
+- PID, TID, TGID, PPID, process-group, and session identity boundaries.
+- Why seccomp notification cannot both continue a syscall and replace its
+  return value.
+- How gVisor's Sentry-owned task model differs from Avisor's host-task
+  execution platform.
+- Historical PID mappings for zombie selection and wait-result translation.
+
+**Tasks**
+- [x] Virtual identity and bidirectional mappings in `TaskTable`.
+- [x] PID/TID getters, signals, limits, credentials, and procfs translation.
+- [x] Narrow ptrace lifecycle translation for clone, wait, process groups,
+      and sessions; ordinary syscalls remain seccomp user notifications.
+- [x] Process, thread, wait, signal, process-group, and procfs integration
+      coverage.
+
+**Milestone:** ✅ **PASSED** (2026-12-03) — the initial process is PID/TID 1
+with PPID 0; fork returns and wait reports PID 2; a later pthread has TID 3
+and TGID 1; `/proc`, positive signal targets, and process-group queries agree.
+
+**Study material**
+- `man 7 pid_namespaces`, `man 2 clone`, `man 2 wait4`, `man 2 ptrace`
+- Linux `kernel/pid.c`, `kernel/fork.c`, `kernel/exit.c`
+- gVisor: `pkg/sentry/kernel/pid_namespace.go`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

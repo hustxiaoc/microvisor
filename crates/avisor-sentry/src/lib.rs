@@ -38,6 +38,7 @@ pub mod loader;
 pub mod mem;
 pub mod misc;
 pub mod p9client;
+pub mod pidns;
 pub mod pollables;
 pub mod process;
 pub mod procfs;

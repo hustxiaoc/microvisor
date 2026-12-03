@@ -93,7 +93,12 @@ fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String,
 }
 
 /// [`run_mv`] with extra `avisor run` flags (the Stage 16 container flags).
-fn run_mv_flags(binary: &Path, root: Option<&Path>, flags: &[&str], args: &[&str]) -> (String, String, i32) {
+fn run_mv_flags(
+    binary: &Path,
+    root: Option<&Path>,
+    flags: &[&str],
+    args: &[&str],
+) -> (String, String, i32) {
     let avisor = env!("CARGO_BIN_EXE_avisor");
     let mut cmd = Command::new(avisor);
     cmd.arg("run");
@@ -140,6 +145,28 @@ fn collect_sandbox(mut child: std::process::Child, timeout: Duration) -> (String
     }
 }
 
+/// Return every current Linux descendant of `root`, using the kernel's
+/// per-task `children` list. Tests use host IDs only from outside Avisor;
+/// guest output contains virtual IDs after Stage 19.
+fn host_descendants(root: i32) -> Vec<i32> {
+    let mut descendants = Vec::new();
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        let path = format!("/proc/{parent}/task/{parent}/children");
+        let Ok(children) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for child in children
+            .split_whitespace()
+            .filter_map(|value| value.parse::<i32>().ok())
+        {
+            descendants.push(child);
+            pending.push(child);
+        }
+    }
+    descendants
+}
+
 /// Run `avisor run <binary>` with a timeout; returns (stdout, exit code).
 fn run_in_sandbox(binary: &Path) -> (String, i32) {
     let (stdout, stderr, code) = run_mv(binary, None, &[]);
@@ -162,13 +189,21 @@ fn run_natively(binary: &Path) -> (String, i32) {
 /// code — matching native execution exactly.
 #[test]
 fn hello_world_prints_and_exits() {
-    let Some(bin) = build_fixture("hello") else { return };
+    let Some(bin) = build_fixture("hello") else {
+        return;
+    };
 
     let (native_out, native_code) = run_natively(&bin);
     let (sandbox_out, sandbox_code) = run_in_sandbox(&bin);
 
-    assert_eq!(sandbox_out, native_out, "stdout must match native execution");
-    assert_eq!(sandbox_code, native_code, "exit code must match native execution");
+    assert_eq!(
+        sandbox_out, native_out,
+        "stdout must match native execution"
+    );
+    assert_eq!(
+        sandbox_code, native_code,
+        "exit code must match native execution"
+    );
     assert_eq!(sandbox_out, "hello from sandbox\n");
     assert_eq!(sandbox_code, 42);
 }
@@ -176,7 +211,9 @@ fn hello_world_prints_and_exits() {
 /// The toy allocator: brk growth, mmap/munmap/realloc, all writable.
 #[test]
 fn memory_syscalls_use_the_toy_allocator() {
-    let Some(bin) = build_fixture("mem") else { return };
+    let Some(bin) = build_fixture("mem") else {
+        return;
+    };
 
     let (sandbox_out, sandbox_code) = run_in_sandbox(&bin);
 
@@ -188,7 +225,9 @@ fn memory_syscalls_use_the_toy_allocator() {
 /// anonymous pages to executable permissions.
 #[test]
 fn large_sparse_mmap_and_jit_protection_work() {
-    let Some(bin) = build_fixture("large_mmap") else { return };
+    let Some(bin) = build_fixture("large_mmap") else {
+        return;
+    };
     let native = run_natively(&bin);
     assert_eq!(native, ("large mmap ok\n".into(), 0));
     assert_eq!(run_in_sandbox(&bin), native);
@@ -198,7 +237,9 @@ fn large_sparse_mmap_and_jit_protection_work() {
 /// behavior, still intact through the Stage 1 rewrite.
 #[test]
 fn exit_code_propagates() {
-    let Some(bin) = build_fixture("hello") else { return };
+    let Some(bin) = build_fixture("hello") else {
+        return;
+    };
     let (_out, code) = run_in_sandbox(&bin);
     assert_eq!(code, 42);
 }
@@ -227,8 +268,14 @@ fn dynamic_hello_loads_interpreter_and_libc() {
     let (native_out, native_code) = run_natively(&binary);
     let (sandbox_out, sandbox_code) = run_in_sandbox(&binary);
 
-    assert_eq!(sandbox_out, native_out, "stdout must match native execution");
-    assert_eq!(sandbox_code, native_code, "exit code must match native execution");
+    assert_eq!(
+        sandbox_out, native_out,
+        "stdout must match native execution"
+    );
+    assert_eq!(
+        sandbox_code, native_code,
+        "exit code must match native execution"
+    );
     assert_eq!(sandbox_out, "dynamic hello\n");
     assert_eq!(sandbox_code, 23);
 }
@@ -276,7 +323,9 @@ fn stage_in_root(root: &Path, bin: &Path) -> PathBuf {
 /// read is exercised on an unmanaged file instead.)
 #[test]
 fn cat_reads_file_through_gofer() {
-    let Some(cat) = build_fixture("cat") else { return };
+    let Some(cat) = build_fixture("cat") else {
+        return;
+    };
     let root = build_rootfs();
     let cat = stage_in_root(root, &cat);
 
@@ -295,7 +344,9 @@ fn cat_reads_file_through_gofer() {
 /// The milestone's other half: `ls /` inside the sandbox lists the rootfs.
 #[test]
 fn ls_lists_sandbox_root() {
-    let Some(ls) = build_fixture("ls") else { return };
+    let Some(ls) = build_fixture("ls") else {
+        return;
+    };
     let root = build_rootfs();
     let ls = stage_in_root(root, &ls);
 
@@ -309,7 +360,9 @@ fn ls_lists_sandbox_root() {
 /// succeed. It must fail instead.
 #[test]
 fn dotdot_cannot_escape_root() {
-    let Some(cat) = build_fixture("cat") else { return };
+    let Some(cat) = build_fixture("cat") else {
+        return;
+    };
     let root = build_rootfs();
     let cat = stage_in_root(root, &cat);
 
@@ -323,7 +376,9 @@ fn dotdot_cannot_escape_root() {
 /// the host's /etc. The sandbox has no etc/passwd, so cat must fail.
 #[test]
 fn absolute_symlink_cannot_escape_root() {
-    let Some(cat) = build_fixture("cat") else { return };
+    let Some(cat) = build_fixture("cat") else {
+        return;
+    };
     let root = build_rootfs();
     let cat = stage_in_root(root, &cat);
 
@@ -339,7 +394,9 @@ fn absolute_symlink_cannot_escape_root() {
 /// at the root).
 #[test]
 fn relative_paths_resolve_from_virtual_cwd() {
-    let Some(cat) = build_fixture("cat") else { return };
+    let Some(cat) = build_fixture("cat") else {
+        return;
+    };
     let root = build_rootfs();
     let cat = stage_in_root(root, &cat);
 
@@ -389,12 +446,31 @@ impl VethPair {
         };
         let ok = run_ok(
             "sudo",
-            &["-n", "ip", "link", "add", &pair.host, "type", "veth", "peer", "name", &pair.sandbox],
+            &[
+                "-n",
+                "ip",
+                "link",
+                "add",
+                &pair.host,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                &pair.sandbox,
+            ],
         ) && run_ok("sudo", &["-n", "ip", "link", "set", &pair.host, "up"])
             && run_ok("sudo", &["-n", "ip", "link", "set", &pair.sandbox, "up"])
             && run_ok(
                 "sudo",
-                &["-n", "ip", "addr", "add", &format!("{subnet}.1/30"), "dev", &pair.host],
+                &[
+                    "-n",
+                    "ip",
+                    "addr",
+                    "add",
+                    &format!("{subnet}.1/30"),
+                    "dev",
+                    &pair.host,
+                ],
             );
         if !ok {
             eprintln!("SKIP: veth setup failed");
@@ -489,16 +565,35 @@ fn run_mv_net_root(
 /// Real wait4(2) must preserve exit codes and report ECHILD after reaping.
 #[test]
 fn stage4_fork_and_wait_match_linux() {
-    let Some(bin) = build_fixture("fork_wait") else { return };
+    let Some(bin) = build_fixture("fork_wait") else {
+        return;
+    };
     let native = run_natively(&bin);
     assert_eq!(native, ("fork ok\n".into(), 0));
     assert_eq!(run_in_sandbox(&bin), native);
 }
 
+/// Stage 19: the Sentry owns one PID namespace whose init is PID 1.
+///
+/// The fixture covers process and thread allocation, clone and wait return
+/// translation, signal lookup, process groups, and the `/proc` view used by
+/// `ps`. Host PID values must not escape through any of those surfaces.
+#[test]
+fn stage19_virtual_pid_namespace_is_consistent() {
+    let Some(bin) = build_fixture("pid_namespace") else {
+        return;
+    };
+    let (out, err, code) = run_mv(&bin, None, &[]);
+    assert_eq!(code, 0, "PID namespace fixture failed: {err}\n{out}");
+    assert_eq!(out, "pid namespace ok\n");
+}
+
 /// SIGTERM to the CLI must reap both the sandbox init and its fork child.
 #[test]
 fn stage4_shutdown_reaps_forked_tasks() {
-    let Some(bin) = build_fixture("fork_wait") else { return };
+    let Some(bin) = build_fixture("fork_wait") else {
+        return;
+    };
     let mut child = Command::new(env!("CARGO_BIN_EXE_avisor"))
         .arg("run")
         .arg(bin)
@@ -518,14 +613,23 @@ fn stage4_shutdown_reaps_forked_tasks() {
     while !ready.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
+    let host_pids = host_descendants(cli_pid);
+    assert!(
+        host_pids.len() >= 3,
+        "expected gofer, sandbox init, and fork child; found {host_pids:?}"
+    );
     // SAFETY: cli_pid names this test's still-owned child.
     assert_eq!(unsafe { libc::kill(cli_pid, libc::SIGTERM) }, 0);
     let (_, err, code) = collect_sandbox(child, Duration::from_secs(6));
     assert_eq!(code, 128 + libc::SIGTERM, "{err}");
     let line = ready.join().unwrap();
-    let pids: Vec<i32> = line.split_whitespace().map(|pid| pid.parse().unwrap()).collect();
+    let pids: Vec<i32> = line
+        .split_whitespace()
+        .map(|pid| pid.parse().unwrap())
+        .collect();
     assert_eq!(pids.len(), 2, "fixture did not report both tasks");
-    for pid in pids {
+    assert_eq!(pids, [1, 2], "fixture did not report virtual PID 1 and 2");
+    for pid in host_pids {
         // SAFETY: signal zero only checks existence; it delivers no signal.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "{pid} survived shutdown");
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
@@ -535,7 +639,9 @@ fn stage4_shutdown_reaps_forked_tasks() {
 /// The guest handler receives native siginfo and returns through rt_sigreturn.
 #[test]
 fn stage4_signal_delivery_matches_linux() {
-    let Some(bin) = build_fixture("sig_hand") else { return };
+    let Some(bin) = build_fixture("sig_hand") else {
+        return;
+    };
     let native = run_natively(&bin);
     assert_eq!(native, ("handler ran with siginfo\nsignals ok\n".into(), 0));
     assert_eq!(run_in_sandbox(&bin), native);
@@ -544,8 +650,12 @@ fn stage4_signal_delivery_matches_linux() {
 /// Exec must resume at the second image with its new argv and exit status.
 #[test]
 fn stage4_exec_replaces_image() {
-    let Some(first) = build_fixture("exec_chain") else { return };
-    let Some(second) = build_fixture("second") else { return };
+    let Some(first) = build_fixture("exec_chain") else {
+        return;
+    };
+    let Some(second) = build_fixture("second") else {
+        return;
+    };
     let second = second.to_str().unwrap();
     let native = Command::new(&first).arg(second).output().unwrap();
     let (out, err, code) = run_mv(&first, None, &[second]);
@@ -575,7 +685,9 @@ fn dynamic_exec_loads_interpreter_and_libc() {
 /// The same fd syscalls operate on kernel fds natively and virtual fds here.
 #[test]
 fn stage4_pollables_and_proc() {
-    let Some(bin) = build_fixture("pollables") else { return };
+    let Some(bin) = build_fixture("pollables") else {
+        return;
+    };
     let native = run_natively(&bin);
     assert_eq!(native, ("pollables ok\n".into(), 0));
     assert_eq!(run_in_sandbox(&bin), native);
@@ -585,9 +697,15 @@ fn stage4_pollables_and_proc() {
 /// and exec. Compare the redirected bytes with a native shell pipeline.
 #[test]
 fn stage4_shell_pipeline() {
-    let Some(shell) = build_fixture("minish") else { return };
-    let Some(cat) = build_fixture("cat") else { return };
-    let Some(tr) = build_fixture("tr") else { return };
+    let Some(shell) = build_fixture("minish") else {
+        return;
+    };
+    let Some(cat) = build_fixture("cat") else {
+        return;
+    };
+    let Some(tr) = build_fixture("tr") else {
+        return;
+    };
     let root = fixture_dir().join("pipeline-root");
     std::fs::create_dir_all(root.join("bin")).unwrap();
     std::fs::copy(cat, root.join("bin/cat")).unwrap();
@@ -604,14 +722,21 @@ fn stage4_shell_pipeline() {
     let shell = stage_in_root(&root, &shell);
     let (_, err, code) = run_mv(&shell, Some(&root), &["-c", "cat file | tr a-z A-Z > out"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(std::fs::read(root.join("out")).unwrap(), std::fs::read(root.join("native")).unwrap());
+    assert_eq!(
+        std::fs::read(root.join("out")).unwrap(),
+        std::fs::read(root.join("native")).unwrap()
+    );
 }
 
 /// Two live TCP connections must both be serviced by one epoll server.
 #[test]
 fn stage4_epoll_echo_concurrent_connections() {
-    let Some(echo) = build_fixture("epoll_echo") else { return };
-    let Some(tap) = TapGuard::setup("e", "10.204.0") else { return };
+    let Some(echo) = build_fixture("epoll_echo") else {
+        return;
+    };
+    let Some(tap) = TapGuard::setup("e", "10.204.0") else {
+        return;
+    };
     let spec = format!("tap:{}=10.204.0.2/30", tap.name);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_avisor"));
     cmd.args(["run", "--net", &spec])
@@ -627,7 +752,9 @@ fn stage4_epoll_echo_concurrent_connections() {
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
-                    Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    Err(_) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
                     result => return result,
                 }
             }
@@ -678,7 +805,9 @@ impl TapGuard {
         let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
         let mut ok = run_ok(
             "sudo",
-            &["-n", "ip", "tuntap", "add", "dev", &name, "mode", "tap", "user", &user],
+            &[
+                "-n", "ip", "tuntap", "add", "dev", &name, "mode", "tap", "user", &user,
+            ],
         ) && run_ok("sudo", &["-n", "ip", "link", "set", &name, "up"]);
         if let Some(subnet) = subnet {
             ok = ok
@@ -758,25 +887,40 @@ impl Drop for IptablesGuard {
 /// avisor process running entirely unprivileged.
 #[test]
 fn http_get_through_tap_without_sudo() {
-    let Some(http) = build_fixture("http") else { return };
-    let Some(tap) = TapGuard::setup("h", "10.203.0") else { return };
+    let Some(http) = build_fixture("http") else {
+        return;
+    };
+    let Some(tap) = TapGuard::setup("h", "10.203.0") else {
+        return;
+    };
 
     let www = fixture_dir().join("www-tap");
     std::fs::create_dir_all(&www).unwrap();
     std::fs::write(www.join("index.html"), "avisor-tap-ok\n").unwrap();
     let server = Command::new("python3")
-        .args(["-m", "http.server", "28081", "--bind", "10.203.0.1", "--directory"])
+        .args([
+            "-m",
+            "http.server",
+            "28081",
+            "--bind",
+            "10.203.0.1",
+            "--directory",
+        ])
         .arg(&www)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn http server");
     let _server = ServerGuard(server);
-    assert!(wait_for_port("10.203.0.1", 28081), "http server did not start");
+    assert!(
+        wait_for_port("10.203.0.1", 28081),
+        "http server did not start"
+    );
 
     // No sudo anywhere below this line: the tap is owned by us.
     let spec = format!("tap:{}=10.203.0.2/30", tap.name);
-    let (out, err, code) = run_mv_net_opts(&http, &spec, &["10.203.0.1", "28081", "/index.html"], false);
+    let (out, err, code) =
+        run_mv_net_opts(&http, &spec, &["10.203.0.1", "28081", "/index.html"], false);
     eprintln!("--- sandbox stderr ---\n{err}");
     assert_eq!(code, 0, "tap http fixture failed; stderr:\n{err}");
     assert!(out.contains("avisor-tap-ok"), "unexpected body: {out}");
@@ -786,22 +930,36 @@ fn http_get_through_tap_without_sudo() {
 /// connection driven entirely by the in-Sentry netstack.
 #[test]
 fn http_get_through_netstack() {
-    let Some(http) = build_fixture("http") else { return };
-    let Some(veth) = VethPair::setup("h", "10.200.0") else { return };
+    let Some(http) = build_fixture("http") else {
+        return;
+    };
+    let Some(veth) = VethPair::setup("h", "10.200.0") else {
+        return;
+    };
 
     // Host-side HTTP server on the veth host address.
     let www = fixture_dir().join("www");
     std::fs::create_dir_all(&www).unwrap();
     std::fs::write(www.join("index.html"), "avisor-net-ok\n").unwrap();
     let server = Command::new("python3")
-        .args(["-m", "http.server", "18080", "--bind", "10.200.0.1", "--directory"])
+        .args([
+            "-m",
+            "http.server",
+            "18080",
+            "--bind",
+            "10.200.0.1",
+            "--directory",
+        ])
         .arg(&www)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn http server");
     let _server = ServerGuard(server);
-    assert!(wait_for_port("10.200.0.1", 18080), "http server did not start");
+    assert!(
+        wait_for_port("10.200.0.1", 18080),
+        "http server did not start"
+    );
 
     let (out, err, code) = run_mv_net(
         &http,
@@ -816,8 +974,12 @@ fn http_get_through_netstack() {
 /// UDP echo through the netstack: sendto/recvfrom with source reporting.
 #[test]
 fn udp_echo_through_netstack() {
-    let Some(udp) = build_fixture("udp_echo") else { return };
-    let Some(veth) = VethPair::setup("u", "10.200.1") else { return };
+    let Some(udp) = build_fixture("udp_echo") else {
+        return;
+    };
+    let Some(veth) = VethPair::setup("u", "10.200.1") else {
+        return;
+    };
 
     // Host-side UDP echo server (python one-liner).
     let script = "import socket\n\
@@ -855,12 +1017,7 @@ fn udp_connect_getsockname_reports_selected_source() {
         return;
     };
     let spec = format!("tap:{}=10.218.0.2/30", tap.name);
-    let sandbox = run_mv_net_opts(
-        &binary,
-        &spec,
-        &["10.218.0.1", "10.218.0.2"],
-        false,
-    );
+    let sandbox = run_mv_net_opts(&binary, &spec, &["10.218.0.1", "10.218.0.2"], false);
     assert_eq!(sandbox.2, 0, "UDP name fixture failed: {}", sandbox.1);
     assert_eq!(sandbox.0, "udp connect name ok\n");
 }
@@ -882,7 +1039,9 @@ fn sendmmsg_updates_lengths_and_preserves_order() {
 /// PRNG-served getrandom. See `docs/stages/stage-5-*.md` for the design.
 #[test]
 fn stage5_time_and_randomness_virtualized() {
-    let Some(bin) = build_fixture("time_rng") else { return };
+    let Some(bin) = build_fixture("time_rng") else {
+        return;
+    };
     let (out, err, code) = run_mv(&bin, None, &[]);
     assert_eq!(code, 0, "time_rng failed: {err}");
     assert!(out.contains("time ok"), "missing clock checks: {out}");
@@ -905,7 +1064,9 @@ fn interval_timer_interrupts_pending_sleep() {
 /// an unrelated trapped syscall until a sleeper's deadline.
 #[test]
 fn stage12_pending_sleep_reactor_prevents_worker_starvation() {
-    let Some(bin) = build_fixture("pending_reactor") else { return };
+    let Some(bin) = build_fixture("pending_reactor") else {
+        return;
+    };
     let (out, err, code) = run_mv(&bin, None, &[]);
     assert_eq!(code, 0, "pending reactor fixture failed: {err}");
     assert!(out.contains("reactor ok"), "unexpected stdout: {out}");
@@ -1009,7 +1170,11 @@ fn stage14_accept_pending_reactor_prevents_worker_starvation() {
     let mut native_command = Command::new(&binary);
     native_command.args(["127.0.0.1", &native_base.to_string()]);
     let native = run_accept_reactor_fixture(native_command, "127.0.0.1", native_base);
-    assert!(native.2.success(), "native accept fixture failed:\n{}", native.1);
+    assert!(
+        native.2.success(),
+        "native accept fixture failed:\n{}",
+        native.1
+    );
     assert_eq!(native.0, "accept reactor ready\naccept reactor ok\n");
 
     let Some(tap) = TapGuard::setup("a", "10.214.0") else {
@@ -1122,12 +1287,13 @@ fn stage14_connect_pending_reactor_prevents_worker_starvation() {
     let mut native_command = Command::new(&binary);
     native_command.args(["127.0.0.1", &native_base.to_string()]);
     let native_process = spawn_connect_reactor_fixture(native_command);
-    let native = finish_connect_reactor_fixture(
-        native_process.0,
-        native_process.1,
-        native_process.2,
+    let native =
+        finish_connect_reactor_fixture(native_process.0, native_process.1, native_process.2);
+    assert!(
+        native.2.success(),
+        "native connect fixture failed:\n{}",
+        native.1
     );
-    assert!(native.2.success(), "native connect fixture failed:\n{}", native.1);
     assert_eq!(native.0, "connect reactor ready\nconnect reactor ok\n");
 
     let Some(tap) = TapGuard::setup("c", "10.215.0") else {
@@ -1156,11 +1322,8 @@ fn stage14_connect_pending_reactor_prevents_worker_starvation() {
         .arg(binary)
         .args(["10.215.0.1", &sandbox_base.to_string()]);
     let sandbox_process = spawn_connect_reactor_fixture(sandbox_command);
-    let sandbox = finish_connect_reactor_fixture(
-        sandbox_process.0,
-        sandbox_process.1,
-        sandbox_process.2,
-    );
+    let sandbox =
+        finish_connect_reactor_fixture(sandbox_process.0, sandbox_process.1, sandbox_process.2);
     assert!(firewall.remove(), "remove temporary SYN-drop rule");
     assert!(
         sandbox.2.success(),
@@ -1266,7 +1429,11 @@ fn stage14_recv_pending_reactor_prevents_worker_starvation() {
     let mut native_command = Command::new(&binary);
     native_command.args(["127.0.0.1", &native_port.to_string()]);
     let native = run_recv_reactor_fixture(native_command, "127.0.0.1", native_port);
-    assert!(native.2.success(), "native receive fixture failed:\n{}", native.1);
+    assert!(
+        native.2.success(),
+        "native receive fixture failed:\n{}",
+        native.1
+    );
     assert_eq!(native.0, "recv reactor ready\nrecv reactor ok\n");
 
     let Some(tap) = TapGuard::setup("r", "10.216.0") else {
@@ -1318,9 +1485,7 @@ fn run_send_reactor_fixture(
                         match connection.read(&mut buffer) {
                             Ok(0) => return Ok(()),
                             Ok(_) => {}
-                            Err(error)
-                                if error.kind() == io::ErrorKind::ConnectionReset =>
-                            {
+                            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
                                 return Ok(());
                             }
                             Err(error) => return Err(error),
@@ -1403,7 +1568,11 @@ fn stage14_send_pending_reactor_prevents_worker_starvation() {
     let mut native_command = Command::new(&binary);
     native_command.args(["127.0.0.1", &native_port.to_string()]);
     let native = run_send_reactor_fixture(native_command, "127.0.0.1", native_port);
-    assert!(native.2.success(), "native send fixture failed:\n{}", native.1);
+    assert!(
+        native.2.success(),
+        "native send fixture failed:\n{}",
+        native.1
+    );
     assert_eq!(native.0, "send reactor ready\nsend reactor ok\n");
 
     let Some(tap) = TapGuard::setup("s", "10.217.0") else {
@@ -1434,10 +1603,7 @@ fn stage14_pipe_pending_reactor_prevents_worker_starvation() {
         return;
     };
     let native = run_natively(&binary);
-    assert_eq!(
-        native,
-        ("pipe reactor ready\npipe reactor ok\n".into(), 0)
-    );
+    assert_eq!(native, ("pipe reactor ready\npipe reactor ok\n".into(), 0));
     assert_eq!(run_in_sandbox(&binary), native);
 }
 
@@ -1466,7 +1632,10 @@ fn stage14_sigsuspend_pending_reactor_prevents_worker_starvation() {
     let native = run_natively(&binary);
     assert_eq!(
         native,
-        ("sigsuspend reactor ready\nsigsuspend reactor ok\n".into(), 0)
+        (
+            "sigsuspend reactor ready\nsigsuspend reactor ok\n".into(),
+            0
+        )
     );
     assert_eq!(run_in_sandbox(&binary), native);
 }
@@ -1496,7 +1665,10 @@ fn stage15_named_unix_stream_semantics() {
     let native = run_natively(&binary);
     assert_eq!(
         native,
-        ("named unix accepts ready\nnamed unix streams ok\n".into(), 0)
+        (
+            "named unix accepts ready\nnamed unix streams ok\n".into(),
+            0
+        )
     );
     assert_eq!(run_in_sandbox(&binary), native);
 }
@@ -1550,19 +1722,33 @@ fn stage15_unix_ancillary_semantics() {
 }
 
 /// Stage 5: ioctl per-fd dispatch — the vetted terminal group continues to
-/// a real pty (isatty, TIOCGWINSZ, termios), pipes answer FIONREAD, regular
-/// files answer FIONREAD = size − position, and unknown requests get ENOTTY.
+/// a real pty (isatty, TIOCGWINSZ, termios), PID-bearing tty requests agree
+/// with the virtual process group, pipes answer FIONREAD, regular files
+/// answer FIONREAD = size − position, and unknown requests get ENOTTY.
 #[test]
 fn stage5_ioctl_per_fd_dispatch() {
-    let Some(bin) = build_fixture("ioctl_demo") else { return };
+    let Some(bin) = build_fixture("ioctl_demo") else {
+        return;
+    };
     // A pty pair with a harness-chosen window size; the slave becomes the
     // sandbox's stdin, so the guest sees a genuine terminal on fd 0.
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
-    let ws = libc::winsize { ws_row: 12, ws_col: 34, ws_xpixel: 0, ws_ypixel: 0 };
+    let ws = libc::winsize {
+        ws_row: 12,
+        ws_col: 34,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
     // SAFETY: openpty fills both fds; null name/termios are allowed.
     let rc = unsafe {
-        libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), &ws)
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &ws,
+        )
     };
     assert!(rc == 0, "openpty: {}", std::io::Error::last_os_error());
 
@@ -1574,8 +1760,23 @@ fn stage5_ioctl_per_fd_dispatch() {
         .arg(&bin)
         .stdin(Stdio::from(slave))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    // The pty must be the CLI session's controlling terminal. BusyBox job
+    // control compares getpgrp() with TIOCGPGRP and loops on SIGTTIN when
+    // those values come from different PID domains.
+    // SAFETY: pre_exec runs after fork in the child; setsid and TIOCSCTTY
+    // affect only that child and its inherited stdin.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        })
+    };
     let child = cmd.spawn().expect("spawn avisor");
     let (out, err, code) = collect_sandbox(child, Duration::from_secs(15));
     // SAFETY: master is a live fd we own; close exactly once.
@@ -1590,7 +1791,9 @@ fn stage5_ioctl_per_fd_dispatch() {
 #[test]
 fn stage5_mutating_file_surface() {
     use std::os::unix::fs::PermissionsExt;
-    let Some(bin) = build_fixture("fs_mut") else { return };
+    let Some(bin) = build_fixture("fs_mut") else {
+        return;
+    };
     let root = std::env::temp_dir().join(format!("mv-fsmut-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let bin = stage_in_root(&root, &bin);
@@ -1606,7 +1809,10 @@ fn stage5_mutating_file_surface() {
     let lnk = std::fs::symlink_metadata(root.join("lnk")).unwrap();
     assert!(lnk.file_type().is_symlink(), "lnk is not a symlink");
     assert_eq!(
-        std::fs::read_link(root.join("lnk")).unwrap().to_str().unwrap(),
+        std::fs::read_link(root.join("lnk"))
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "target",
     );
     assert!(!root.join("f").exists(), "f survived rename");
@@ -1619,7 +1825,9 @@ fn stage5_mutating_file_surface() {
 /// EPERM/ENOSYS refusals.
 #[test]
 fn stage5_misc_sweep() {
-    let Some(bin) = build_fixture("misc") else { return };
+    let Some(bin) = build_fixture("misc") else {
+        return;
+    };
     // A scratch root: the fixture creates files in its cwd.
     let root = std::env::temp_dir().join(format!("mv-misc-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -1708,7 +1916,10 @@ rm -rf /t
 echo SMOKE-OK
 "#;
     let (out, err, code) = run_mv_path(Path::new("/bin/busybox"), &root, &["sh", "-c", script]);
-    assert_eq!(code, 0, "busybox smoke failed; stderr:\n{err}\nstdout:\n{out}");
+    assert_eq!(
+        code, 0,
+        "busybox smoke failed; stderr:\n{err}\nstdout:\n{out}"
+    );
     assert!(out.contains("SMOKE-OK"), "script did not complete: {out}");
     std::fs::remove_dir_all(&root).ok();
 }
@@ -1722,7 +1933,9 @@ fn stage5_busybox_net_client() {
         eprintln!("AVISOR_BUSYBOX not set; skipping busybox net client");
         return;
     };
-    let Some(pair) = VethPair::setup("b", "10.200.9") else { return };
+    let Some(pair) = VethPair::setup("b", "10.200.9") else {
+        return;
+    };
     let root = busybox_root(&bb);
     // Host-side one-shot server: read a line, reply "pong:<line>", close.
     let listener = std::net::TcpListener::bind("10.200.9.1:19077").expect("bind host server");
@@ -1738,7 +1951,11 @@ fn stage5_busybox_net_client() {
     let (out, err, code) = run_mv_net_root(
         Path::new("/bin/busybox"),
         &pair.net_spec(),
-        &["sh", "-c", &format!("echo ping | /bin/nc {host_arg} {port_arg}")],
+        &[
+            "sh",
+            "-c",
+            &format!("echo ping | /bin/nc {host_arg} {port_arg}"),
+        ],
         true,
         Some(&root),
     );
@@ -1757,7 +1974,9 @@ fn stage5_busybox_net_client() {
 /// cleanly.
 #[test]
 fn stage7_threads_share_virtual_state() {
-    let Some(bin) = build_fixture("threads") else { return };
+    let Some(bin) = build_fixture("threads") else {
+        return;
+    };
     let root = std::env::temp_dir().join(format!("mv-thr-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let bin = stage_in_root(&root, &bin);
@@ -1773,7 +1992,9 @@ fn stage7_threads_share_virtual_state() {
 /// (--root = tree); outputs must match.
 #[test]
 fn stage8_vfs_symlink_semantics() {
-    let Some(bin) = build_fixture("vfs") else { return };
+    let Some(bin) = build_fixture("vfs") else {
+        return;
+    };
     let root = std::env::temp_dir().join(format!("mv-vfs-{}", std::process::id()));
     std::fs::create_dir_all(root.join("dir/sub")).unwrap();
     std::fs::create_dir_all(root.join("other")).unwrap();
@@ -1806,7 +2027,9 @@ fn stage8_vfs_symlink_semantics() {
 /// MAP_SHARED|ANONYMOUS is coherent across fork.
 #[test]
 fn stage11_shared_mmap_coherence() {
-    let Some(bin) = build_fixture("shared_mmap") else { return };
+    let Some(bin) = build_fixture("shared_mmap") else {
+        return;
+    };
     let root = std::env::temp_dir().join(format!("mv-shm-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let bin = stage_in_root(&root, &bin);
@@ -1843,7 +2066,10 @@ ls /dev | grep -q null
 echo STAGE8-OK
 "#;
     let (out, err, code) = run_mv_path(Path::new("/bin/busybox"), &root, &["sh", "-c", script]);
-    assert_eq!(code, 0, "stage8 busybox failed; stderr:\n{err}\nstdout:\n{out}");
+    assert_eq!(
+        code, 0,
+        "stage8 busybox failed; stderr:\n{err}\nstdout:\n{out}"
+    );
     assert!(out.contains("STAGE8-OK"), "script did not complete: {out}");
     std::fs::remove_dir_all(&root).ok();
 }
@@ -1852,7 +2078,8 @@ echo STAGE8-OK
 /// (dynamic loading from Stage 6 + threads from Stage 7). Skips without a
 /// host python3.
 #[test]
-fn stage7_python_threading() {    let python = ["/usr/bin/python3.11", "/usr/bin/python3"]
+fn stage7_python_threading() {
+    let python = ["/usr/bin/python3.11", "/usr/bin/python3"]
         .iter()
         .find(|p| Path::new(p).exists());
     let Some(python) = python else {
@@ -1872,7 +2099,10 @@ fn stage7_python_threading() {    let python = ["/usr/bin/python3.11", "/usr/bin
                   print('python-threads', c)\n";
     let (out, err, code) = run_mv(Path::new(python), None, &["-c", script]);
     assert_eq!(code, 0, "python threading failed: {err}");
-    assert!(out.contains("python-threads 4000"), "unexpected stdout: {out}");
+    assert!(
+        out.contains("python-threads 4000"),
+        "unexpected stdout: {out}"
+    );
 }
 
 /// Stage 13 stretch: a host Node.js binary initializes V8's large virtual
@@ -1917,7 +2147,13 @@ fn stage5_busybox_interactive_job_control() {
     let mut slave: libc::c_int = -1;
     // SAFETY: openpty fills both fds; null name/termios/winsize are allowed.
     let rc = unsafe {
-        libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
     };
     assert!(rc == 0, "openpty: {}", std::io::Error::last_os_error());
     let slave = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(slave) };
@@ -1959,7 +2195,11 @@ fn stage5_busybox_interactive_job_control() {
         let deadline = Instant::now() + Duration::from_secs_f64(secs);
         let mut out = Vec::new();
         while Instant::now() < deadline {
-            let mut pfd = libc::pollfd { fd: master, events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd: master,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             // SAFETY: valid pollfd; 100ms slices keep the deadline honest.
             let n = unsafe { libc::poll(&mut pfd, 1, 100) };
             if n > 0 && pfd.revents & libc::POLLIN != 0 {
@@ -1986,7 +2226,10 @@ fn stage5_busybox_interactive_job_control() {
     };
 
     let banner = pump(master, 2.5);
-    assert!(!banner.contains("can't access tty"), "job control off: {banner}");
+    assert!(
+        !banner.contains("can't access tty"),
+        "job control off: {banner}"
+    );
 
     send(master, "sleep 30 &\r");
     pump(master, 0.6);
@@ -2018,7 +2261,11 @@ fn stage5_busybox_interactive_job_control() {
     };
     // SAFETY: master is ours; close exactly once.
     unsafe { libc::close(master) };
-    assert_eq!(status.code(), Some(0), "interactive session exit: {status:?}");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "interactive session exit: {status:?}"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -2043,13 +2290,22 @@ fn stage16_root(tag: &str) -> PathBuf {
 /// injected file (exactly like a native UTS namespace).
 #[test]
 fn stage16_container_identity() {
-    let Some(bin) = build_fixture("container_env") else { return };
+    let Some(bin) = build_fixture("container_env") else {
+        return;
+    };
     let root = stage16_root("ident");
     let bin = stage_in_root(&root, &bin);
     let (out, err, code) = run_mv_flags(
         &bin,
         Some(&root),
-        &["--hostname", "testbox", "--domainname", "example.test", "--workdir", "/work"],
+        &[
+            "--hostname",
+            "testbox",
+            "--domainname",
+            "example.test",
+            "--workdir",
+            "/work",
+        ],
         &[],
     );
     assert_eq!(code, 0, "container_env failed: {err}\n{out}");
@@ -2062,7 +2318,10 @@ fn stage16_container_identity() {
         "proc_hostname=mutated",
         "sys_hostname=mutated",
     ] {
-        assert!(out.lines().any(|l| l == want), "missing {want:?} in:\n{out}");
+        assert!(
+            out.lines().any(|l| l == want),
+            "missing {want:?} in:\n{out}"
+        );
     }
     std::fs::remove_dir_all(&root).ok();
 }
@@ -2072,7 +2331,9 @@ fn stage16_container_identity() {
 /// and --mask gives a file runc's /dev/null semantics.
 #[test]
 fn stage16_read_only_tmpfs_and_masks() {
-    let Some(bin) = build_fixture("ro_fs") else { return };
+    let Some(bin) = build_fixture("ro_fs") else {
+        return;
+    };
     let root = stage16_root("rofs");
     let bin = stage_in_root(&root, &bin);
     let (out, err, code) = run_mv_flags(
@@ -2091,7 +2352,9 @@ fn stage16_read_only_tmpfs_and_masks() {
 /// show up with their policies.
 #[test]
 fn stage16_proc_mounts_lists_the_virtual_table() {
-    let Some(cat) = build_fixture("cat") else { return };
+    let Some(cat) = build_fixture("cat") else {
+        return;
+    };
     let root = stage16_root("mounts");
     let cat = stage_in_root(&root, &cat);
     let (out, _err, code) = run_mv_flags(
@@ -2118,18 +2381,34 @@ fn stage16_proc_mounts_lists_the_virtual_table() {
 /// before the guest runs.
 #[test]
 fn stage16_workdir_creation_and_read_only_failure() {
-    let Some(bin) = build_fixture("container_env") else { return };
+    let Some(bin) = build_fixture("container_env") else {
+        return;
+    };
     let root = stage16_root("workdir");
     let bin = stage_in_root(&root, &bin);
 
     let (out, err, code) = run_mv_flags(&bin, Some(&root), &["--workdir", "/made/up"], &[]);
     assert_eq!(code, 0, "run failed: {err}");
     assert!(out.contains("cwd=/made/up"), "unexpected stdout: {out}");
-    assert!(root.join("made/up").is_dir(), "workdir not created on the host side");
+    assert!(
+        root.join("made/up").is_dir(),
+        "workdir not created on the host side"
+    );
 
-    let (_out, err, code) = run_mv_flags(&bin, Some(&root), &["--read-only", "--workdir", "/absent"], &[]);
-    assert_ne!(code, 0, "a missing workdir on a read-only root must fail the start");
-    assert!(err.contains("workdir"), "expected a workdir start error, got: {err}");
+    let (_out, err, code) = run_mv_flags(
+        &bin,
+        Some(&root),
+        &["--read-only", "--workdir", "/absent"],
+        &[],
+    );
+    assert_ne!(
+        code, 0,
+        "a missing workdir on a read-only root must fail the start"
+    );
+    assert!(
+        err.contains("workdir"),
+        "expected a workdir start error, got: {err}"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -2143,7 +2422,9 @@ fn stage16_workdir_creation_and_read_only_failure() {
 /// family implements the man-2 semantics including the one-way drop.
 #[test]
 fn stage17_virtual_root_credentials() {
-    let Some(bin) = build_fixture("creds") else { return };
+    let Some(bin) = build_fixture("creds") else {
+        return;
+    };
     let root = stage16_root("creds");
     // getpwuid(0) must find root: the rootfs needs a passwd entry (every
     // real image has one; our synthetic test root gets a minimal one).
@@ -2159,16 +2440,26 @@ fn stage17_virtual_root_credentials() {
 /// with no passwd entry gets HOME=/ (Docker's fallback).
 #[test]
 fn stage17_user_flag_sets_initial_credentials() {
-    let Some(bin) = build_fixture("creds") else { return };
+    let Some(bin) = build_fixture("creds") else {
+        return;
+    };
     let root = stage16_root("user");
     let bin = stage_in_root(&root, &bin);
-    let (out, err, code) = run_mv_flags(&bin, Some(&root), &["--user", "1234:5678"], &["print-uid"]);
+    let (out, err, code) =
+        run_mv_flags(&bin, Some(&root), &["--user", "1234:5678"], &["print-uid"]);
     assert_eq!(code, 0, "print-uid failed: {err}");
-    assert!(out.contains("uid=1234 gid=5678 home=/"), "unexpected stdout: {out}");
+    assert!(
+        out.contains("uid=1234 gid=5678 home=/"),
+        "unexpected stdout: {out}"
+    );
 
     // An explicit --env HOME=... wins over the derived value.
-    let (out, err, code) =
-        run_mv_flags(&bin, Some(&root), &["--env", "HOME=/custom"], &["print-uid"]);
+    let (out, err, code) = run_mv_flags(
+        &bin,
+        Some(&root),
+        &["--env", "HOME=/custom"],
+        &["print-uid"],
+    );
     assert_eq!(code, 0, "print-uid failed: {err}");
     assert!(out.contains("home=/custom"), "unexpected stdout: {out}");
     std::fs::remove_dir_all(&root).ok();
@@ -2179,16 +2470,27 @@ fn stage17_user_flag_sets_initial_credentials() {
 /// Uid/Gid/Groups lines.
 #[test]
 fn stage17_ownership_and_proc_status() {
-    let Some(cat) = build_fixture("cat") else { return };
+    let Some(cat) = build_fixture("cat") else {
+        return;
+    };
     let root = stage16_root("own");
     let cat = stage_in_root(&root, &cat);
     // /etc/motd exists (stage16_root); cat /proc/self/status through the
     // sandbox and check the credential lines.
     let (out, _err, code) = run_mv_flags(&cat, Some(&root), &[], &["/proc/self/status"]);
     assert_eq!(code, 0);
-    assert!(out.contains("Uid:\t0\t0\t0\t0"), "status Uid line wrong:\n{out}");
-    assert!(out.contains("Gid:\t0\t0\t0\t0"), "status Gid line wrong:\n{out}");
-    assert!(out.contains("Groups:\t0"), "status Groups line wrong:\n{out}");
+    assert!(
+        out.contains("Uid:\t0\t0\t0\t0"),
+        "status Uid line wrong:\n{out}"
+    );
+    assert!(
+        out.contains("Gid:\t0\t0\t0\t0"),
+        "status Gid line wrong:\n{out}"
+    );
+    assert!(
+        out.contains("Groups:\t0"),
+        "status Groups line wrong:\n{out}"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -2203,14 +2505,11 @@ fn stage17_ownership_and_proc_status() {
 /// fixture is the only one allowed).
 #[test]
 fn stage18_vdso_serves_clock_reads_without_trapping() {
-    let Some(bin) = build_fixture("vdso_clock") else { return };
+    let Some(bin) = build_fixture("vdso_clock") else {
+        return;
+    };
     let trace = std::env::temp_dir().join(format!("mv-vdso-{}.trace", std::process::id()));
-    let (out, err, code) = run_mv_flags(
-        &bin,
-        None,
-        &["--trace-log", trace.to_str().unwrap()],
-        &[],
-    );
+    let (out, err, code) = run_mv_flags(&bin, None, &["--trace-log", trace.to_str().unwrap()], &[]);
     assert_eq!(code, 0, "vdso_clock failed: {err}\n{out}");
     assert!(out.contains("vdso ok"), "unexpected stdout: {out}");
 
@@ -2223,7 +2522,11 @@ fn stage18_vdso_serves_clock_reads_without_trapping() {
     assert!(
         trapped <= 5,
         "expected the vDSO to absorb clock reads; {trapped} trapped clock_gettime calls:\n{}",
-        log.lines().filter(|l| l.contains("clock_gettime")).take(10).collect::<Vec<_>>().join("\n")
+        log.lines()
+            .filter(|l| l.contains("clock_gettime"))
+            .take(10)
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     std::fs::remove_file(&trace).ok();
 }
