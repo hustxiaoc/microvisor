@@ -13,7 +13,7 @@
 ## Stage 0 — Foundations: How Syscalls and Sandboxing Work
 
 > ✅ Complete — learning document: [`docs/stages/stage-0-foundations.md`](stages/stage-0-foundations.md)
-> ([commit `f66b1fa`](https://github.com/hustxiaoc/avisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe))
+> ([commit `f66b1fa`](https://github.com/provon/avisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe))
 
 Before writing any kernel code, build the mental model.
 
@@ -51,7 +51,7 @@ the supervisor) while its real pid, shown via unfiltered `gettid`, was different
 ## Stage 1 — Minimal Viable Kernel (matches README Phase 1)
 
 > ✅ Complete — learning document: [`docs/stages/stage-1-minimal-kernel.md`](stages/stage-1-minimal-kernel.md)
-> ([commit `bdddb46`](https://github.com/hustxiaoc/avisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0))
+> ([commit `bdddb46`](https://github.com/provon/avisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0))
 
 Run a static binary that prints and exits.
 
@@ -90,7 +90,7 @@ intercepted syscall.
 ## Stage 2 — File System Virtualization (README Phase 2)
 
 > ✅ Complete — learning document: [`docs/stages/stage-2-file-system.md`](stages/stage-2-file-system.md)
-> ([commit `32b3421`](https://github.com/hustxiaoc/avisor/commit/32b342162369288b333c60b7ab24964a11c49ab0))
+> ([commit `32b3421`](https://github.com/provon/avisor/commit/32b342162369288b333c60b7ab24964a11c49ab0))
 
 Run real programs that touch files, without the Sentry ever opening a host file.
 
@@ -133,7 +133,7 @@ confinement bug during development (a wrong `RESOLVE_IN_ROOT` constant).
 ## Stage 3 — Network Stack (README Phase 3)
 
 > ✅ Complete — learning document: [`docs/stages/stage-3-network-stack.md`](stages/stage-3-network-stack.md)
-> ([commit `95b0876`](https://github.com/hustxiaoc/avisor/commit/95b0876e4dac1ea3b9681a62acf7674740dc1cd7))
+> ([commit `95b0876`](https://github.com/provon/avisor/commit/95b0876e4dac1ea3b9681a62acf7674740dc1cd7))
 
 Give sandboxed programs real TCP/UDP sockets that terminate inside the Sentry.
 
@@ -261,7 +261,7 @@ stretch target was not attempted; busybox covers the milestone.
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-6-dynamic-loading.md`](stages/stage-6-dynamic-loading.md).
-> ([commit `18a6cad`](https://github.com/hustxiaoc/avisor/commit/18a6cad))
+> ([commit `18a6cad`](https://github.com/provon/avisor/commit/18a6cad))
 
 Run ordinary dynamically linked distribution binaries without giving the
 sandbox host file descriptors for its interpreter or shared libraries.
@@ -474,7 +474,7 @@ full suite (33/33) green.
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-12-pending-syscall-reactor.md`](stages/stage-12-pending-syscall-reactor.md).
-> ([commit `fa825d4`](https://github.com/hustxiaoc/avisor/commit/fa825d4))
+> ([commit `fa825d4`](https://github.com/provon/avisor/commit/fa825d4))
 
 Park blocking guest syscalls without parking syscall-worker threads, while
 keeping the implementation explicit and free of an async runtime.
@@ -510,7 +510,7 @@ longer exhaust the maximum eight-worker pool; an unrelated trapped
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-13-large-address-spaces.md`](stages/stage-13-large-address-spaces.md).
-> ([commit `2d2e5a7`](https://github.com/hustxiaoc/avisor/commit/2d2e5a7))
+> ([commit `2d2e5a7`](https://github.com/provon/avisor/commit/2d2e5a7))
 
 Support modern language runtimes whose startup reserves large sparse virtual
 address regions and later enables executable permissions for JIT code.
@@ -637,7 +637,7 @@ The next compatibility work is ordered by application value and dependency:
 > ✅ Unnamed stream/datagram pairs plus pathname and abstract stream and
 > datagram sockets are implemented and verified — learning document:
 > [`docs/stages/stage-15-unix-sockets.md`](stages/stage-15-unix-sockets.md).
-> ([commit `b3c5df7`](https://github.com/hustxiaoc/avisor/commit/b3c5df7))
+> ([commit `b3c5df7`](https://github.com/provon/avisor/commit/b3c5df7))
 
 Virtualize local inter-process byte streams and packet-preserving unnamed
 datagram pairs without proxying them through the host network stack or the

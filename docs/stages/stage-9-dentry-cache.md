@@ -6,7 +6,7 @@ full suite green.
 
 **History:** builds on the [Stage 8 VFS resolver](stage-8-vfs.md). This
 stage's commit:
-[`16dbb2a`](https://github.com/hustxiaoc/avisor/commit/16dbb2a).
+[`16dbb2a`](https://github.com/provon/avisor/commit/16dbb2a).
 
 ## Concepts learned
 

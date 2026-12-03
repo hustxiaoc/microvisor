@@ -7,7 +7,7 @@ common syscalls green.
 
 **History:** built on the
 [Stage 4 process/signal baseline](stage-4-processes-signals-compatibility.md).
-This stage's commit: [`9e9b085`](https://github.com/hustxiaoc/avisor/commit/9e9b085).
+This stage's commit: [`9e9b085`](https://github.com/provon/avisor/commit/9e9b085).
 See the [learning plan](../LEARNING_PLAN.md#stage-5--consolidation-most-of-gvisors-common-functionality),
 the [design boundaries](../design/stage-5-boundaries.md), and the
 [security boundary analysis](../design/security-boundary.md).
@@ -146,7 +146,7 @@ syscall; compare with `strace -f` on the native binary.
 
 ## Follow-up: real TTY support
 
-Commit [`57ec03e`](https://github.com/hustxiaoc/avisor/commit/57ec03e)
+Commit [`57ec03e`](https://github.com/provon/avisor/commit/57ec03e)
 closed the gap that made interactive shells print "can't access tty; job
 control turned off". Three ideas did the work, each a direct consequence of
 the architecture:

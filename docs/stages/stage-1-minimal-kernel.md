@@ -1,7 +1,7 @@
 # Stage 1 — Minimal Viable Kernel
 
 > **Status:** ✅ complete (milestone passed 2026-12-01)
-> **Commit:** [`bdddb46` — Stage 1: minimal viable kernel — static binaries run under full supervision](https://github.com/hustxiaoc/avisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0)
+> **Commit:** [`bdddb46` — Stage 1: minimal viable kernel — static binaries run under full supervision](https://github.com/provon/avisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0)
 > **Plan reference:** [`docs/LEARNING_PLAN.md` → Stage 1](../LEARNING_PLAN.md)
 > **Prerequisite reading:** [`stage-0-foundations.md`](stage-0-foundations.md)
 

@@ -1,7 +1,7 @@
 # Stage 3 — Network Stack
 
 > **Status:** ✅ complete (milestone passed 2026-12-01)
-> **Commit:** [`95b0876` — Stage 3: network stack — smoltcp + AF_PACKET bridge, sockets, poll](https://github.com/hustxiaoc/avisor/commit/95b0876e4dac1ea3b9681a62acf7674740dc1cd7)
+> **Commit:** [`95b0876` — Stage 3: network stack — smoltcp + AF_PACKET bridge, sockets, poll](https://github.com/provon/avisor/commit/95b0876e4dac1ea3b9681a62acf7674740dc1cd7)
 > **Plan reference:** [`docs/LEARNING_PLAN.md` → Stage 3](../LEARNING_PLAN.md)
 > **Prerequisite reading:** [`stage-2-file-system.md`](stage-2-file-system.md)
 

@@ -8,7 +8,7 @@ uid, not root.
 **History:** closes the gap documented in
 [`security-boundary.md`](../design/security-boundary.md) since Stage 5. This
 stage's commit:
-[`dbe3d8d`](https://github.com/hustxiaoc/avisor/commit/dbe3d8d).
+[`dbe3d8d`](https://github.com/provon/avisor/commit/dbe3d8d).
 
 ## Concepts learned
 

@@ -283,7 +283,7 @@ See [`docs/syscalls.md`](docs/syscalls.md) for per-syscall coverage.
 ### Build
 
 ```bash
-git clone https://github.com/hustxiaoc/avisor
+git clone https://github.com/provon/avisor
 cd avisor
 cargo build --release
 ```

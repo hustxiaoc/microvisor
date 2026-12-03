@@ -243,7 +243,7 @@ strace -f -e trace=rt_sigsuspend,kill,clock_gettime \
 - The pending list is scanned linearly; this stage targets worker
   availability, not high-cardinality event-loop performance.
 
-**History:** [initial reactor](https://github.com/hustxiaoc/avisor/commit/1c1cb70),
-[readiness migration](https://github.com/hustxiaoc/avisor/commit/e8175d0),
-[socket wait migration](https://github.com/hustxiaoc/avisor/commit/44b70ce),
-and [stage completion](https://github.com/hustxiaoc/avisor/commit/8c766c2).
+**History:** [initial reactor](https://github.com/provon/avisor/commit/1c1cb70),
+[readiness migration](https://github.com/provon/avisor/commit/e8175d0),
+[socket wait migration](https://github.com/provon/avisor/commit/44b70ce),
+and [stage completion](https://github.com/provon/avisor/commit/8c766c2).

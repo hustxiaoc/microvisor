@@ -1,7 +1,7 @@
 # Stage 0 — Foundations: How Syscalls and Sandboxing Work
 
 > **Status:** ✅ complete (milestone passed 2026-12-01)
-> **Commit:** [`f66b1fa` — Initial commit: project setup + Stage 0 (seccomp-notify supervision)](https://github.com/hustxiaoc/avisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe)
+> **Commit:** [`f66b1fa` — Initial commit: project setup + Stage 0 (seccomp-notify supervision)](https://github.com/provon/avisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe)
 > **Plan reference:** [`docs/LEARNING_PLAN.md` → Stage 0](../LEARNING_PLAN.md)
 
 This document is the learning record of Stage 0. It explains every concept the stage

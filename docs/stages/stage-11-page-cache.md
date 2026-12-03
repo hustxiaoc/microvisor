@@ -7,7 +7,7 @@ write-back, shared-anonymous coherence across fork) and the full suite
 
 **History:** replaces Stage 6's eager file snapshots (coherent never). This
 stage's commit:
-[`5ad342d`](https://github.com/hustxiaoc/avisor/commit/5ad342d).
+[`5ad342d`](https://github.com/provon/avisor/commit/5ad342d).
 
 ## Concepts learned
 

@@ -79,4 +79,4 @@ The trace shows all sleeper threads parked concurrently in
   tasks are being terminated.
 
 **History:** this stage was implemented in
-[`fa825d4`](https://github.com/hustxiaoc/avisor/commit/fa825d4).
+[`fa825d4`](https://github.com/provon/avisor/commit/fa825d4).

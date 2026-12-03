@@ -1,7 +1,7 @@
 # Stage 2 — File System Virtualization
 
 > **Status:** ✅ complete (milestone passed 2026-12-01)
-> **Commit:** [`32b3421` — Stage 2: file-system virtualization — Gofer + 9P2000.L + virtual fd table](https://github.com/hustxiaoc/avisor/commit/32b342162369288b333c60b7ab24964a11c49ab0)
+> **Commit:** [`32b3421` — Stage 2: file-system virtualization — Gofer + 9P2000.L + virtual fd table](https://github.com/provon/avisor/commit/32b342162369288b333c60b7ab24964a11c49ab0)
 > **Plan reference:** [`docs/LEARNING_PLAN.md` → Stage 2](../LEARNING_PLAN.md)
 > **Prerequisite reading:** [`stage-1-minimal-kernel.md`](stage-1-minimal-kernel.md)
 
