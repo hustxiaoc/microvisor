@@ -73,6 +73,12 @@ const SCM_CREDENTIALS: i32 = 2;
 const SO_PASSCRED: i32 = 16;
 /// `MSG_CMSG_CLOEXEC` from `linux/socket.h`.
 const MSG_CMSG_CLOEXEC: i32 = 0x4000_0000;
+/// IPv4 ICMP protocol number (`linux/in.h`).
+const IPPROTO_ICMP: u64 = 1;
+/// TCP protocol number (`linux/in.h`).
+const IPPROTO_TCP: u64 = 6;
+/// UDP protocol number (`linux/in.h`).
+const IPPROTO_UDP: u64 = 17;
 
 /// One address entry in Avisor's Sentry-resident Unix socket namespace.
 #[derive(Debug)]
@@ -778,15 +784,20 @@ impl Kernel {
             return Response::ReturnErrno(errno::EAFNOSUPPORT);
         }
         let nonblocking = ty & SOCK_NONBLOCK != 0;
-        let kind = match ty & SOCK_TYPE_MASK {
-            SOCK_STREAM => SockKind::Tcp,
-            SOCK_DGRAM => SockKind::Udp,
+        let kind = match (ty & SOCK_TYPE_MASK, protocol) {
+            (SOCK_STREAM, 0 | IPPROTO_TCP) => SockKind::Tcp,
+            (SOCK_DGRAM, IPPROTO_ICMP) => SockKind::Icmp,
+            (SOCK_DGRAM, 0 | IPPROTO_UDP) => SockKind::Udp,
+            (SOCK_STREAM | SOCK_DGRAM, _) => {
+                return Response::ReturnErrno(libc::EPROTONOSUPPORT);
+            }
             _ => return Response::ReturnErrno(errno::ESOCKTNOSUPPORT),
         };
         let handle = with_net!(self, |ns: &mut NetStack| {
             Ok(match kind {
                 SockKind::Tcp => ns.tcp_open(),
                 SockKind::Udp => ns.udp_open(),
+                SockKind::Icmp => ns.icmp_open(),
             })
         });
         let handle = match handle {
@@ -1067,6 +1078,24 @@ impl Kernel {
                 trace!("bind(udp, port={})", sa.port);
                 Response::ReturnValue(0)
             }
+            SockKind::Icmp => {
+                if sa.port == 0 {
+                    return Response::ReturnErrno(errno::EINVAL);
+                }
+                let handle = entry.handle;
+                drop(fs);
+                let result = with_net!(self, |ns: &mut NetStack| ns
+                    .icmp_bind_ident(handle, sa.port));
+                if let Err(error) = result {
+                    return Response::ReturnErrno(error);
+                }
+                let mut files = t.proc_.files.lock().unwrap();
+                if let Some(FdEntry::Socket(socket)) = files.get_mut(fd) {
+                    socket.state = SockState::Bound(sa.port);
+                }
+                trace!("bind(icmp, ident={})", sa.port);
+                Response::ReturnValue(0)
+            }
         }
     }
 
@@ -1245,7 +1274,24 @@ impl Kernel {
         let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
         match kind {
             SockKind::Udp => {
-                // UDP connect is local bookkeeping: record the default peer.
+                // Linux implicitly binds a fresh UDP socket during connect,
+                // even before any payload is sent. Programs such as ping use
+                // connect + getsockname to discover the route-selected source
+                // address, so local bookkeeping alone is insufficient.
+                let mut net = self.net.lock().unwrap();
+                let Some(ns) = net.as_mut() else {
+                    return Ok(Response::ReturnErrno(errno::EAFNOSUPPORT));
+                };
+                if ns.udp_local_port(handle).is_none()
+                    && let Err(error) = ns.udp_bind(handle, 0)
+                {
+                    return Ok(Response::ReturnErrno(error));
+                }
+                entry.peer = Some(sa);
+                entry.state = SockState::Connected;
+                Ok(Response::ReturnValue(0))
+            }
+            SockKind::Icmp => {
                 entry.peer = Some(sa);
                 entry.state = SockState::Connected;
                 Ok(Response::ReturnValue(0))
@@ -1755,6 +1801,107 @@ impl Kernel {
         self.send_bytes(t, fd, data, flags as i32, destination)
     }
 
+    /// `sendmmsg(sockfd, msgvec, vlen, flags)` — `man 2 sendmmsg`.
+    ///
+    /// Each x86-64 `mmsghdr` contains a 56-byte `msghdr`, a four-byte
+    /// `msg_len`, and four bytes of alignment padding. Entries are sent in
+    /// order through [`Kernel::sys_sendmsg`], and each successful byte count
+    /// is copied back to `msg_len`. Linux returns the completed prefix if a
+    /// later entry fails, which is important for callers that retry the
+    /// unsent suffix.
+    ///
+    /// Avisor cannot currently attach one reactor continuation to the middle
+    /// of a batch. If a blocking entry would park, this method therefore
+    /// returns the completed prefix, or `EAGAIN` when no entry was sent.
+    /// Nonblocking sockets, including glibc's DNS resolver sockets, have the
+    /// same observable behavior as Linux.
+    pub(crate) fn sys_sendmmsg(
+        &self,
+        t: std::sync::Arc<Task>,
+        fd: u64,
+        msgvec: u64,
+        vlen: u64,
+        flags: u64,
+    ) -> Response {
+        const MMSGHDR_SIZE: u64 = 64;
+        const MSG_LEN_OFFSET: u64 = 56;
+        const UIO_MAXIOV: u64 = 1024;
+
+        // Linux treats an empty batch as a successful no-op.
+        if vlen == 0 {
+            return Response::ReturnValue(0);
+        }
+        if vlen > UIO_MAXIOV {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        let Some(array_len) = vlen.checked_mul(MMSGHDR_SIZE) else {
+            return Response::ReturnErrno(errno::EINVAL);
+        };
+        // Validate the complete user array before sending anything. This
+        // prevents a late EFAULT from turning an already-transmitted packet
+        // into an apparent total failure.
+        if let Err(error) = child_mem::read(t.mem_pid(), msgvec, array_len) {
+            return Response::ReturnErrno(errno_of(&error));
+        }
+
+        let mut completed = 0u64;
+        for index in 0..vlen {
+            let Some(message) =
+                msgvec.checked_add(index.saturating_mul(MMSGHDR_SIZE))
+            else {
+                return if completed == 0 {
+                    Response::ReturnErrno(errno::EINVAL)
+                } else {
+                    Response::ReturnValue(completed as i64)
+                };
+            };
+            let response =
+                self.sys_sendmsg(std::sync::Arc::clone(&t), fd, message, flags);
+            let sent = match response {
+                Ok(Response::ReturnValue(sent)) => sent,
+                Ok(Response::ReturnErrno(error)) => {
+                    return if completed == 0 {
+                        Response::ReturnErrno(error)
+                    } else {
+                        Response::ReturnValue(completed as i64)
+                    };
+                }
+                Ok(Response::Continue) => {
+                    return if completed == 0 {
+                        Response::ReturnErrno(errno::EINVAL)
+                    } else {
+                        Response::ReturnValue(completed as i64)
+                    };
+                }
+                Err(_pending) => {
+                    return if completed == 0 {
+                        Response::ReturnErrno(errno::EAGAIN)
+                    } else {
+                        Response::ReturnValue(completed as i64)
+                    };
+                }
+            };
+            let Ok(sent) = u32::try_from(sent) else {
+                return if completed == 0 {
+                    Response::ReturnErrno(errno::EINVAL)
+                } else {
+                    Response::ReturnValue(completed as i64)
+                };
+            };
+            if let Err(error) =
+                child_mem::write(t.mem_pid(), message + MSG_LEN_OFFSET, &sent.to_le_bytes())
+            {
+                return if completed == 0 {
+                    Response::ReturnErrno(errno_of(&error))
+                } else {
+                    Response::ReturnValue(completed as i64)
+                };
+            }
+            completed += 1;
+        }
+        Response::ReturnValue(completed as i64)
+    }
+
     /// `recvmsg(sockfd, msghdr, flags)` — `man 2 recvmsg`. Iovecs are filled
     /// in order; `msg_flags` is set to 0; no ancillary data is produced.
     pub(crate) fn sys_recvmsg(
@@ -1928,6 +2075,13 @@ impl Kernel {
                     return RecvSnapshot::Complete(Response::ReturnErrno(error));
                 }
             },
+            SockKind::Icmp => match ns.icmp_recv_from_once(expected_handle, output.capacity()) {
+                Ok(Some((data, ip))) => Some((data, Some(SockAddrIn { ip, port: 0 }))),
+                Ok(None) => None,
+                Err(error) => {
+                    return RecvSnapshot::Complete(Response::ReturnErrno(error));
+                }
+            },
         };
         let Some((data, source)) = received else {
             return RecvSnapshot::Pending;
@@ -1964,6 +2118,10 @@ impl Kernel {
             SockKind::Udp => match destination.or(peer) {
                 Some(address) => Some(address),
                 None => return Ok(Response::ReturnErrno(errno::ENOTCONN)),
+            },
+            SockKind::Icmp => match destination.or(peer) {
+                Some(address) => Some(address),
+                None => return Ok(Response::ReturnErrno(libc::EDESTADDRREQ)),
             },
         };
         match self.send_snapshot(&t, fd, handle, kind, &data, destination) {
@@ -2024,6 +2182,12 @@ impl Kernel {
                     destination.ip,
                     destination.port,
                 )
+            }
+            SockKind::Icmp => {
+                let Some(destination) = destination else {
+                    return SendSnapshot::Complete(Response::ReturnErrno(libc::EDESTADDRREQ));
+                };
+                ns.icmp_send_to_once(expected_handle, data, destination.ip)
             }
         };
         match result {
@@ -2119,11 +2283,38 @@ impl Kernel {
                     stored_peer
                 } else {
                     let mut net = self.net.lock().unwrap();
-                    net.as_mut().and_then(|ns| {
-                        ns.udp_local_port(handle).map(|p| SockAddrIn {
-                            ip: std::net::Ipv4Addr::UNSPECIFIED,
-                            port: p,
-                        })
+                    let Some(ns) = net.as_mut() else {
+                        return Response::ReturnErrno(errno::EAFNOSUPPORT);
+                    };
+                    let port = ns.udp_local_port(handle).unwrap_or(0);
+                    Some(SockAddrIn {
+                        // A connected wildcard socket reports the concrete
+                        // route-selected source. Before connect, Linux keeps
+                        // reporting the wildcard address.
+                        ip: if state == SockState::Connected {
+                            ns.local_ipv4()
+                        } else {
+                            std::net::Ipv4Addr::UNSPECIFIED
+                        },
+                        port,
+                    })
+                }
+            }
+            SockKind::Icmp => {
+                if peer {
+                    stored_peer
+                } else {
+                    let net = self.net.lock().unwrap();
+                    let Some(ns) = net.as_ref() else {
+                        return Response::ReturnErrno(errno::EAFNOSUPPORT);
+                    };
+                    Some(SockAddrIn {
+                        ip: if state == SockState::Connected {
+                            ns.local_ipv4()
+                        } else {
+                            std::net::Ipv4Addr::UNSPECIFIED
+                        },
+                        port: 0,
                     })
                 }
             }
@@ -2273,6 +2464,7 @@ impl Kernel {
                     Some(FdEntry::Socket(s)) => match s.kind {
                         SockKind::Tcp => SOCK_STREAM,
                         SockKind::Udp => SOCK_DGRAM,
+                        SockKind::Icmp => SOCK_DGRAM,
                     },
                     Some(FdEntry::UnixStream(_)) => SOCK_STREAM,
                     Some(FdEntry::UnixDatagram(_)) => SOCK_DGRAM,
@@ -2559,6 +2751,7 @@ impl Kernel {
                     ns.remove(entry.handle);
                 }
                 SockKind::Udp => ns.remove(entry.handle),
+                SockKind::Icmp => ns.remove(entry.handle),
             }
         }
     }

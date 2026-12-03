@@ -833,6 +833,41 @@ fn udp_echo_through_netstack() {
     assert!(out.contains("10.200.1.1:19099"), "wrong source: {out}");
 }
 
+/// UDP connect performs the native implicit bind and exposes the selected
+/// source address through getsockname(2), as route-probing programs require.
+#[test]
+fn udp_connect_getsockname_reports_selected_source() {
+    let Some(binary) = build_fixture("udp_connect_name") else {
+        return;
+    };
+    assert_eq!(run_natively(&binary), ("udp connect name ok\n".into(), 0));
+
+    let Some(tap) = TapGuard::setup("g", "10.218.0") else {
+        return;
+    };
+    let spec = format!("tap:{}=10.218.0.2/30", tap.name);
+    let sandbox = run_mv_net_opts(
+        &binary,
+        &spec,
+        &["10.218.0.1", "10.218.0.2"],
+        false,
+    );
+    assert_eq!(sandbox.2, 0, "UDP name fixture failed: {}", sandbox.1);
+    assert_eq!(sandbox.0, "udp connect name ok\n");
+}
+
+/// glibc's DNS resolver uses sendmmsg(2) to batch UDP queries. Verify the
+/// generic batch contract against native Linux without requiring a TAP.
+#[test]
+fn sendmmsg_updates_lengths_and_preserves_order() {
+    let Some(binary) = build_fixture("sendmmsg") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(native, ("sendmmsg ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
 /// Stage 5: virtual clocks and randomness — monotonic rebased uptime, a
 /// plausible wall clock, resolvable CPU clocks, real nanosleep waiting, and
 /// PRNG-served getrandom. See `docs/stages/stage-5-*.md` for the design.
@@ -843,6 +878,18 @@ fn stage5_time_and_randomness_virtualized() {
     assert_eq!(code, 0, "time_rng failed: {err}");
     assert!(out.contains("time ok"), "missing clock checks: {out}");
     assert!(out.contains("rng ok"), "missing randomness checks: {out}");
+}
+
+/// `ITIMER_REAL` is process-scoped, reports its remaining duration through
+/// `getitimer(2)`, queues SIGALRM, and interrupts a deferred sleep like Linux.
+#[test]
+fn interval_timer_interrupts_pending_sleep() {
+    let Some(binary) = build_fixture("itimer") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(native, ("itimer ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&binary), native);
 }
 
 /// Stage 12: more pending sleeps than the worker-pool maximum must not delay

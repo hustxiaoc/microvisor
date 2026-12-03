@@ -335,9 +335,24 @@ The netstack bridges to the host through one of two backends
   ```
 
   The tap persists across runs (`sudo ip link del mv-tap` removes it). For
-  internet access rather than host-local services, add NAT on the host:
-  `sudo sysctl -w net.ipv4.ip_forward=1` and a masquerade rule for the tap
-  subnet.
+  internet access rather than host-local services, configure the host as the
+  sandbox's gateway and permit/NAT the forwarded traffic:
+
+  ```bash
+  sudo sysctl -w net.ipv4.ip_forward=1
+  sudo iptables -A FORWARD -i mv-tap -o eth0 -j ACCEPT
+  sudo iptables -A FORWARD -i eth0 -o mv-tap \
+    -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  sudo iptables -t nat -A POSTROUTING -s 10.0.0.0/30 -o eth0 -j MASQUERADE
+
+  ./target/debug/avisor run \
+    --net tap:mv-tap=10.0.0.2/30,10.0.0.1 \
+    /usr/bin/ping -c 1 baidu.com
+  ```
+
+  Replace `eth0` with the host's actual egress interface. These iptables
+  rules modify host networking policy and are intentionally not installed
+  by Avisor.
 
 ### Debug
 

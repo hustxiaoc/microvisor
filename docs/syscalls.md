@@ -48,6 +48,7 @@ Legend:
 | pipe `read`, `readv`, `write`, `writev` | 0, 19, 1, 20 | ✅ | Empty reads and full writes use pending-reactor continuations; copied `readv` output plans, copied `writev` payloads, `O_NONBLOCK`, EOF, `SIGPIPE`/`EPIPE`, partial large writes, and aggregate 4096-byte `PIPE_BUF` atomicity are preserved. |
 | eventfd/timerfd/signalfd `read`/`readv`, eventfd `write`/`writev` | 0, 19, 1, 20 | 🟡 | Supported blocking waits use typed reactor continuations; eventfd `readv` scatters an eight-byte record, while timerfd/signalfd require the complete record in iovec 0. Zero iovecs return 0; native nonempty eventfd `writev` returns `EINVAL`. `EFD_SEMAPHORE`, overflow-write wakeups, lazy timer expiration, one pending signal per signalfd read, copy-before-consume, `O_NONBLOCK`, and `EINTR` are preserved. |
 | `rt_sigsuspend` | 130 | 🟡 | Temporary-mask waits use a cleanup-safe pending-reactor continuation; signal wakeup returns `EINTR`, restores the old mask at delivery, and synthesizes SIGCHLD from host zombies. Signal masks remain process-wide rather than native per-thread state. |
+| `getitimer`, `setitimer` | 36, 38 | 🟡 | Process-scoped `ITIMER_REAL` uses sandbox monotonic deadlines and queues `SIGALRM` from the reactor, interrupting blocked continuations. One-shot and periodic reloads are supported; CPU-time timers return `EINVAL`. |
 
 ## Stage 13 coverage (additions)
 
@@ -116,7 +117,7 @@ Legend:
 | `uname` | 63 | ✅ | Virtual utsname (`avisor`/`sandbox`/`5.15.avisor`). |
 | `sysinfo` | 99 | ✅ | Sandbox uptime, host-derived memory, live task count. |
 | `prlimit64`, `getrlimit`, `setrlimit` | 302, 97, 160 | 🟡 | Per-process stored table with sane defaults; **not enforced** (documented). |
-| `prctl` | 157 | 🟡 | Name get/set, dumpable, seccomp-mode=2, no_new_privs, capbset; rest `EINVAL`. |
+| `prctl` | 157 | 🟡 | Name get/set, dumpable, per-thread keepcaps get/set (inherited by children and cleared on exec), seccomp-mode=2, no_new_privs, capbset; rest `EINVAL`. |
 | `sched_getaffinity`, `sched_setaffinity` | 204, 203 | 🟡 | Reports all online CPUs; setter is a validated no-op. |
 | `sched_get/setparam`, `sched_get/setscheduler` | 143, 142, 145, 144 | 🟡 | `SCHED_OTHER` stubs; nonzero priority `EINVAL`. |
 | `capget`, `capset` | 125, 126 | 🟡 | All-zero capability set; nonzero `capset` → `EPERM`. |
@@ -152,17 +153,18 @@ Legend:
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `socket` | 41 | ✅ | AF_INET only (`EAFNOSUPPORT` otherwise); `SOCK_STREAM`/`SOCK_DGRAM`; `SOCK_NONBLOCK` honored. |
+| `socket` | 41 | ✅ | AF_INET `SOCK_STREAM`/TCP, `SOCK_DGRAM`/UDP, and Linux ping sockets (`SOCK_DGRAM`/`IPPROTO_ICMP`); `SOCK_NONBLOCK` honored. Raw and IPv6 ICMP sockets remain unsupported. |
 | `bind` | 49 | ✅ | TCP records the port (bound at listen); UDP binds immediately (port 0 → ephemeral). |
 | `listen` | 50 | 🟡 | Backlog ignored: smoltcp queues one pending connection per listener. |
-| `connect` | 42 | ✅ | Blocking TCP handshakes use the Stage 14 reactor with a 20-second cap; nonblocking sockets return `EINPROGRESS` and complete via `poll` + `SO_ERROR`; UDP connect is local bookkeeping. |
+| `connect` | 42 | ✅ | Blocking TCP handshakes use the Stage 14 reactor with a 20-second cap; nonblocking sockets return `EINPROGRESS` and complete via `poll` + `SO_ERROR`; UDP connect records the peer and performs Linux-compatible implicit ephemeral binding. |
 | `accept`, `accept4` | 43, 288 | ✅ | The established smoltcp socket moves to the new fd and a fresh listener atomically replaces it; blocking waits use the Stage 14 reactor, while nonblocking requests return `EAGAIN`. |
-| `sendto`, `send`, `write`-on-socket | 44 | ✅ | Blocking buffer-full waits use the Stage 14 reactor with copied payloads; TCP partial sends; UDP atomic datagrams and ephemeral auto-bind; `EISCONN` on TCP+dest; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
-| `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | Blocking waits use the Stage 14 reactor; TCP EOF → 0; UDP reports source; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
+| `sendto`, `send`, `write`-on-socket | 44 | ✅ | Blocking buffer-full waits use the Stage 14 reactor with copied payloads; TCP partial sends; UDP atomic datagrams and ephemeral auto-bind; ICMP Echo datagrams use smoltcp's ICMP socket; `EISCONN` on TCP+dest; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
+| `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | Blocking waits use the Stage 14 reactor; TCP EOF → 0; UDP and ICMP report source addresses; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
 | `sendmsg` | 46 | 🟡 | Blocking buffer-full waits use the Stage 14 reactor; copied iovecs + address; ancillary data refused (`EOPNOTSUPP`); payload copies above 16 MiB return `EINVAL`. |
+| `sendmmsg` | 307 | 🟡 | Ordered `sendmsg` batches update each `msg_len` and return Linux-style completed prefixes. A blocking batch that would park returns its completed prefix, or `EAGAIN` before the first send. |
 | `recvmsg` | 47 | 🟡 | Blocking waits use the Stage 14 reactor with copied iovecs; UDP source in `msg_name`, `msg_flags`=0; no ancillary data. |
 | `shutdown` | 48 | 🟡 | SHUT_WR/SHUT_RDWR send FIN; SHUT_RD is a local no-op. |
-| `getsockname`, `getpeername` | 51, 52 | ✅ | From smoltcp endpoints; `ENOTCONN` when unconnected. |
+| `getsockname`, `getpeername` | 51, 52 | ✅ | From smoltcp endpoints; connected UDP reports the configured route source and implicit ephemeral port, while an unbound UDP socket reports `0.0.0.0:0`; unconnected peer lookup returns `ENOTCONN`. |
 | `setsockopt` | 54 | 🟡 | Accepted as no-ops (documented). |
 | `getsockopt` | 55 | 🟡 | `SO_ERROR` (async-connect channel, clears on read) and `SO_TYPE`; rest `ENOPROTOOPT`. |
 | `poll` | 7 | ✅ | Aggregates sockets (smoltcp readiness), files (always ready), stdio (native poll). |

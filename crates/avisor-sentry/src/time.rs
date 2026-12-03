@@ -1,5 +1,6 @@
 //! Virtual clocks and randomness (Stage 5): `clock_gettime`, `clock_getres`,
-//! `time`, `gettimeofday`, `nanosleep`, `clock_nanosleep`, `getrandom`.
+//! `time`, `gettimeofday`, `nanosleep`, `clock_nanosleep`, interval timers,
+//! and `getrandom`.
 //!
 //! **Native mechanism.** Linux keeps per-clock timekeeping (CLOCK_REALTIME is
 //! the wall clock, NTP-disciplined; CLOCK_MONOTONIC counts up from an
@@ -37,6 +38,7 @@
 //! `GRND_INSECURE` is accepted for glibc ≥ 2.36.
 
 use avisor_abi::errno;
+use avisor_abi::signal::{SIGALRM, sigaddset};
 
 use crate::child_mem;
 use crate::handlers::Kernel;
@@ -59,6 +61,8 @@ const CLOCK_REALTIME_ALARM: i32 = 8;
 const CLOCK_BOOTTIME_ALARM: i32 = 9;
 /// `GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE` — anything else is EINVAL.
 const GRND_ALLOWED: u32 = 0b111;
+/// The wall-clock process timer selected by `setitimer(2)`.
+const ITIMER_REAL: i32 = 0;
 
 /// A point in time as (seconds, nanoseconds), both signed so subtraction can
 /// go negative before clamping.
@@ -305,6 +309,167 @@ fn write_timespec(t: &Task, ptr: u64, ts: &Timespec) -> Result<(), i32> {
     raw[..8].copy_from_slice(&ts.sec.to_le_bytes());
     raw[8..].copy_from_slice(&ts.nsec.to_le_bytes());
     child_mem::write(t.mem_pid(), ptr, &raw).map_err(|e| crate::handlers::errno_of(&e))
+}
+
+/// One Linux `struct timeval`, used by `struct itimerval`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Timeval {
+    sec: i64,
+    usec: i64,
+}
+
+impl Timeval {
+    /// Validate the Linux timeval range accepted by `setitimer(2)`.
+    fn valid(self) -> bool {
+        self.sec >= 0 && (0..1_000_000).contains(&self.usec)
+    }
+
+    /// Convert a validated timeval into nanoseconds.
+    fn total_ns(self) -> i128 {
+        self.sec as i128 * 1_000_000_000 + self.usec as i128 * 1_000
+    }
+
+    /// Convert a non-negative duration to a timeval, rounding up to one
+    /// microsecond so an armed timer is never reported as disarmed early.
+    fn from_ns_ceil(ns: i128) -> Self {
+        let micros = (ns.max(0) + 999) / 1_000;
+        Self {
+            sec: (micros / 1_000_000) as i64,
+            usec: (micros % 1_000_000) as i64,
+        }
+    }
+}
+
+/// Read x86-64 `struct itimerval`: interval timeval followed by value.
+fn read_itimerval(t: &Task, ptr: u64) -> Result<(Timeval, Timeval), i32> {
+    if ptr == 0 {
+        return Err(errno::EFAULT);
+    }
+    let raw = child_mem::read(t.mem_pid(), ptr, 32)
+        .map_err(|error| crate::handlers::errno_of(&error))?;
+    let field = |offset: usize| {
+        i64::from_le_bytes(raw[offset..offset + 8].try_into().expect("itimerval field"))
+    };
+    Ok((
+        Timeval {
+            sec: field(0),
+            usec: field(8),
+        },
+        Timeval {
+            sec: field(16),
+            usec: field(24),
+        },
+    ))
+}
+
+/// Write x86-64 `struct itimerval` to guest memory.
+fn write_itimerval(
+    t: &Task,
+    ptr: u64,
+    interval: Timeval,
+    value: Timeval,
+) -> Result<(), i32> {
+    let mut raw = [0u8; 32];
+    raw[0..8].copy_from_slice(&interval.sec.to_le_bytes());
+    raw[8..16].copy_from_slice(&interval.usec.to_le_bytes());
+    raw[16..24].copy_from_slice(&value.sec.to_le_bytes());
+    raw[24..32].copy_from_slice(&value.usec.to_le_bytes());
+    child_mem::write(t.mem_pid(), ptr, &raw).map_err(|error| crate::handlers::errno_of(&error))
+}
+
+/// Snapshot the currently programmed `ITIMER_REAL` values.
+fn current_real_timer(k: &Kernel, t: &Task) -> (Timeval, Timeval) {
+    let signals = t.proc_.signals.lock().unwrap();
+    let remaining = signals
+        .real_timer_deadline_ns
+        .map(|deadline| deadline - k.clocks.uptime_ns())
+        .unwrap_or(0);
+    (
+        Timeval::from_ns_ceil(signals.real_timer_interval_ns),
+        Timeval::from_ns_ceil(remaining),
+    )
+}
+
+/// `getitimer(ITIMER_REAL, current)` — report the process wall-clock timer.
+///
+/// CPU-time timers are deliberately rejected with `EINVAL` until Avisor has
+/// a scheduler-accounting source that can drive them without host leakage.
+pub fn sys_getitimer(k: &Kernel, t: &Task, which: u64, current: u64) -> Response {
+    if which as i32 != ITIMER_REAL {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let (interval, value) = current_real_timer(k, t);
+    match write_itimerval(t, current, interval, value) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(error) => Response::ReturnErrno(error),
+    }
+}
+
+/// `setitimer(ITIMER_REAL, new, old)` — arm, reload, or disarm `SIGALRM`.
+///
+/// The deadline uses sandbox monotonic uptime even though Linux calls this a
+/// "real" timer: relative wall-clock intervals must not jump when realtime is
+/// adjusted. A zero `it_value` disarms the timer; a nonzero `it_interval`
+/// reloads it after each expiry.
+pub fn sys_setitimer(k: &Kernel, t: &Task, which: u64, new: u64, old: u64) -> Response {
+    if which as i32 != ITIMER_REAL {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let (interval, value) = match read_itimerval(t, new) {
+        Ok(values) if values.0.valid() && values.1.valid() => values,
+        Ok(_) => return Response::ReturnErrno(errno::EINVAL),
+        Err(error) => return Response::ReturnErrno(error),
+    };
+    if old != 0 {
+        let (old_interval, old_value) = current_real_timer(k, t);
+        if let Err(error) = write_itimerval(t, old, old_interval, old_value) {
+            return Response::ReturnErrno(error);
+        }
+    }
+    let now = k.clocks.uptime_ns();
+    let mut signals = t.proc_.signals.lock().unwrap();
+    signals.real_timer_interval_ns = interval.total_ns();
+    signals.real_timer_deadline_ns = (value.total_ns() != 0).then(|| now + value.total_ns());
+    Response::ReturnValue(0)
+}
+
+/// Expire all due `ITIMER_REAL` timers and enqueue process-directed SIGALRM.
+///
+/// The pending-syscall reactor calls this once per tick. One process can have
+/// many tracked threads, so thread-group IDs prevent a shared timer from
+/// being advanced more than once.
+pub fn expire_real_timers(k: &Kernel) {
+    let tasks = {
+        let table = k.tasks.lock().unwrap();
+        table
+            .tids()
+            .into_iter()
+            .filter_map(|tid| table.get(tid))
+            .collect::<Vec<_>>()
+    };
+    let now = k.clocks.uptime_ns();
+    let mut seen = std::collections::BTreeSet::new();
+    for task in tasks {
+        if !seen.insert(task.real_tgid) {
+            continue;
+        }
+        let mut signals = task.proc_.signals.lock().unwrap();
+        let Some(deadline) = signals.real_timer_deadline_ns else {
+            continue;
+        };
+        if deadline > now {
+            continue;
+        }
+        signals.pending = sigaddset(signals.pending, SIGALRM);
+        signals.real_timer_deadline_ns = if signals.real_timer_interval_ns == 0 {
+            None
+        } else {
+            // Advance from the previous deadline, skipping missed periods.
+            let periods = (now - deadline) / signals.real_timer_interval_ns + 1;
+            Some(deadline + periods * signals.real_timer_interval_ns)
+        };
+        crate::trace!("ITIMER_REAL expired for tgid {}; SIGALRM pending", task.real_tgid);
+    }
 }
 
 /// `clock_gettime(clk, ts)` — answer from the virtual clocks.

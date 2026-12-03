@@ -482,6 +482,16 @@ impl Kernel {
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
+        if nr == SYS_SENDMMSG {
+            let response = self.sys_sendmmsg(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+            );
+            return DispatchResult::Immediate(signal::deliver_on_answer(&t, response));
+        }
         if nr == SYS_WRITE
             && matches!(
                 t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
@@ -929,6 +939,8 @@ impl Kernel {
             // -- Virtualized: time and randomness (Stage 5, crate::time) -----
             SYS_CLOCK_GETTIME => time::sys_clock_gettime(self, &t, a[0], a[1]),
             SYS_CLOCK_GETRES => time::sys_clock_getres(&t, a[0], a[1]),
+            SYS_GETITIMER => time::sys_getitimer(self, &t, a[0], a[1]),
+            SYS_SETITIMER => time::sys_setitimer(self, &t, a[0], a[1], a[2]),
             SYS_TIME => time::sys_time(self, &t, a[0]),
             SYS_GETTIMEOFDAY => time::sys_gettimeofday(self, &t, a[0], a[1]),
             SYS_GETRANDOM => time::sys_getrandom(self, &t, a[0], a[1], a[2]),
@@ -2316,6 +2328,7 @@ fn syscall_name(nr: i32) -> String {
         SYS_SENDTO => "sendto",
         SYS_RECVFROM => "recvfrom",
         SYS_SENDMSG => "sendmsg",
+        SYS_SENDMMSG => "sendmmsg",
         SYS_RECVMSG => "recvmsg",
         SYS_SHUTDOWN => "shutdown",
         SYS_BIND => "bind",
@@ -2352,6 +2365,8 @@ fn syscall_name(nr: i32) -> String {
         SYS_GETRANDOM => "getrandom",
         SYS_CLOCK_GETTIME => "clock_gettime",
         SYS_CLOCK_GETRES => "clock_getres",
+        SYS_GETITIMER => "getitimer",
+        SYS_SETITIMER => "setitimer",
         SYS_TIME => "time",
         SYS_GETTIMEOFDAY => "gettimeofday",
         SYS_NANOSLEEP => "nanosleep",

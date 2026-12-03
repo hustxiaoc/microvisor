@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::Mutex;
 
 use avisor_abi::signal::{NSIG, SigAction, SigSet};
@@ -182,6 +182,14 @@ pub struct Task {
     pub proc_: Arc<Process>,
     /// `PR_SET_NAME` storage (the task's comm, 16 bytes NUL-padded).
     pub comm: std::sync::Mutex<[u8; 16]>,
+    /// Whether `PR_SET_KEEPCAPS` is enabled for this thread.
+    ///
+    /// Linux stores this credential attribute per thread, inherits it across
+    /// `clone(2)`/`fork(2)`, and clears it during `execve(2)`. Avisor does not
+    /// currently grant capabilities, but preserving the flag's observable
+    /// `prctl(2)` semantics lets capability-aware programs follow their
+    /// normal privilege-dropping startup path.
+    pub keepcaps: AtomicBool,
 }
 
 impl Task {
@@ -209,7 +217,7 @@ pub struct TaskTable {
     tasks: BTreeMap<i32, Arc<Task>>,
     /// `(parent_tid, snapshot)` taken at clone time, claimed FIFO by the
     /// child's first notification.
-    pending: VecDeque<(i32, Arc<Process>)>,
+    pending: VecDeque<(i32, Arc<Process>, bool)>,
 }
 
 impl TaskTable {
@@ -219,8 +227,8 @@ impl TaskTable {
     }
 
     /// Queue a fork snapshot taken when a clone was CONTINUE'd.
-    pub fn queue_fork_child(&mut self, parent_tid: i32, snapshot: Arc<Process>) {
-        self.pending.push_back((parent_tid, snapshot));
+    pub fn queue_fork_child(&mut self, parent_tid: i32, snapshot: Arc<Process>, keepcaps: bool) {
+        self.pending.push_back((parent_tid, snapshot, keepcaps));
     }
 
     /// Look up the task for a notification source tid, instantiating it from
@@ -231,11 +239,11 @@ impl TaskTable {
         }
         let ppid = parent_of(tid).unwrap_or(1);
         let tgid = tgid_of(tid).unwrap_or(tid);
-        let proc_ = match self.claim_snapshot(ppid, tgid) {
+        let (proc_, keepcaps) = match self.claim_snapshot(ppid, tgid) {
             Some(snapshot) => snapshot,
             None => {
                 crate::trace!("task {tid}: no fork snapshot from ppid {ppid}; fallback process");
-                Process::fallback()
+                (Process::fallback(), false)
             }
         };
         let task = Arc::new(Task {
@@ -243,6 +251,7 @@ impl TaskTable {
             real_tgid: tgid,
             proc_,
             comm: std::sync::Mutex::new(default_comm()),
+            keepcaps: AtomicBool::new(keepcaps),
         });
         self.tasks.insert(tid, Arc::clone(&task));
         crate::trace!("task {tid} instantiated (tgid {tgid}, {} pending snapshots left)", self.pending.len());
@@ -260,14 +269,14 @@ impl TaskTable {
     ///   concurrently by the same group may claim each other's snapshot —
     ///   harmless, because CLONE_THREAD snapshots are `Arc::clone`s of the
     ///   same shared Process.
-    fn claim_snapshot(&mut self, ppid: i32, child_tgid: i32) -> Option<Arc<Process>> {
-        if let Some(index) = self.pending.iter().position(|(parent, _)| *parent == ppid) {
-            return self.pending.remove(index).map(|(_, snapshot)| snapshot);
+    fn claim_snapshot(&mut self, ppid: i32, child_tgid: i32) -> Option<(Arc<Process>, bool)> {
+        if let Some(index) = self.pending.iter().position(|(parent, _, _)| *parent == ppid) {
+            return self.pending.remove(index).map(|(_, snapshot, keepcaps)| (snapshot, keepcaps));
         }
-        let index = self.pending.iter().position(|(parent, _)| {
+        let index = self.pending.iter().position(|(parent, _, _)| {
             self.tasks.get(parent).is_some_and(|p| p.real_tgid == child_tgid)
         })?;
-        self.pending.remove(index).map(|(_, snapshot)| snapshot)
+        self.pending.remove(index).map(|(_, snapshot, keepcaps)| (snapshot, keepcaps))
     }
 
     /// Fetch an existing task.
@@ -316,6 +325,14 @@ pub struct SignalState {
     /// has been delivered (Linux restores the old mask only *after* the
     /// handler runs; `deliver_on_answer` applies this at delivery time).
     pub suspend_restore: Option<SigSet>,
+    /// Absolute sandbox-uptime deadline for `ITIMER_REAL`, in nanoseconds.
+    ///
+    /// Linux interval timers are process-scoped and survive `execve(2)`.
+    /// `None` means the timer is disarmed.
+    pub real_timer_deadline_ns: Option<i128>,
+    /// Reload period for `ITIMER_REAL`, in nanoseconds. Zero makes the
+    /// current arm one-shot, as specified by `setitimer(2)`.
+    pub real_timer_interval_ns: i128,
 }
 
 impl Default for SignalState {
@@ -327,6 +344,8 @@ impl Default for SignalState {
             pending_thread: BTreeMap::new(),
             altstack: None,
             suspend_restore: None,
+            real_timer_deadline_ns: None,
+            real_timer_interval_ns: 0,
         }
     }
 }
@@ -350,6 +369,9 @@ impl SignalState {
             pending_thread: BTreeMap::new(),
             altstack: self.altstack,
             suspend_restore: None,
+            // POSIX interval timers are not inherited across fork.
+            real_timer_deadline_ns: None,
+            real_timer_interval_ns: 0,
         }
     }
 }
@@ -395,11 +417,15 @@ mod tests {
         let mut table = TaskTable::default();
         let first = Process::fallback();
         let second = Process::fallback();
-        table.queue_fork_child(100, Arc::clone(&first));
-        table.queue_fork_child(100, Arc::clone(&second));
+        table.queue_fork_child(100, Arc::clone(&first), true);
+        table.queue_fork_child(100, Arc::clone(&second), false);
         assert!(table.claim_snapshot(101, 101).is_none());
-        assert!(Arc::ptr_eq(&table.claim_snapshot(100, 100).unwrap(), &first));
-        assert!(Arc::ptr_eq(&table.claim_snapshot(100, 100).unwrap(), &second));
+        let first_snapshot = table.claim_snapshot(100, 100).unwrap();
+        assert!(Arc::ptr_eq(&first_snapshot.0, &first));
+        assert!(first_snapshot.1);
+        let second_snapshot = table.claim_snapshot(100, 100).unwrap();
+        assert!(Arc::ptr_eq(&second_snapshot.0, &second));
+        assert!(!second_snapshot.1);
         assert!(table.is_empty());
     }
 

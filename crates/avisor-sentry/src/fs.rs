@@ -62,6 +62,8 @@ pub enum SockKind {
     Tcp,
     /// UDP (`SOCK_DGRAM`).
     Udp,
+    /// IPv4 ICMP ping socket (`SOCK_DGRAM`, `IPPROTO_ICMP`).
+    Icmp,
 }
 
 /// The lifecycle state of a socket fd — the Sentry's own bookkeeping, since
@@ -86,7 +88,7 @@ pub enum SockState {
 pub struct SocketEntry {
     /// The smoltcp socket this fd refers to.
     pub handle: SocketHandle,
-    /// TCP or UDP.
+    /// TCP, UDP, or an IPv4 ICMP ping socket.
     pub kind: SockKind,
     /// Syscall-level lifecycle.
     pub state: SockState,

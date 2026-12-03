@@ -22,6 +22,7 @@
 //! `EPERM` for non-root) is precisely the sandbox's situation.
 
 use avisor_abi::errno;
+use std::sync::atomic::Ordering;
 
 use crate::child_mem;
 use crate::handlers::{errno_of, Kernel};
@@ -204,6 +205,17 @@ pub fn sys_prctl(t: &Task, option: u64, a2: u64) -> Response {
         3 => Response::ReturnValue(1),
         4 if (0..=2).contains(&(a2 as i64)) => Response::ReturnValue(0),
         4 => Response::ReturnErrno(errno::EINVAL),
+        // PR_GET_KEEPCAPS / PR_SET_KEEPCAPS: Linux exposes a per-thread
+        // boolean controlling whether permitted capabilities survive a
+        // uid transition away from zero. Avisor grants no capabilities yet,
+        // but stores the flag so capability-aware startup code observes the
+        // same state machine. Linux accepts only exact values 0 and 1.
+        7 => Response::ReturnValue(i64::from(t.keepcaps.load(Ordering::Relaxed))),
+        8 if a2 <= 1 => {
+            t.keepcaps.store(a2 == 1, Ordering::Relaxed);
+            Response::ReturnValue(0)
+        }
+        8 => Response::ReturnErrno(errno::EINVAL),
         // PR_SET_NAME: 16 bytes, NUL-padded, into the task's comm.
         15 => {
             let name = match child_mem::read(t.mem_pid(), a2, 16) {

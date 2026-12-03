@@ -27,7 +27,7 @@ use std::os::unix::io::RawFd;
 use std::time::{Duration, Instant as StdInstant};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::socket::{tcp, udp};
+use smoltcp::socket::{icmp, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 
@@ -65,6 +65,12 @@ pub struct NetStack {
     device: HostDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
+    /// IPv4 address configured for this sandbox interface.
+    ///
+    /// smoltcp keeps this address inside [`Interface`], but socket-facing
+    /// Linux APIs such as `getsockname(2)` also need it when a connected UDP
+    /// socket asks which source address routing selected.
+    local_ipv4: std::net::Ipv4Addr,
     /// Next ephemeral port candidate (49152..=65535, wrapping).
     next_ephemeral: u16,
 }
@@ -103,6 +109,7 @@ impl NetStack {
             device,
             iface,
             sockets: SocketSet::new(vec![]),
+            local_ipv4: config.ip,
             next_ephemeral: 49152,
         })
     }
@@ -432,6 +439,14 @@ impl NetStack {
         (ep.port != 0).then_some(ep.port)
     }
 
+    /// The IPv4 source address configured for outbound packets.
+    ///
+    /// A connected UDP socket reports this address from `getsockname(2)`;
+    /// unconnected wildcard-bound sockets continue to report `0.0.0.0`.
+    pub fn local_ipv4(&self) -> std::net::Ipv4Addr {
+        self.local_ipv4
+    }
+
     /// `sendto`: one datagram to (ip, port). Auto-binds an ephemeral port if
     /// the socket was never bound (UDP semantics).
     pub fn udp_send_to(
@@ -528,6 +543,95 @@ impl NetStack {
     pub fn udp_readiness(&mut self, h: SocketHandle) -> (bool, bool) {
         self.poll_once();
         let socket = self.sockets.get_mut::<udp::Socket>(h);
+        (socket.can_recv(), socket.can_send())
+    }
+
+    // -----------------------------------------------------------------------
+    // ICMP
+    // -----------------------------------------------------------------------
+
+    /// Create an IPv4 ICMP socket for Linux ping-socket semantics.
+    ///
+    /// The socket remains unbound until the first Echo Request reveals the
+    /// identifier that must demultiplex its Echo Replies.
+    pub fn icmp_open(&mut self) -> SocketHandle {
+        let socket = icmp::Socket::new(
+            icmp::PacketBuffer::new(
+                vec![icmp::PacketMetadata::EMPTY; 64],
+                vec![0u8; 64 * 1024],
+            ),
+            icmp::PacketBuffer::new(
+                vec![icmp::PacketMetadata::EMPTY; 64],
+                vec![0u8; 64 * 1024],
+            ),
+        );
+        self.sockets.add(socket)
+    }
+
+    /// Bind an ICMP socket to one Echo identifier if not already bound.
+    pub fn icmp_bind_ident(&mut self, h: SocketHandle, ident: u16) -> Result<(), i32> {
+        let socket = self.sockets.get_mut::<icmp::Socket>(h);
+        if socket.is_open() {
+            return Ok(());
+        }
+        socket
+            .bind(icmp::Endpoint::Ident(ident))
+            .map_err(|_| libc::EINVAL)
+    }
+
+    /// Attempt one atomic ICMP packet enqueue.
+    pub fn icmp_send_to_once(
+        &mut self,
+        h: SocketHandle,
+        data: &[u8],
+        ip: std::net::Ipv4Addr,
+    ) -> Result<Option<usize>, i32> {
+        if data.len() < 8 {
+            return Err(libc::EINVAL);
+        }
+        // Linux ping sockets accept Echo messages. Binding to the packet's
+        // identifier lets smoltcp route only matching replies to this socket.
+        let ident = u16::from_be_bytes([data[4], data[5]]);
+        self.icmp_bind_ident(h, ident)?;
+        self.poll_once();
+        let socket = self.sockets.get_mut::<icmp::Socket>(h);
+        match socket.send_slice(data, IpAddress::from(ip)) {
+            Ok(()) => {
+                self.poll_once();
+                Ok(Some(data.len()))
+            }
+            Err(icmp::SendError::BufferFull) => Ok(None),
+            Err(icmp::SendError::Unaddressable) => Err(libc::EDESTADDRREQ),
+        }
+    }
+
+    /// Receive one complete ICMP packet and its IPv4 source address.
+    pub fn icmp_recv_from_once(
+        &mut self,
+        h: SocketHandle,
+        max: usize,
+    ) -> Result<Option<(Vec<u8>, std::net::Ipv4Addr)>, i32> {
+        self.poll_once();
+        let socket = self.sockets.get_mut::<icmp::Socket>(h);
+        match socket.recv() {
+            Ok((data, endpoint)) => {
+                let length = data.len().min(max);
+                let source = match endpoint {
+                    IpAddress::Ipv4(address) => std::net::Ipv4Addr::from(address),
+                    #[allow(unreachable_patterns)]
+                    _ => std::net::Ipv4Addr::UNSPECIFIED,
+                };
+                Ok(Some((data[..length].to_vec(), source)))
+            }
+            Err(icmp::RecvError::Exhausted) => Ok(None),
+            Err(icmp::RecvError::Truncated) => Err(libc::EIO),
+        }
+    }
+
+    /// ICMP readiness for `poll(2)` and the pending-syscall reactor.
+    pub fn icmp_readiness(&mut self, h: SocketHandle) -> (bool, bool) {
+        self.poll_once();
+        let socket = self.sockets.get_mut::<icmp::Socket>(h);
         (socket.can_recv(), socket.can_send())
     }
 }

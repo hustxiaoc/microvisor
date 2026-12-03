@@ -400,6 +400,7 @@ pub fn spawn(
         real_tgid: child,
         proc_,
         comm: std::sync::Mutex::new(crate::task::default_comm()),
+        keepcaps: AtomicBool::new(false),
     });
 
     trace!(

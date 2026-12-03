@@ -643,6 +643,9 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
         drop(signals);
         *t.proc_.exe.lock().unwrap() = resolved.clone();
         *t.proc_.argv.lock().unwrap() = argv.clone();
+        // `PR_SET_KEEPCAPS` is always cleared by a successful execve(2),
+        // independently of whether the new image changes credentials.
+        t.keepcaps.store(false, Ordering::Relaxed);
     }
 
     // 7. The trampoline performs exactly 2*n_mappings mapping syscalls plus

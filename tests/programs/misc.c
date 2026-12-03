@@ -49,13 +49,20 @@ int main(void) {
     struct rlimit bad = {2048, 1024};
     if (setrlimit(RLIMIT_NOFILE, &bad) != -1 || errno != EINVAL) return 11;
 
-    // 4. prctl: name roundtrip, seccomp mode, dumpable.
+    // 4. prctl: name roundtrip, seccomp mode, dumpable, and the per-thread
+    // keep-capabilities flag used by privilege-aware network tools.
     if (prctl(PR_SET_NAME, "misc-test", 0, 0, 0) != 0) return 12;
     char name[16] = {0};
     if (prctl(PR_GET_NAME, name, 0, 0, 0) != 0) return 13;
     if (strcmp(name, "misc-test") != 0) return 14;
     if (prctl(PR_GET_SECCOMP, 0, 0, 0, 0) != 2) return 15;
     if (prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 1) return 16;
+    if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0) return 73;
+    if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) return 74;
+    if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 1) return 75;
+    if (prctl(PR_SET_KEEPCAPS, 2, 0, 0, 0) != -1 || errno != EINVAL) return 76;
+    if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) != 0) return 77;
+    if (prctl(PR_GET_KEEPCAPS, 0, 0, 0, 0) != 0) return 78;
 
     // 5. sched: affinity reports online CPUs; policy is SCHED_OTHER.
     cpu_set_t set;

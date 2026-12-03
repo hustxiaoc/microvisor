@@ -30,6 +30,7 @@
 
 use avisor_abi::errno;
 use avisor_abi::syscall::{SYS_CLONE, SYS_FORK, SYS_VFORK};
+use std::sync::atomic::Ordering;
 
 use crate::handlers::Kernel;
 use crate::seccomp::Response;
@@ -59,7 +60,7 @@ pub fn sys_clone(k: &Kernel, t: &Task, flags: i32) -> Response {
     k.tasks
         .lock()
         .unwrap()
-        .queue_fork_child(t.real_tid, snapshot);
+        .queue_fork_child(t.real_tid, snapshot, t.keepcaps.load(Ordering::Relaxed));
     // Stage 11: a real fork inherits the parent's page-cache references —
     // the shared arena's pages are already shared, so only the refcounts
     // move. (CLONE_THREAD shares the Process itself; nothing to bump.)

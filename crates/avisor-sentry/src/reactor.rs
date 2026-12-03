@@ -247,6 +247,11 @@ fn reactor_loop(notify_raw: RawFd, receiver: Receiver<Command>, kernel: std::syn
             Err(RecvTimeoutError::Timeout) => {}
         }
 
+        // Process interval timers share the same bounded-latency wakeup loop
+        // as deferred syscalls. Expiry queues SIGALRM before blocked
+        // operations inspect their virtual pending-signal set.
+        crate::time::expire_real_timers(&kernel);
+
         let mut index = 0;
         while index < pending.len() {
             let entry = &pending[index];

@@ -46,6 +46,10 @@ pub const SYS_IOCTL: i32 = 16;
 pub const SYS_WRITEV: i32 = 20;
 /// `access(path, mode)` — legacy form of `faccessat(AT_FDCWD, ...)`.
 pub const SYS_ACCESS: i32 = 21;
+/// `getitimer(which, current)` — read a process interval timer.
+pub const SYS_GETITIMER: i32 = 36;
+/// `setitimer(which, new, old)` — arm or disarm a process interval timer.
+pub const SYS_SETITIMER: i32 = 38;
 /// `getpid()`
 pub const SYS_GETPID: i32 = 39;
 /// `socket(domain, type, protocol)` — Stage 3: AF_INET only, via the netstack.
@@ -63,6 +67,8 @@ pub const SYS_RECVFROM: i32 = 45;
 /// `sendmsg(sockfd, msghdr, flags)` — fully virtualized since Stage 3 (the
 /// fd handoff that once required allow-listing it uses `pidfd_getfd` now).
 pub const SYS_SENDMSG: i32 = 46;
+/// `sendmmsg(sockfd, mmsghdr[], vlen, flags)` — batched `sendmsg(2)`.
+pub const SYS_SENDMMSG: i32 = 307;
 /// `recvmsg(sockfd, msghdr, flags)`
 pub const SYS_RECVMSG: i32 = 47;
 /// `shutdown(sockfd, how)`

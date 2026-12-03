@@ -730,6 +730,15 @@ pub fn fd_readiness(files: &FdTable, net: &mut Option<NetStack>, fd: i32, events
                         revents |= POLLOUT;
                     }
                 }
+                crate::fs::SockKind::Icmp => {
+                    let (r, w) = ns.icmp_readiness(handle);
+                    if r && want_in {
+                        revents |= POLLIN;
+                    }
+                    if w && want_out {
+                        revents |= POLLOUT;
+                    }
+                }
             }
         }
         Some(FdEntry::UnixStream(endpoint)) => {
