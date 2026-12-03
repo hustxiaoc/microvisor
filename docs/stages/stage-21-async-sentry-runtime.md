@@ -1,8 +1,9 @@
 # Stage 21 — Async Sentry Runtime (tokio)
 
 > Status: ✅ complete. Design record:
-> [`docs/design/stage-21-async-runtime.md`](../design/stage-21-async-runtime.md).
-> The commit link is added after this stage is committed.
+> [`docs/design/stage-21-async-runtime.md`](../design/stage-21-async-runtime.md);
+> implementation:
+> [commit `fa691dd`](https://github.com/provon/avisor/commit/fa691dd).
 
 Stage 21 replaces the Sentry's blocking worker threads with one tokio
 multi-thread runtime. Every guest syscall is now serviced by an async task;

@@ -934,7 +934,8 @@ the original `avisor run` behavior and test suite remain unchanged.
 > design record:
 > [`docs/design/stage-21-async-runtime.md`](design/stage-21-async-runtime.md).
 > Supersedes the "no async runtime" architecture constraint by explicit user
-> decision. The commit link is added after this stage is committed.
+> decision.
+> ([commit `fa691dd`](https://github.com/provon/avisor/commit/fa691dd))
 
 Replace the blocking worker pool, the pending-syscall reactor thread, and
 the netstack pump thread with one tokio multi-thread runtime that services
