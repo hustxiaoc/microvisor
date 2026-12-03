@@ -801,7 +801,7 @@ ancillary-credential check against the virtual ids.
 
 > ✅ glibc clock reads are served in guest user space — learning document:
 > [`docs/stages/stage-18-vdso.md`](stages/stage-18-vdso.md).
-> ([commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH))
+> ([commit `f7513e4`](https://github.com/provon/avisor/commit/f7513e4))
 
 Build Avisor's own vDSO (`man 7 vdso`): a tiny ET_DYN mapped into every
 guest and published via `AT_SYSINFO_EHDR`, so glibc's `clock_gettime` /

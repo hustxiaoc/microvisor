@@ -1,6 +1,6 @@
 # Stage 18 — The vDSO: Clock Reads Without Traps
 
-> Implementation: [commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH)
+> Implementation: [commit `f7513e4`](https://github.com/provon/avisor/commit/f7513e4)
 
 Stage 18 gives the sandbox its own vDSO. glibc's `clock_gettime`,
 `gettimeofday`, `time`, and `getcpu` now execute entirely in guest user
