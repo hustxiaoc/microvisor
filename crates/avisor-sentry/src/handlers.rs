@@ -193,8 +193,22 @@ impl Kernel {
         // Stage 12: a sleep retains the seccomp notification in the reactor
         // rather than retaining this worker's call stack. Validation errors
         // are still immediate and pass through the ordinary signal-delivery
-        // wrapper.
-        if matches!(nr, SYS_NANOSLEEP | SYS_CLOCK_NANOSLEEP) {
+        // wrapper. nanosleep(req, rem) is clock_nanosleep(CLOCK_REALTIME,
+        // 0, req, rem) — the kernel implements it exactly that way.
+        if nr == SYS_NANOSLEEP {
+            return match time::sys_clock_nanosleep(
+                self,
+                std::sync::Arc::clone(&t),
+                0, // CLOCK_REALTIME
+                0, // no TIMER_ABSTIME
+                a[0],
+                a[1],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_CLOCK_NANOSLEEP {
             return match time::sys_clock_nanosleep(
                 self,
                 std::sync::Arc::clone(&t),

@@ -145,10 +145,13 @@ pub const SYS_TIME: i32 = 201;
 pub const SYS_GETTIMEOFDAY: i32 = 96;
 /// `nanosleep(req, rem)` — Stage 5: Sentry-side sliced sleep, interruptible
 /// by caught signals (EINTR + rem), replacing the Stage 4 CONTINUE.
-pub const SYS_NANOSLEEP: i32 = 230;
+/// (The constant was once mistranscribed from the i386 table as 230 —
+/// glibc's clock_nanosleep happened to land on it, masking the bug until
+/// busybox's static `sleep` issued the real nr 35.)
+pub const SYS_NANOSLEEP: i32 = 35;
 /// `clock_nanosleep(clk, flags, req, rem)` — Stage 5: like `nanosleep`,
 /// plus TIMER_ABSTIME against REALTIME/MONOTONIC.
-pub const SYS_CLOCK_NANOSLEEP: i32 = 243;
+pub const SYS_CLOCK_NANOSLEEP: i32 = 230;
 /// `ppoll(fds, nfds, timeout_ts, sigmask, sigsetsize)` — what glibc's
 /// `poll(3)` actually invokes.
 pub const SYS_PPOLL: i32 = 271;

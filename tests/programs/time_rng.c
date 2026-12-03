@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -72,6 +73,17 @@ int main(void) {
     if (gettimeofday(&tv, NULL) != 0) return 18;
     if (tv.tv_sec < 1700000000LL) return 19;
     if (time(NULL) < 1700000000LL) return 20;
+
+    // Raw nanosleep (nr 35): glibc's nanosleep issues it directly, and a
+    // mistranscribed constant once left it ENOSYS (busybox sleep returned
+    // instantly). Pin the number and the behavior.
+    struct timespec sreq = {0, 50 * 1000 * 1000}, before, after;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &before) != 0) return 29;
+    if (syscall(SYS_nanosleep, &sreq, NULL) != 0) return 30;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &after) != 0) return 31;
+    long long elapsed_ms = (after.tv_sec - before.tv_sec) * 1000LL
+        + (after.tv_nsec - before.tv_nsec) / 1000000LL;
+    if (elapsed_ms < 45) return 32;
 
     struct timespec cpu;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) != 0) return 21;

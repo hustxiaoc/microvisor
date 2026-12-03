@@ -121,7 +121,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Pending-syscall reactor retains the seccomp notification until deadline or virtual-signal interruption; caught signals return `EINTR` + `rem`; no worker is occupied per sleeper. |
+| `nanosleep`, `clock_nanosleep` | 35, 230 | ✅ | Pending-syscall reactor retains the seccomp notification until deadline or virtual-signal interruption; caught signals return `EINTR` + `rem`; no worker is occupied per sleeper. (Numbers corrected in Stage 18's follow-up: 230/243 were mistranscribed from the i386 table and masked by glibc's clock_nanosleep.) |
 
 ## Stage 8 coverage (additions)
 
@@ -151,7 +151,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
 | `clock_gettime`, `clock_getres`, `time`, `gettimeofday` | 228, 229, 201, 96 | ✅ | Virtual clocks: separately rebased MONOTONIC/MONOTONIC_RAW/BOOTTIME, realtime passthrough, CPU clocks from `/proc/<pid>/stat`; 1ns reported resolution. |
-| `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Superseded by Stage 12's pending-syscall reactor. Nr 230 uses the kernel's 4-arg ABI (glibc ≥ 2.36). |
+| `nanosleep`, `clock_nanosleep` | 35, 230 | ✅ | Superseded by Stage 12's pending-syscall reactor. |
 | `getrandom` | 318 | ✅ | Per-sandbox xoshiro256** seeded once at spawn; `GRND_RANDOM` same pool, `GRND_NONBLOCK` no-op (documented). |
 | `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set and `FIONBIO` CONTINUE on identity stdio; duplicated stdio and `/dev/tty` translate the 36-byte x86-64 kernel termios ABI instead of copying glibc's 60-byte structure; pipes/files/TCP answer `FIONREAD`, virtual pipes and sockets support `FIONBIO`, rest `ENOTTY`. |
 | `chmod`, `fchmod`, `fchmodat`, `fchmodat2` | 90, 91, 268, 452 | ✅ | Path form via confined parent + `fchmodat`; fid form via 9P `Tsetattr`. No umask (correct). |
