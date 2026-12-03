@@ -431,6 +431,9 @@ fn tty_ioctl_via_host(k: &Kernel, t: &Task, host_fd: i32, request: u64, arg: u64
             Response::ReturnValue(0)
         }
         TIOCGPGRP => {
+            if let Some(terminal) = t.proc_.controlling_tty.lock().unwrap().clone() {
+                return write_i32(t, arg, *terminal.foreground_pgid.lock().unwrap());
+            }
             // SAFETY: tcgetpgrp on a live terminal fd.
             let real_pgid = unsafe { libc::tcgetpgrp(host_fd) };
             if real_pgid < 0 {
@@ -452,6 +455,18 @@ fn tty_ioctl_via_host(k: &Kernel, t: &Task, host_fd: i32, request: u64, arg: u64
                 Ok(v) => v,
                 Err(e) => return Response::ReturnErrno(e),
             };
+            if let Some(terminal) = t.proc_.controlling_tty.lock().unwrap().clone() {
+                if k.tasks
+                    .lock()
+                    .unwrap()
+                    .real_process_id(virtual_pgid)
+                    .is_none()
+                {
+                    return Response::ReturnErrno(errno::ESRCH);
+                }
+                *terminal.foreground_pgid.lock().unwrap() = virtual_pgid;
+                return Response::ReturnValue(0);
+            }
             let real_pgid = match k.tasks.lock().unwrap().real_process_id(virtual_pgid) {
                 Some(pgid) => pgid,
                 None => return Response::ReturnErrno(errno::ESRCH),
@@ -464,6 +479,9 @@ fn tty_ioctl_via_host(k: &Kernel, t: &Task, host_fd: i32, request: u64, arg: u64
             Response::ReturnValue(0)
         }
         TIOCGSID => {
+            if let Some(terminal) = t.proc_.controlling_tty.lock().unwrap().clone() {
+                return write_i32(t, arg, terminal.session_id);
+            }
             let mut sid: libc::pid_t = 0;
             if unsafe { libc::ioctl(host_fd, TIOCGSID as _, &mut sid) } != 0 {
                 return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));

@@ -30,6 +30,7 @@
 //! genuinely outstanding at once — the discipline is load-bearing now.
 
 use std::io;
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use avisor_abi::errno;
@@ -168,6 +169,18 @@ impl Kernel {
             a[5],
             tid
         );
+
+        if nr == crate::managed::SYS_AVISOR_EXEC {
+            return DispatchResult::Immediate(crate::managed::dispatch(self, &t, nr, a[0], a[1]));
+        }
+
+        // A managed container's hidden launcher uses real host socket,
+        // descriptor, fork, and wait operations. It is runtime machinery,
+        // not a guest process; only its private calls above enter emulation.
+        // Clone/wait still take the filter's ptrace route before this table.
+        if t.internal.load(Ordering::Acquire) {
+            return DispatchResult::Immediate(Response::Continue);
+        }
 
         // Exec-in-flight: while the in-process trampoline maps the new image,
         // its mmap-family calls must REALLY execute (CONTINUE), not receive
@@ -1350,9 +1363,18 @@ impl Kernel {
         let fd32 = fd as u32 as i32;
         let mut fs = t.proc_.files.lock().unwrap();
         match fs.get_mut(fd32) {
-            Some(FdEntry::Stdio { host_fd }) => {
+            Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
                 let host_fd = *host_fd;
                 drop(fs);
+                if host_fd == fd32 {
+                    // Preserve the scalar write identity rule: managed exec
+                    // stdio exists in the guest process, while the detached
+                    // Sentry's identically numbered descriptors point at
+                    // /dev/null. Continuing lets Linux execute the original
+                    // writev against the guest's PTY, including shell
+                    // prompts emitted as vectored output.
+                    return Response::Continue;
+                }
                 // SAFETY: gathered is valid for its length.
                 let n = unsafe { libc::write(host_fd, gathered.as_ptr().cast(), gathered.len()) };
                 if n < 0 {
@@ -1935,13 +1957,30 @@ impl Kernel {
                     Response::ReturnValue(i64::from(fd))
                 }
                 // /dev/tty: the session's controlling terminal, opened on
-                // the host by the supervisor (see FdEntry::Tty). ENXIO when
-                // the CLI has no controlling terminal, like a native session.
+                // the host by the supervisor (see FdEntry::Tty). Managed exec
+                // processes instead duplicate their retained PTY slave,
+                // because the detached Sentry has no controlling terminal.
+                // ENXIO when neither source exists, like a native session.
                 "tty" => {
                     let host_flags = (gofer_flags & (libc::O_ACCMODE as u32)) | libc::O_NOCTTY as u32;
-                    // SAFETY: a plain open of the host /dev/tty; the returned
-                    // fd is owned by the new fd-table entry.
-                    let host_fd = unsafe { libc::open(c"/dev/tty".as_ptr(), host_flags as i32) };
+                    let retained = t.proc_.controlling_tty.lock().unwrap().clone();
+                    let host_fd = if let Some(terminal) = retained {
+                        use std::os::fd::AsRawFd;
+                        // SAFETY: fcntl duplicates the live retained PTY
+                        // descriptor; FdEntry::Tty owns the returned copy.
+                        unsafe {
+                            libc::fcntl(
+                                terminal.host_fd.as_raw_fd(),
+                                libc::F_DUPFD_CLOEXEC,
+                                0,
+                            )
+                        }
+                    } else {
+                        // SAFETY: foreground `run` keeps the supervisor in
+                        // the invoking terminal session; the returned fd is
+                        // owned by the new fd-table entry.
+                        unsafe { libc::open(c"/dev/tty".as_ptr(), host_flags as i32) }
+                    };
                     if host_fd < 0 {
                         return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
                     }

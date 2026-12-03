@@ -11,7 +11,7 @@
 
 use std::io;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -586,6 +586,219 @@ fn stage19_virtual_pid_namespace_is_consistent() {
     let (out, err, code) = run_mv(&bin, None, &[]);
     assert_eq!(code, 0, "PID namespace fixture failed: {err}\n{out}");
     assert_eq!(out, "pid namespace ok\n");
+}
+
+/// Stage 20: a detached per-container shim keeps one Sentry alive after the
+/// creating CLI exits. A later `avisor exec` process must receive virtual PID
+/// 2 and observe PID 1's virtual hostname and tmpfs mutation, proving this is
+/// one virtual kernel rather than another sandbox sharing only a rootfs.
+#[test]
+fn stage20_managed_exec_joins_existing_virtual_kernel() {
+    let Some(init) = build_fixture("managed_init") else {
+        return;
+    };
+    let Some(exec) = build_fixture("managed_exec") else {
+        return;
+    };
+    let Some(tty_exec) = build_fixture("managed_tty") else {
+        return;
+    };
+    let id = format!(
+        "test-{}-{}",
+        std::process::id(),
+        std::sync::atomic::AtomicU32::new(0)
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let avisor = env!("CARGO_BIN_EXE_avisor");
+
+    let failed_id = format!("{id}-startup-error");
+    let failed = Command::new(avisor)
+        .args([
+            "create",
+            "--id",
+            &failed_id,
+            "--root",
+            "/definitely/missing/avisor-rootfs",
+            "/bin/true",
+        ])
+        .output()
+        .expect("create invalid managed container");
+    let failed_stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(!failed.status.success());
+    assert!(
+        failed_stderr.contains("managed container failed to start:"),
+        "missing managed startup context: {failed_stderr}"
+    );
+    assert!(
+        !failed_stderr.contains("failed to fill whole buffer"),
+        "readiness EOF hid the managed startup error: {failed_stderr}"
+    );
+
+    let create = Command::new(avisor)
+        .args(["create", "--id", &id, "--tmpfs", "/shared"])
+        .arg(&init)
+        .output()
+        .expect("create managed container");
+    assert!(
+        create.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&create.stderr)
+    );
+
+    struct Cleanup {
+        avisor: &'static str,
+        id: String,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new(self.avisor)
+                .args(["delete", &self.id])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    let _cleanup = Cleanup {
+        avisor,
+        id: id.clone(),
+    };
+
+    let listed = Command::new(avisor)
+        .arg("list")
+        .output()
+        .expect("list managed containers");
+    assert!(listed.status.success());
+    assert!(
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .any(|line| line == id)
+    );
+
+    let executed = Command::new(avisor)
+        .args(["exec", &id])
+        .arg(&exec)
+        .output()
+        .expect("exec in managed container");
+    assert!(
+        executed.status.success(),
+        "exec failed: {}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&executed.stdout),
+        "managed exec shared kernel ok\n"
+    );
+
+    let mut master = -1;
+    let mut slave = -1;
+    // SAFETY: openpty initializes both descriptor outputs on success.
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0,
+        "open managed exec pty: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: openpty returned an owned slave descriptor.
+    let slave = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(slave) };
+    let mut caller_termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the PTY slave is a terminal and tcgetattr initializes the
+    // output structure on success.
+    assert_eq!(
+        unsafe { libc::tcgetattr(slave.as_raw_fd(), caller_termios.as_mut_ptr()) },
+        0,
+        "read managed exec caller termios: {}",
+        io::Error::last_os_error()
+    );
+    // SAFETY: tcgetattr succeeded above, so the termios snapshot is live.
+    let mut caller_termios = unsafe { caller_termios.assume_init() };
+    caller_termios.c_lflag &= !libc::ECHO;
+    // SAFETY: applying a valid termios snapshot to the caller PTY models a
+    // terminal multiplexer that launches Avisor while local echo is disabled.
+    assert_eq!(
+        unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &caller_termios) },
+        0,
+        "disable managed exec caller echo: {}",
+        io::Error::last_os_error()
+    );
+    let slave_out = slave.try_clone().expect("duplicate managed tty stdout");
+    let slave_err = slave.try_clone().expect("duplicate managed tty stderr");
+    let mut tty_command = Command::new(avisor);
+    tty_command
+        .args(["exec", "-t", &id])
+        .arg(&tty_exec)
+        .stdin(Stdio::from(slave))
+        .stdout(Stdio::from(slave_out))
+        .stderr(Stdio::from(slave_err));
+    // The exec client itself needs a controlling terminal because `exec -t`
+    // snapshots and temporarily changes its stdin terminal attributes.
+    // SAFETY: pre_exec runs in the single-threaded command child.
+    unsafe {
+        tty_command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut tty_child = tty_command.spawn().expect("spawn managed tty exec");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let tty_status = loop {
+        if let Some(status) = tty_child.try_wait().expect("wait managed tty exec") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = tty_child.kill();
+            let _ = tty_child.wait();
+            panic!("managed tty exec timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut tty_output = Vec::new();
+    let output_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < output_deadline {
+        let mut pollfd = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live PTY master pollfd and a bounded timeout.
+        if unsafe { libc::poll(&mut pollfd, 1, 50) } <= 0 {
+            continue;
+        }
+        if pollfd.revents & libc::POLLIN == 0 {
+            if pollfd.revents & libc::POLLHUP != 0 {
+                break;
+            }
+            continue;
+        }
+        let mut buffer = [0u8; 1024];
+        // SAFETY: buffer is writable and master remains owned by this test.
+        let count = unsafe { libc::read(master, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if count <= 0 {
+            break;
+        }
+        tty_output.extend_from_slice(&buffer[..count as usize]);
+    }
+    // SAFETY: close the PTY master after the relay client has exited.
+    unsafe { libc::close(master) };
+    assert!(
+        tty_status.success(),
+        "managed tty exec failed: {}",
+        String::from_utf8_lossy(&tty_output)
+    );
+    assert!(
+        String::from_utf8_lossy(&tty_output).contains("managed tty ready"),
+        "managed tty output missing marker: {}",
+        String::from_utf8_lossy(&tty_output)
+    );
 }
 
 /// SIGTERM to the CLI must reap both the sandbox init and its fork child.

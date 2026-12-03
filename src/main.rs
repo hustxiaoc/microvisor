@@ -5,6 +5,11 @@
 //! * `run <binary> [args…]` — load a static or dynamically linked x86_64 ELF
 //!   into a sandboxed child and supervise every syscall it makes. The process
 //!   exit code is the sandbox's exit code.
+//! * `create --id NAME <binary> [args…]` — start a persistent per-container
+//!   shim that owns the Sentry after this CLI exits.
+//! * `exec NAME <binary> [args…]` — create another process in that Sentry
+//!   using the invoking session's stdio descriptors.
+//! * `list` / `delete NAME` — inspect and stop managed shims.
 //! * `demo-getpid` — the Stage 0 milestone, kept as a regression demo: a
 //!   child's `getpid` returns a supervisor-invented value
 //!   (`docs/stages/stage-0-foundations.md`).
@@ -13,6 +18,10 @@
 //! `avisor-sentry`, all ABI vocabulary in `avisor-abi`.
 
 use std::io;
+use std::io::Read;
+use std::os::fd::FromRawFd;
+use std::os::fd::RawFd;
+use std::os::unix::process::ExitStatusExt;
 use std::process::ExitCode;
 
 use avisor_sentry::supervisor;
@@ -21,6 +30,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("run") => run_command(&args[1..]),
+        Some("create") => create_command(&args[1..]),
+        Some("exec") => exec_command(&args[1..]),
+        Some("list") => list_command(&args[1..]),
+        Some("delete") => delete_command(&args[1..]),
         Some("demo-getpid") => supervisor::demo_getpid().map(|()| ExitCode::SUCCESS),
         _ => {
             print_usage();
@@ -42,6 +55,10 @@ fn print_usage() {
          \n\
          USAGE:\n\
          \x20   avisor run [FLAGS] <binary> [args...]   run an x86_64 binary in a container\n\
+         \x20   avisor create --id NAME [FLAGS] <binary> [args...]\n\
+         \x20   avisor exec NAME <binary> [args...]     enter a running managed container\n\
+         \x20   avisor list                             list running managed containers\n\
+         \x20   avisor delete NAME                      stop a managed container\n\
          \x20   avisor demo-getpid              run the Stage 0 milestone demo\n\
          \n\
          CONTAINER FLAGS:\n\
@@ -107,6 +124,16 @@ fn parse_net(spec: &str) -> Result<avisor_netstack::NetConfig, String> {
 /// the flags, prepare it, spawn the sandbox, supervise it to completion,
 /// and propagate its exit status.
 fn run_command(args: &[String]) -> io::Result<ExitCode> {
+    let parsed = parse_container_args(args)?;
+    run_prepared(parsed)
+}
+
+struct ParsedContainer {
+    spec: avisor_sentry::container::ContainerSpec,
+    trace_log: Option<std::path::PathBuf>,
+}
+
+fn parse_container_args(args: &[String]) -> io::Result<ParsedContainer> {
     // Accept an optional `--` separator: `avisor run -- /bin/hello a b`.
     let mut args = if args.first().map(String::as_str) == Some("--") {
         &args[1..]
@@ -129,7 +156,10 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
                 Some(v) => v,
                 None => {
                     print_usage();
-                    return Ok(ExitCode::from(2));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "missing flag value",
+                    ));
                 }
             }
         };
@@ -185,7 +215,7 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
                     Ok(cfg) => spec.net = Some(cfg),
                     Err(msg) => {
                         eprintln!("avisor: {msg}");
-                        return Ok(ExitCode::from(2));
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
                     }
                 }
                 args = &args[2..];
@@ -194,26 +224,479 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
         }
     }
     let Some(program) = args.first() else {
-        print_usage();
-        return Ok(ExitCode::from(2));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing container program",
+        ));
     };
     spec.program = program.clone();
     spec.argv = args.to_vec();
 
+    Ok(ParsedContainer { spec, trace_log })
+}
+
+fn run_prepared(parsed: ParsedContainer) -> io::Result<ExitCode> {
     // Install the trace file before spawning: `spawn` forks the Gofer, which
     // inherits the installed handle and logs there too.
-    if let Some(path) = &trace_log {
+    if let Some(path) = &parsed.trace_log {
         avisor_sentry::set_trace_file(path)?;
     }
 
     // Stage 16: validate and materialize the container environment before
     // any process exists (kiri-init's prepare discipline).
-    let prepared = avisor_sentry::container::prepare(spec)?;
+    let prepared = avisor_sentry::container::prepare(parsed.spec)?;
 
     supervisor::install_shutdown_handlers()?;
     let sandbox = supervisor::spawn(prepared)?;
     let status = sandbox.run()?;
     Ok(exit_code_of(&status))
+}
+
+fn create_command(args: &[String]) -> io::Result<ExitCode> {
+    let Some(id_index) = args.iter().position(|arg| arg == "--id") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "create requires --id NAME",
+        ));
+    };
+    let id = args
+        .get(id_index + 1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--id requires NAME"))?
+        .clone();
+    let mut container_args = args.to_vec();
+    container_args.drain(id_index..=id_index + 1);
+    let parsed = parse_container_args(&container_args)?;
+    let socket_path = avisor_sentry::lifecycle::socket_path(&id)?;
+
+    if let Ok(fd) = avisor_sentry::lifecycle::connect(&socket_path) {
+        // SAFETY: the successful probe fd is owned.
+        unsafe { libc::close(fd) };
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("container {id:?} is already running"),
+        ));
+    }
+    if socket_path.exists() {
+        std::fs::remove_file(&socket_path)?;
+    }
+
+    let mut ready = [0; 2];
+    // SAFETY: ready is a valid pipe output buffer.
+    if unsafe { libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: create forks before this process has started any threads.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if child == 0 {
+        // SAFETY: child owns these inherited pipe endpoints and detaches from
+        // the invoking terminal before starting its worker threads.
+        unsafe {
+            libc::close(ready[0]);
+            if libc::setsid() < 0 {
+                libc::_exit(127);
+            }
+            let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+            if devnull >= 0 {
+                libc::dup2(devnull, 0);
+                libc::dup2(devnull, 1);
+                libc::dup2(devnull, 2);
+                if devnull > 2 {
+                    libc::close(devnull);
+                }
+            }
+        }
+        let _ = run_shim(parsed, &socket_path, ready[1]);
+        let _ = std::fs::remove_file(&socket_path);
+        // SAFETY: do not run parent cleanup handlers in the fork child.
+        unsafe { libc::_exit(0) };
+    }
+    // SAFETY: parent closes its writer and owns the reader as a File.
+    unsafe { libc::close(ready[1]) };
+    let mut file = unsafe { std::fs::File::from_raw_fd(ready[0]) };
+    let mut status = [0u8; 1];
+    file.read_exact(&mut status).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            "managed container exited before reporting startup status",
+        )
+    })?;
+    match status[0] {
+        0 => {}
+        1 => {
+            let mut length = [0u8; 4];
+            file.read_exact(&mut length)?;
+            let mut message = vec![0u8; u32::from_le_bytes(length) as usize];
+            file.read_exact(&mut message)?;
+            let message = String::from_utf8_lossy(&message);
+            return Err(io::Error::other(format!(
+                "managed container failed to start: {message}"
+            )));
+        }
+        value => {
+            return Err(io::Error::other(
+                format!("managed container reported invalid startup status {value}"),
+            ));
+        }
+    }
+    println!("{id}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_shim(
+    parsed: ParsedContainer,
+    socket_path: &std::path::Path,
+    ready_fd: i32,
+) -> io::Result<()> {
+    let startup = (|| {
+        if let Some(path) = &parsed.trace_log {
+            avisor_sentry::set_trace_file(path)?;
+        }
+        let listener = avisor_sentry::lifecycle::listen(socket_path)?;
+        let prepared = avisor_sentry::container::prepare(parsed.spec)?;
+        supervisor::install_shutdown_handlers()?;
+        let sandbox = supervisor::spawn_managed(prepared)?;
+        Ok::<_, io::Error>((listener, sandbox))
+    })();
+    let (listener, sandbox) = match startup {
+        Ok(started) => started,
+        Err(error) => {
+            let message = error.to_string();
+            let length = u32::try_from(message.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes();
+            let mut frame = Vec::with_capacity(5 + message.len());
+            frame.push(1);
+            frame.extend_from_slice(&length);
+            frame.extend_from_slice(message.as_bytes());
+            write_pipe_frame(ready_fd, &frame);
+            // SAFETY: the startup writer belongs to this detached shim.
+            unsafe { libc::close(ready_fd) };
+            return Err(error);
+        }
+    };
+    // SAFETY: one-byte readiness notification; ignore EPIPE if the creator
+    // was interrupted.
+    unsafe {
+        let ready = [0u8; 1];
+        libc::write(ready_fd, ready.as_ptr().cast(), 1);
+        libc::close(ready_fd);
+    }
+    let _ = sandbox.run_managed(listener)?;
+    // SAFETY: listener is owned by this shim.
+    unsafe { libc::close(listener) };
+    Ok(())
+}
+
+fn write_pipe_frame(fd: RawFd, frame: &[u8]) {
+    let mut written = 0;
+    while written < frame.len() {
+        // SAFETY: `frame` remains live and `fd` is the shim's readiness pipe.
+        let count = unsafe {
+            libc::write(
+                fd,
+                frame[written..].as_ptr().cast(),
+                frame.len() - written,
+            )
+        };
+        if count <= 0 {
+            break;
+        }
+        written += count as usize;
+    }
+}
+
+fn exec_command(args: &[String]) -> io::Result<ExitCode> {
+    let (terminal, args) = if args.first().map(String::as_str) == Some("-t")
+        || args.first().map(String::as_str) == Some("--tty")
+    {
+        (true, &args[1..])
+    } else {
+        (false, args)
+    };
+    let Some(id) = args.first() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "exec requires NAME"));
+    };
+    let Some(program) = args.get(1) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "exec requires a program",
+        ));
+    };
+    let socket_path = avisor_sentry::lifecycle::socket_path(id)?;
+    let fd = avisor_sentry::lifecycle::connect(&socket_path)?;
+    let request = avisor_sentry::lifecycle::encode_exec(program, &args[1..])?;
+    let mut terminal_session = terminal.then(TerminalSession::open).transpose()?;
+    let descriptors = terminal_session
+        .as_ref()
+        .map_or([0, 1, 2], |session| [session.slave, session.slave, session.slave]);
+    avisor_sentry::lifecycle::send_packet(fd, &request, &descriptors)?;
+    if let Some(session) = terminal_session.as_mut() {
+        session.close_slave();
+    }
+    let (started, descriptors) = avisor_sentry::lifecycle::recv_packet(fd, false)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "shim disconnected"))?;
+    close_descriptors(descriptors);
+    let value = packet_i32(&started)?;
+    if value < 0 {
+        return Err(io::Error::from_raw_os_error(-value));
+    }
+    let status = if let Some(session) = terminal_session.as_mut() {
+        session.relay_until_status(fd)?
+    } else {
+        let (status, descriptors) = avisor_sentry::lifecycle::recv_packet(fd, false)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "shim disconnected"))?;
+        close_descriptors(descriptors);
+        status
+    };
+    // SAFETY: connected control fd is owned.
+    unsafe { libc::close(fd) };
+    Ok(exit_code_of(&std::process::ExitStatus::from_raw(packet_i32(&status)?)))
+}
+
+struct TerminalSession {
+    master: RawFd,
+    slave: RawFd,
+    saved: libc::termios,
+}
+
+impl TerminalSession {
+    fn open() -> io::Result<Self> {
+        let mut saved = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr initializes saved on success.
+        if unsafe { libc::tcgetattr(0, saved.as_mut_ptr()) } != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "exec -t requires a terminal on stdin",
+            ));
+        }
+        // SAFETY: successful tcgetattr initialized the structure.
+        let saved = unsafe { saved.assume_init() };
+        let mut window: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: best-effort query of the invoking terminal's dimensions.
+        unsafe {
+            libc::ioctl(0, libc::TIOCGWINSZ, &mut window);
+        }
+        let mut master = -1;
+        let mut slave = -1;
+        let mut slave_termios = saved;
+        // The caller terminal may already be raw or have ECHO disabled, for
+        // example when Avisor is launched by another terminal multiplexer.
+        // Those outer relay settings are not appropriate defaults for a new
+        // controlling terminal. Linux terminal emulators give a newly
+        // attached interactive shell canonical input and kernel echo, so make
+        // those line-discipline guarantees explicit while preserving the
+        // caller's control characters and less common preferences.
+        slave_termios.c_lflag |=
+            libc::ISIG | libc::ICANON | libc::ECHO | libc::ECHOE | libc::ECHOK | libc::IEXTEN;
+        slave_termios.c_iflag |= libc::ICRNL;
+        slave_termios.c_oflag |= libc::OPOST | libc::ONLCR;
+        // SAFETY: openpty fills both descriptor outputs and copies the
+        // supplied interactive terminal attributes and window size into the
+        // slave. The caller's exact snapshot remains in `saved` for Drop.
+        if unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                &slave_termios,
+                &window,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut raw = saved;
+        // SAFETY: cfmakeraw mutates only the local termios; tcsetattr applies
+        // it to the invoking terminal until Drop restores saved.
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+            if libc::tcsetattr(0, libc::TCSANOW, &raw) != 0 {
+                libc::close(master);
+                libc::close(slave);
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self {
+            master,
+            slave,
+            saved,
+        })
+    }
+
+    fn close_slave(&mut self) {
+        if self.slave >= 0 {
+            // SAFETY: owned PTY slave; SCM_RIGHTS already duplicated it.
+            unsafe { libc::close(self.slave) };
+            self.slave = -1;
+        }
+    }
+
+    fn relay_until_status(&mut self, control: RawFd) -> io::Result<Vec<u8>> {
+        loop {
+            let mut pollfds = [
+                libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.master,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: control,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: pollfds is a live three-element array.
+            if unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, -1) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    self.copy_window();
+                    continue;
+                }
+                return Err(error);
+            }
+            if pollfds[0].revents & libc::POLLIN != 0 {
+                relay_once(0, self.master)?;
+            }
+            if pollfds[1].revents & libc::POLLIN != 0 {
+                relay_once(self.master, 1)?;
+            }
+            if pollfds[2].revents & libc::POLLIN != 0 {
+                let (packet, descriptors) = avisor_sentry::lifecycle::recv_packet(control, false)?
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "shim disconnected")
+                    })?;
+                close_descriptors(descriptors);
+                return Ok(packet);
+            }
+        }
+    }
+
+    fn copy_window(&self) {
+        let mut window: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: both ioctl calls use valid terminal descriptors and one
+        // initialized winsize buffer; failures are best-effort.
+        unsafe {
+            if libc::ioctl(0, libc::TIOCGWINSZ, &mut window) == 0 {
+                libc::ioctl(self.master, libc::TIOCSWINSZ, &window);
+            }
+        }
+    }
+}
+
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        // SAFETY: restore the exact invoking-terminal snapshot and close the
+        // PTY descriptors still owned by this client.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.saved);
+            if self.master >= 0 {
+                libc::close(self.master);
+            }
+            if self.slave >= 0 {
+                libc::close(self.slave);
+            }
+        }
+    }
+}
+
+fn relay_once(source: RawFd, destination: RawFd) -> io::Result<()> {
+    let mut buffer = [0u8; 16 * 1024];
+    // SAFETY: buffer is valid for reads; source is one of stdin/PTY master.
+    let count = unsafe { libc::read(source, buffer.as_mut_ptr().cast(), buffer.len()) };
+    if count < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    let mut written = 0;
+    while written < count as usize {
+        // SAFETY: unwritten slice is valid; destination is stdout/PTY master.
+        let result = unsafe {
+            libc::write(
+                destination,
+                buffer[written..count as usize].as_ptr().cast(),
+                count as usize - written,
+            )
+        };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        written += result as usize;
+    }
+    Ok(())
+}
+
+fn list_command(args: &[String]) -> io::Result<ExitCode> {
+    if !args.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "list takes no arguments"));
+    }
+    let directory = avisor_sentry::lifecycle::runtime_dir();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".sock") else {
+            continue;
+        };
+        if let Ok(fd) = avisor_sentry::lifecycle::connect(&path) {
+            let request =
+                avisor_sentry::lifecycle::encode_operation(avisor_sentry::lifecycle::OP_PING);
+            if avisor_sentry::lifecycle::send_packet(fd, &request, &[]).is_ok()
+                && avisor_sentry::lifecycle::recv_packet(fd, false)?.is_some()
+            {
+                println!("{id}");
+            }
+            // SAFETY: connected fd is owned.
+            unsafe { libc::close(fd) };
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn delete_command(args: &[String]) -> io::Result<ExitCode> {
+    if args.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "delete requires exactly one NAME",
+        ));
+    }
+    let path = avisor_sentry::lifecycle::socket_path(&args[0])?;
+    let fd = avisor_sentry::lifecycle::connect(&path)?;
+    let request =
+        avisor_sentry::lifecycle::encode_operation(avisor_sentry::lifecycle::OP_DELETE);
+    avisor_sentry::lifecycle::send_packet(fd, &request, &[])?;
+    let _ = avisor_sentry::lifecycle::recv_packet(fd, false)?;
+    // SAFETY: connected fd is owned.
+    unsafe { libc::close(fd) };
+    Ok(ExitCode::SUCCESS)
+}
+
+fn packet_i32(packet: &[u8]) -> io::Result<i32> {
+    packet
+        .try_into()
+        .map(i32::from_le_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad shim response"))
+}
+
+fn close_descriptors(descriptors: Vec<i32>) {
+    for fd in descriptors {
+        // SAFETY: recv_packet transfers ownership to the caller.
+        unsafe { libc::close(fd) };
+    }
 }
 
 /// Translate the sandbox's exit status into our own exit code, following

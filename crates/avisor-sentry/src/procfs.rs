@@ -304,7 +304,7 @@ fn virtual_pgid(k: &Kernel, t: &Task) -> i32 {
         .unwrap()
         .all_tasks()
         .into_iter()
-        .find(|task| task.real_tgid == real_pgid)
+        .find(|task| task.is_guest_visible() && task.real_tgid == real_pgid)
         .map_or(0, |task| task.virtual_tgid)
 }
 
@@ -412,7 +412,9 @@ pub fn dir_entries(
                     .unwrap()
                     .all_tasks()
                     .into_iter()
-                    .filter(|task| task.virtual_tid == task.virtual_tgid)
+                    .filter(|task| {
+                        task.is_guest_visible() && task.virtual_tid == task.virtual_tgid
+                    })
                     .map(|task| task.virtual_tgid)
                     .collect();
                 pids.sort_unstable();

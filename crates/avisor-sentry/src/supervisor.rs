@@ -124,6 +124,15 @@ pub struct Sandbox {
     kernel: Arc<Kernel>,
     /// PID of the Gofer process (shut down and reaped at the end of `run`).
     gofer_pid: libc::pid_t,
+    /// Managed launch socket. Present only for daemon-owned sandboxes; the
+    /// direct `avisor run` path never creates or retains this descriptor.
+    managed_socket: Option<std::sync::Mutex<RawFd>>,
+    /// Initial image request sent after workers are ready in managed mode.
+    managed_initial: Option<Vec<u8>>,
+    /// Container-default environment inherited by managed exec processes.
+    managed_envp: Vec<String>,
+    /// Root-relative container-default working directory.
+    managed_cwd: String,
 }
 
 /// Launch the Gofer process: fork, serve 9P confined to `root`, exit on EOF.
@@ -186,7 +195,24 @@ fn spawn_gofer(root: &Path, read_only: bool) -> io::Result<(libc::pid_t, RawFd)>
 /// ELF read/parse/layout failures, fork/filter/handoff/9P-handshake
 /// failures, an unusable workdir. On failure the children are killed and
 /// reaped before returning.
-pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
+pub fn spawn(prepared: crate::container::Prepared) -> io::Result<Sandbox> {
+    spawn_with_mode(prepared, false)
+}
+
+/// Start a daemon-owned sandbox that retains a hidden process launcher.
+///
+/// The returned [`Sandbox`] uses the same Sentry, Gofer, VFS, PID namespace,
+/// and network stack as [`spawn`], but its initial process is created after
+/// the worker pool starts. Later [`Sandbox::managed_exec`] calls fork more
+/// processes from that launcher into the same virtual kernel.
+pub fn spawn_managed(prepared: crate::container::Prepared) -> io::Result<Sandbox> {
+    spawn_with_mode(prepared, true)
+}
+
+fn spawn_with_mode(
+    mut prepared: crate::container::Prepared,
+    managed: bool,
+) -> io::Result<Sandbox> {
     let root = prepared.rootfs.clone();
     // 1. The Gofer comes first: the container's file environment must exist
     //    before anything is loaded, because the program and its interpreter
@@ -344,6 +370,26 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
         (*handoff).ready.store(0, Ordering::Relaxed);
     }
 
+    let managed_pair = if managed {
+        let mut pair = [0; 2];
+        // SAFETY: pair is a valid two-element output array.
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                0,
+                pair.as_mut_ptr(),
+            )
+        } != 0
+        {
+            kill_gofer(gofer_pid);
+            return Err(io::Error::last_os_error());
+        }
+        Some(pair)
+    } else {
+        None
+    };
+
     // 3. Fork the sandbox. (The Gofer already runs — spawned in step 1 so
     //    the program could be read through it; the sandbox must never hold
     //    the 9P socket, so it closes its inherited copy pre-filter.)
@@ -406,15 +452,24 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
                 libc::_exit(127);
             }
         }
-        // This branch never returns; every failure exits the process.
-        let err = child_main(
-            gofer_sock,
-            net_fd,
-            handoff,
-            &plan,
-            &prepared.argv,
-            &prepared.envp,
-        );
+        let err = if let Some(pair) = managed_pair {
+            // SAFETY: the child owns this inherited endpoint and must drop
+            // the supervisor endpoint before installing seccomp.
+            unsafe {
+                libc::close(pair[0]);
+            }
+            managed_child_main(gofer_sock, net_fd, handoff, pair[1])
+        } else {
+            // This branch never returns; every failure exits the process.
+            child_main(
+                gofer_sock,
+                net_fd,
+                handoff,
+                &plan,
+                &prepared.argv,
+                &prepared.envp,
+            )
+        };
         // child_main returns only on failure.
         let msg = format!("avisor-child: {err}\n");
         // SAFETY: msg is valid for its length; stderr is inherited.
@@ -425,6 +480,13 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     }
 
     // ------------------------------ parent ------------------------------
+    let managed_socket = managed_pair.map(|pair| {
+        // SAFETY: the parent retains endpoint zero and closes the child end.
+        unsafe {
+            libc::close(pair[1]);
+        }
+        pair[0]
+    });
     // Complete the child's PTRACE_TRACEME handshake before waiting for the
     // seccomp notification fd. At this point no Sentry Kernel is needed:
     // the child has not installed the filter, so no lifecycle event can fire.
@@ -538,12 +600,13 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     let init_task = Arc::new(Task {
         real_tid: child,
         real_tgid: child,
-        virtual_tid: 1,
-        virtual_tgid: 1,
+        virtual_tid: if managed { 0 } else { 1 },
+        virtual_tgid: if managed { 0 } else { 1 },
         virtual_parent_tgid: 0,
         proc_,
         comm: std::sync::Mutex::new(crate::task::default_comm()),
         keepcaps: AtomicBool::new(false),
+        internal: AtomicBool::new(managed),
     });
 
     trace!(
@@ -555,6 +618,18 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
         notify,
         kernel: Arc::new(Kernel::new(init_task, client, netstack, &prepared)),
         gofer_pid,
+        managed_socket: managed_socket.map(std::sync::Mutex::new),
+        managed_initial: managed.then(|| {
+            crate::managed::encode_request(
+                &program,
+                &prepared.argv,
+                &prepared.envp,
+                &prepared.cwd,
+            )
+            .expect("prepared launch request fits managed protocol")
+        }),
+        managed_envp: prepared.envp.clone(),
+        managed_cwd: prepared.cwd.clone(),
     })
 }
 
@@ -728,6 +803,155 @@ fn child_main(
     unsafe { loader::jump_to_entry(loaded.entry, loaded.stack_ptr) }
 }
 
+/// The hidden launcher's post-fork path for a managed container.
+///
+/// It installs the same filter and trampoline as a guest task, publishes the
+/// notification listener, and then waits for launch packets. The launcher
+/// itself never receives a virtual PID; each fork child enters
+/// [`crate::managed::SYS_AVISOR_EXEC`] and becomes a normal guest task.
+fn managed_child_main(
+    gofer_sock: RawFd,
+    net_fd: Option<RawFd>,
+    handoff: *mut HandoffPage,
+    control_fd: RawFd,
+) -> String {
+    // Preserve exactly one runtime descriptor at fd 3, then remove every
+    // other inherited descriptor above stdio before filtering.
+    // SAFETY: dup2/close_range operate only on inherited descriptors.
+    unsafe {
+        if control_fd != 3 && libc::dup2(control_fd, 3) < 0 {
+            return format!("managed control dup failed: {}", io::Error::last_os_error());
+        }
+        if control_fd != 3 {
+            libc::close(control_fd);
+        }
+        let closed = libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32);
+        if closed != 0 {
+            libc::close(gofer_sock);
+            if let Some(fd) = net_fd {
+                libc::close(fd);
+            }
+        }
+    }
+    if let Err(error) = exec::install_trampoline() {
+        return format!("trampoline install failed: {error}");
+    }
+    // The launcher is trusted runtime machinery, not guest code. Let its
+    // packet transport and idle sleep execute directly so an idle managed
+    // container does not generate a stream of private control syscalls.
+    const MANAGED_ALLOW: &[i32] = &[
+        libc::SYS_sendmsg as i32,
+        libc::SYS_recvmsg as i32,
+        libc::SYS_clock_nanosleep as i32,
+        libc::SYS_dup2 as i32,
+    ];
+    let notify = match seccomp::install_filter(FilterPolicy::TrapAllExceptWithTrace {
+        allow: MANAGED_ALLOW,
+        trace: PID_LIFECYCLE_SYSCALLS,
+    }) {
+        Ok(notify) => notify,
+        Err(error) => return format!("filter install failed: {error}"),
+    };
+    // SAFETY: shared handoff page initialized by the supervisor.
+    unsafe {
+        (*handoff).notify_fd.store(notify.raw(), Ordering::Relaxed);
+        (*handoff).ready.store(1, Ordering::Release);
+        // This close traps; the supervisor steals the listener first.
+        libc::close(notify.raw());
+    }
+    std::mem::forget(notify);
+
+    let mut completions: std::collections::BTreeMap<i32, RawFd> =
+        std::collections::BTreeMap::new();
+    loop {
+        match crate::lifecycle::recv_packet(3, true) {
+            Ok(Some((request, descriptors))) => {
+                if request.is_empty() {
+                    break;
+                }
+                if descriptors.len() != 4 {
+                    for fd in descriptors {
+                        // SAFETY: received SCM_RIGHTS descriptors are owned.
+                        unsafe { libc::close(fd) };
+                    }
+                    continue;
+                }
+                // SAFETY: the launcher is single-threaded. The child performs
+                // only raw descriptor calls and one trapped private syscall.
+                let child = unsafe { libc::fork() };
+                if child == 0 {
+                    // SAFETY: received stdio is installed at the conventional
+                    // numbers; runtime endpoints are closed before guest code.
+                    unsafe {
+                        for (target, source) in descriptors[..3].iter().enumerate() {
+                            if libc::dup2(*source, target as i32) < 0 {
+                                libc::_exit(126);
+                            }
+                        }
+                        if libc::isatty(0) == 1 {
+                            // A PTY exec receives a fresh slave from the CLI.
+                            // Become its session leader and acquire it as the
+                            // controlling terminal before guest code starts.
+                            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                                libc::_exit(126);
+                            }
+                        } else if libc::setpgid(0, 0) != 0 {
+                            libc::_exit(126);
+                        }
+                        for fd in &descriptors {
+                            if *fd > 2 {
+                                libc::close(*fd);
+                            }
+                        }
+                        libc::close(3);
+                        let result = libc::syscall(
+                            crate::managed::SYS_AVISOR_EXEC as libc::c_long,
+                            request.as_ptr(),
+                            request.len(),
+                        );
+                        libc::_exit(if result < 0 { 126 } else { 127 });
+                    }
+                }
+                for fd in &descriptors[..3] {
+                    // SAFETY: parent no longer needs its received stdio copy.
+                    unsafe { libc::close(*fd) };
+                }
+                let completion = descriptors[3];
+                if child < 0 {
+                    let status = -(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+                    let _ = crate::lifecycle::send_packet(completion, &status.to_le_bytes(), &[]);
+                    // SAFETY: owned received descriptor.
+                    unsafe { libc::close(completion) };
+                } else {
+                    let _ =
+                        crate::lifecycle::send_packet(completion, &child.to_le_bytes(), &[]);
+                    completions.insert(child, completion);
+                }
+            }
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+
+        loop {
+            let mut status = 0;
+            // SAFETY: nonblocking reap of launcher-owned exec children.
+            let child = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+            if child <= 0 {
+                break;
+            }
+            if let Some(completion) = completions.remove(&child) {
+                let _ =
+                    crate::lifecycle::send_packet(completion, &status.to_le_bytes(), &[]);
+                // SAFETY: final response consumed the owned descriptor.
+                unsafe { libc::close(completion) };
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    "managed launcher control socket closed".to_string()
+}
+
 impl Sandbox {
     /// Run the worker pool until the sandbox is fully reaped; returns the
     /// init task's exit status. Shuts the Gofer down (EOF on the 9P socket)
@@ -744,6 +968,20 @@ impl Sandbox {
     /// stuck workers anyway (a worker may be parked in a blocking read of a
     /// pipe whose writer died silently).
     pub fn run(&self) -> io::Result<ExitStatus> {
+        self.run_inner(None)
+    }
+
+    /// Run a managed sandbox and accept cross-session exec requests.
+    ///
+    /// Each client packet is an encoded managed exec request with three
+    /// `SCM_RIGHTS` stdio descriptors. The shim forwards those plus the
+    /// client socket itself to the hidden launcher, which writes the real PID
+    /// followed by the exact wait status back to that client.
+    pub fn run_managed(&self, listener: RawFd) -> io::Result<ExitStatus> {
+        self.run_inner(Some(listener))
+    }
+
+    fn run_inner(&self, listener: Option<RawFd>) -> io::Result<ExitStatus> {
         // SAFETY: prctl on our own process, no memory effects.
         unsafe {
             libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
@@ -754,7 +992,7 @@ impl Sandbox {
         // terminal in raw mode does not break the user's shell. The fatal-
         // signal path cannot restore (async-signal safety) — documented in
         // the ioctl module and the Stage 5 design notes.
-        let saved_termios = {
+        let saved_termios = if listener.is_none() {
             let mut t = std::mem::MaybeUninit::<libc::termios>::uninit();
             // SAFETY: tcgetattr fails (no tty) without touching `t`.
             if unsafe { libc::tcgetattr(0, t.as_mut_ptr()) } == 0 {
@@ -763,6 +1001,8 @@ impl Sandbox {
             } else {
                 None
             }
+        } else {
+            None
         };
         // Job control handoff: put the sandbox's process group in the
         // terminal's foreground. The sandbox init called setpgid(0, 0) at
@@ -863,14 +1103,170 @@ impl Sandbox {
             }));
         }
 
+        let mut initial_completion = None;
+        if let (Some(request), Some(socket)) = (&self.managed_initial, &self.managed_socket) {
+            let mut pair = [0; 2];
+            // SAFETY: pair is a valid socketpair output buffer.
+            if unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    pair.as_mut_ptr(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let launcher = *socket.lock().unwrap();
+            crate::lifecycle::send_packet(launcher, request, &[0, 1, 2, pair[1]])?;
+            // SAFETY: SCM_RIGHTS duplicated pair[1] into the launcher.
+            unsafe { libc::close(pair[1]) };
+            initial_completion = Some(pair[0]);
+        }
+
         // The main thread reaps: WNOHANG sweeps until the init task is gone
         // and every known sandbox task has been reaped out of the table.
         let mut init_status: Option<ExitStatus> = None;
         let mut init_exit_at: Option<Instant> = None;
+        let mut managed_init_started = false;
         let mut last_table_note = Instant::now();
         let mut shutdown_at = None;
         let mut lifecycle_tracer = crate::pidns::LifecycleTracer::new(Arc::clone(&self.kernel));
         loop {
+            if let Some(listener) = listener {
+                while let Some(client) = crate::lifecycle::accept(listener)? {
+                    let mut received_descriptors = Vec::new();
+                    match crate::lifecycle::recv_packet(client, false) {
+                        Ok(Some((packet, descriptors)))
+                            if crate::lifecycle::operation(&packet).ok()
+                                == Some(crate::lifecycle::OP_PING)
+                                && descriptors.is_empty() =>
+                        {
+                            let _ = crate::lifecycle::send_packet(client, b"ok", &[]);
+                        }
+                        Ok(Some((packet, descriptors)))
+                            if crate::lifecycle::operation(&packet).ok()
+                                == Some(crate::lifecycle::OP_DELETE)
+                                && descriptors.is_empty() =>
+                        {
+                            let _ = crate::lifecycle::send_packet(client, b"ok", &[]);
+                            self.kill_sandbox();
+                            shutdown_at = Some(Instant::now());
+                        }
+                        Ok(Some((packet, descriptors)))
+                            if crate::lifecycle::operation(&packet).ok()
+                                == Some(crate::lifecycle::OP_EXEC)
+                                && descriptors.len() == 3 =>
+                        {
+                            received_descriptors = descriptors;
+                            match crate::lifecycle::decode_exec(&packet) {
+                                Ok(exec_request) => {
+                                    let mut envp = self.managed_envp.clone();
+                                    // Interactive programs expect a terminal
+                                    // type and shells expect a visible prompt.
+                                    // `create` commonly runs detached without
+                                    // either variable, so inherit sensible
+                                    // runtime defaults only for a PTY-backed
+                                    // exec and only when the user environment
+                                    // did not already define them.
+                                    // SAFETY: descriptor zero is the owned
+                                    // SCM_RIGHTS duplicate received above.
+                                    if unsafe { libc::isatty(received_descriptors[0]) } == 1 {
+                                        if !envp.iter().any(|value| value.starts_with("TERM=")) {
+                                            envp.push("TERM=xterm-256color".to_string());
+                                        }
+                                        if !envp.iter().any(|value| value.starts_with("PS1=")) {
+                                            envp.push("PS1=# ".to_string());
+                                        }
+                                    }
+                                    let request = crate::managed::encode_request(
+                                        &exec_request.program,
+                                        &exec_request.argv,
+                                        &envp,
+                                        &self.managed_cwd,
+                                    )?;
+                                    if let Some(socket) = &self.managed_socket {
+                                        let launcher = *socket.lock().unwrap();
+                                        let mut forwarded = received_descriptors.clone();
+                                        forwarded.push(client);
+                                        if let Err(error) = crate::lifecycle::send_packet(
+                                            launcher,
+                                            &request,
+                                            &forwarded,
+                                        ) {
+                                            let errno =
+                                                -error.raw_os_error().unwrap_or(libc::EIO);
+                                            let _ = crate::lifecycle::send_packet(
+                                                client,
+                                                &errno.to_le_bytes(),
+                                                &[],
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    let errno = -libc::EINVAL;
+                                    let _ = crate::lifecycle::send_packet(
+                                        client,
+                                        &errno.to_le_bytes(),
+                                        &[],
+                                    );
+                                }
+                            }
+                        }
+                        Ok(Some((_, descriptors))) => {
+                            received_descriptors = descriptors;
+                            let errno = -libc::EINVAL;
+                            let _ =
+                                crate::lifecycle::send_packet(client, &errno.to_le_bytes(), &[]);
+                        }
+                        _ => {
+                            let errno = -libc::EINVAL;
+                            let _ =
+                                crate::lifecycle::send_packet(client, &errno.to_le_bytes(), &[]);
+                        }
+                    }
+                    for fd in received_descriptors {
+                        // SAFETY: SCM_RIGHTS gave the shim owned duplicates;
+                        // forwarding created another duplicate in launcher.
+                        unsafe { libc::close(fd) };
+                    }
+                    // SAFETY: launcher received its own SCM_RIGHTS copy.
+                    unsafe { libc::close(client) };
+                }
+            }
+
+            if let Some(completion) = initial_completion
+                && let Some((packet, descriptors)) =
+                    crate::lifecycle::recv_packet(completion, true)?
+            {
+                for fd in descriptors {
+                    // SAFETY: no descriptors are valid in status frames.
+                    unsafe { libc::close(fd) };
+                }
+                if packet.len() == 4 {
+                    let value = i32::from_le_bytes(packet.try_into().expect("four bytes"));
+                    if !managed_init_started && value > 0 {
+                        managed_init_started = true;
+                        trace!("managed init started as real pid {value}");
+                    } else if managed_init_started && init_status.is_none() {
+                        init_status = Some(ExitStatus::from_raw(value));
+                        init_exit_at = Some(Instant::now());
+                        self.kill_sandbox();
+                        shutdown_at = Some(Instant::now());
+                        // SAFETY: no more frames follow the exact wait
+                        // status for the managed initial process.
+                        unsafe { libc::close(completion) };
+                        initial_completion = None;
+                    } else if value < 0 && init_status.is_none() {
+                        init_status = Some(ExitStatus::from_raw(127 << 8));
+                        init_exit_at = Some(Instant::now());
+                        unsafe { libc::close(completion) };
+                        initial_completion = None;
+                    }
+                }
+            }
             // Consume every ptrace stop and reap every child that has
             // actually exited (our direct children plus reparented sandbox
             // orphans). __WALL is required because clone-created threads

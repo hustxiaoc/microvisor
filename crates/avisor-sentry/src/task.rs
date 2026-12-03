@@ -30,15 +30,33 @@
 //! problem because its platform creates tasks synchronously.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use avisor_abi::signal::{NSIG, SigAction, SigSet, sigaddset, sigdelset, sigismember};
 
 use crate::fs::FdTable;
 use crate::loader::LoadPlan;
 use crate::mem::ToyMemory;
+
+/// One Sentry-owned controlling terminal association.
+///
+/// Linux stores a terminal's foreground process group and session in kernel
+/// tty state. A managed exec's real PTY belongs to the exec child session,
+/// while the detached Sentry is outside that session and cannot issue
+/// `tcgetpgrp(3)` or `tcsetpgrp(3)` on the slave. Avisor therefore keeps the
+/// guest-visible IDs here and uses the retained host fd only for byte,
+/// termios, and window-size operations.
+pub struct ControllingTerminal {
+    /// Retained duplicate of the managed process's PTY slave.
+    pub host_fd: OwnedFd,
+    /// Guest-visible foreground process-group ID.
+    pub foreground_pgid: Mutex<i32>,
+    /// Guest-visible session ID.
+    pub session_id: i32,
+}
 
 /// The virtual credentials of one sandbox process (Stage 17, rootless
 /// container): what `getuid`/`getresuid`/`getgroups` report and what the
@@ -132,6 +150,15 @@ pub struct Process {
     /// `get*id` family reports and the `set*id` family mutates. Never
     /// passed to the host.
     pub creds: Mutex<Creds>,
+    /// Host descriptor for this process's controlling terminal.
+    ///
+    /// Ordinary foreground `run` processes can open the supervisor's
+    /// `/dev/tty` directly. A managed exec belongs to a PTY session that the
+    /// detached Sentry does not join, so its private exec trap duplicates the
+    /// child's PTY slave here. Guest `/dev/tty` opens duplicate this retained
+    /// descriptor, mirroring Linux's process/session association without
+    /// making the Sentry itself acquire a controlling terminal.
+    pub controlling_tty: Mutex<Option<Arc<ControllingTerminal>>>,
 }
 
 impl Process {
@@ -156,6 +183,7 @@ impl Process {
             shared_refs: Mutex::new(Vec::new()),
             exec_steps: AtomicI64::new(0),
             creds: Mutex::new(creds),
+            controlling_tty: Mutex::new(None),
         })
     }
 
@@ -184,6 +212,7 @@ impl Process {
             shared_refs: Mutex::new(Vec::new()),
             exec_steps: AtomicI64::new(0),
             creds: Mutex::new(Creds::root(0, 0)),
+            controlling_tty: Mutex::new(None),
         })
     }
 
@@ -218,6 +247,7 @@ impl Process {
             shared_refs: Mutex::new(self.shared_refs.lock().unwrap().clone()),
             exec_steps: AtomicI64::new(0),
             creds: Mutex::new(self.creds.lock().unwrap().clone()),
+            controlling_tty: Mutex::new(self.controlling_tty.lock().unwrap().clone()),
         })
     }
 }
@@ -270,12 +300,32 @@ pub struct Task {
     /// `prctl(2)` semantics lets capability-aware programs follow their
     /// normal privilege-dropping startup path.
     pub keepcaps: AtomicBool,
+    /// Whether this task is trusted runtime machinery rather than a
+    /// guest-visible process.
+    ///
+    /// Managed containers retain one filtered launcher process. It is
+    /// assigned virtual PID zero and may use only the private lifecycle
+    /// protocol; fork children become ordinary guest tasks when the Sentry
+    /// installs their requested image.
+    pub internal: AtomicBool,
 }
 
 impl Task {
     /// The pid to use for `process_vm_*` calls from this task's handlers.
     pub fn mem_pid(&self) -> libc::pid_t {
         self.real_tid
+    }
+
+    /// Return whether this task may be addressed through guest PID surfaces.
+    ///
+    /// Managed containers retain a launcher with virtual PID zero. It is
+    /// Sentry implementation machinery rather than a Linux task in the
+    /// guest namespace, so procfs, positive-PID lookup, and other
+    /// guest-facing enumerations must exclude it.
+    pub fn is_guest_visible(&self) -> bool {
+        self.virtual_tid > 0
+            && self.virtual_tgid > 0
+            && !self.internal.load(Ordering::Acquire)
     }
 }
 
@@ -343,11 +393,13 @@ impl TaskTable {
     /// Register the init task at spawn.
     pub fn register_init(&mut self, task: Arc<Task>) {
         self.next_virtual_id = self.next_virtual_id.max(task.virtual_tid.saturating_add(1));
-        self.virtual_to_real.insert(task.virtual_tid, task.real_tid);
-        self.real_to_virtual_process
-            .insert(task.real_tgid, task.virtual_tgid);
-        self.virtual_to_real_process
-            .insert(task.virtual_tgid, task.real_tgid);
+        if task.virtual_tid > 0 {
+            self.virtual_to_real.insert(task.virtual_tid, task.real_tid);
+            self.real_to_virtual_process
+                .insert(task.real_tgid, task.virtual_tgid);
+            self.virtual_to_real_process
+                .insert(task.virtual_tgid, task.real_tgid);
+        }
         self.tasks.insert(task.real_tid, task);
     }
 
@@ -431,6 +483,10 @@ impl TaskTable {
             let inherited = signals.mask_of(pending.parent_real_tid);
             signals.set_mask(tid, inherited);
         }
+        let internal = self
+            .tasks
+            .get(&pending.parent_real_tid)
+            .is_some_and(|parent| parent.internal.load(Ordering::Relaxed));
         let task = Arc::new(Task {
             real_tid: tid,
             real_tgid: tgid,
@@ -440,6 +496,7 @@ impl TaskTable {
             proc_: pending.process,
             comm: std::sync::Mutex::new(default_comm()),
             keepcaps: AtomicBool::new(pending.keepcaps),
+            internal: AtomicBool::new(internal),
         });
         self.virtual_to_real.insert(task.virtual_tid, tid);
         self.real_to_virtual_process
@@ -501,7 +558,11 @@ impl TaskTable {
     pub fn get_virtual_process(&self, tgid: i32) -> Option<Arc<Task>> {
         self.tasks
             .values()
-            .find(|task| task.virtual_tgid == tgid && task.virtual_tid == tgid)
+            .find(|task| {
+                task.is_guest_visible()
+                    && task.virtual_tgid == tgid
+                    && task.virtual_tid == tgid
+            })
             .map(Arc::clone)
     }
 

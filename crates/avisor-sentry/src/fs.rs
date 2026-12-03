@@ -628,13 +628,15 @@ pub enum FdEntry {
         /// false = /dev/null, true = /dev/zero.
         zero: bool,
     },
-    /// The session's controlling terminal, opened through the host
-    /// `/dev/tty` by the supervisor (Stage 5 tty support). Unlike stdio the
-    /// virtual fd number differs from the host fd, so ioctls cannot
-    /// CONTINUE — the supervisor performs them on `host_fd` and copies the
-    /// results (see `crate::ioctl`). This is the terminal half of the stdio
-    /// identity exception to the Sentry/Gofer separation: terminals are
-    /// serviced by the Sentry, files by the Gofer.
+    /// The session's controlling terminal (Stage 5 tty support).
+    ///
+    /// Foreground `run` opens the supervisor's `/dev/tty`; managed exec
+    /// duplicates the task-specific retained PTY. Unlike stdio the virtual
+    /// fd number differs from the host fd, so ioctls cannot CONTINUE — the
+    /// supervisor performs them on `host_fd` and copies the results (see
+    /// `crate::ioctl`). This is the terminal half of the stdio identity
+    /// exception to the Sentry/Gofer separation: terminals are serviced by
+    /// the Sentry, files by the Gofer.
     Tty {
         /// The supervisor-side fd for the host `/dev/tty`.
         host_fd: i32,

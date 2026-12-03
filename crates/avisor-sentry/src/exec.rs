@@ -492,9 +492,54 @@ pub fn sys_execve(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64)
 
 /// Prepare the image, then reserve and publish its staging payload.
 fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Result<(), i32> {
-    // 1. Resolve the virtual path and read the ELF through the Gofer.
     let resolved = k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path)?;
-    let file_bytes = read_via_gofer(k, &resolved).map_err(|error| {
+    let argv = read_strvec(t, argv_ptr)
+        .inspect_err(|err| trace!("execve({resolved}): argv errno {err}"))?;
+    let envp = read_strvec(t, envp_ptr)
+        .inspect_err(|err| trace!("execve({resolved}): envp errno {err}"))?;
+    stage_image(k, t, &resolved, argv, envp, None)
+}
+
+/// Stage a fresh image for a process created by the managed-container
+/// launcher.
+///
+/// Unlike [`sys_execve`], this replaces the fork snapshot with explicitly
+/// supplied stdio/cwd and credentials before publishing the image. The ELF
+/// and interpreter still come exclusively through the existing Gofer.
+pub fn stage_external_exec(
+    kernel: &Kernel,
+    task: &Task,
+    program: &str,
+    argv: Vec<String>,
+    envp: Vec<String>,
+    files: crate::fs::FdTable,
+    creds: crate::task::Creds,
+) -> Result<(), i32> {
+    let resolved = crate::fs::normalize(program);
+    stage_image(
+        kernel,
+        task,
+        &resolved,
+        argv,
+        envp,
+        Some((files, creds)),
+    )
+}
+
+/// Read, plan, and publish one executable image.
+///
+/// `fresh_process` is present only for managed external exec. Ordinary
+/// `execve(2)` preserves the existing process's fd table and credentials.
+fn stage_image(
+    k: &Kernel,
+    t: &Task,
+    resolved: &str,
+    argv: Vec<String>,
+    envp: Vec<String>,
+    fresh_process: Option<(crate::fs::FdTable, crate::task::Creds)>,
+) -> Result<(), i32> {
+    // 1. Read the ELF through the Gofer.
+    let file_bytes = read_via_gofer(k, resolved).map_err(|error| {
         trace!("execve({resolved}): Gofer read failed: {error}");
         errno_of(&error)
     })?;
@@ -528,10 +573,7 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
             errno::ENOEXEC
         })?;
     }
-    // 3. argv/envp from the child's memory.
-    let argv = read_strvec(t, argv_ptr).inspect_err(|err| trace!("execve({resolved}): argv errno {err}"))?;
-    let envp = read_strvec(t, envp_ptr).inspect_err(|err| trace!("execve({resolved}): envp errno {err}"))?;
-    // 4. Stack image (pointers planned at base 0).
+    // 3. Stack image (pointers planned at base 0).
     let image2 = match loader::build_stack_image(&plan, &argv, &envp) {
         Ok(i) => i,
         Err(e) => {
@@ -539,7 +581,7 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
             return Err(errno::E2BIG);
         }
     };
-    // 5. Write the staging region: header, mapping table, segment data,
+    // 4. Write the staging region: header, mapping table, segment data,
     //    stack blob, relocation table. Capacity check first.
     let n_mappings = plan.segments.len();
     let mappings_bytes = (n_mappings * M_WORDS * 8) as u64;
@@ -619,9 +661,13 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
         }
     }
 
-    // 6. Sentry-side state for the post-exec process (the old program is
+    // 5. Sentry-side state for the post-exec process (the old program is
     //    blocked and can never observe these).
     {
+        if let Some((files, creds)) = fresh_process {
+            *t.proc_.files.lock().unwrap() = files;
+            *t.proc_.creds.lock().unwrap() = creds;
+        }
         // Drop close-on-exec fds.
         let mut files = t.proc_.files.lock().unwrap();
         for fd in files.cloexec_fds() {
@@ -644,19 +690,19 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
         // remains meaningful (Linux keeps that thread's mask across exec).
         signals.masks.retain(|tid, _| *tid == t.real_tid);
         drop(signals);
-        *t.proc_.exe.lock().unwrap() = resolved.clone();
+        *t.proc_.exe.lock().unwrap() = resolved.to_string();
         *t.proc_.argv.lock().unwrap() = argv.clone();
         // `PR_SET_KEEPCAPS` is always cleared by a successful execve(2),
         // independently of whether the new image changes credentials.
         t.keepcaps.store(false, Ordering::Relaxed);
     }
 
-    // 7. The trampoline performs exactly 2*n_mappings mapping syscalls plus
+    // 6. The trampoline performs exactly 2*n_mappings mapping syscalls plus
     //    brk mmap, arena mmap, stack mmap.
     let steps = (n_mappings * 2 + 3) as i64;
     t.proc_.exec_steps.store(steps, Ordering::Release);
 
-    // 8. Signal + answer EINTR: the trampoline runs on the return path.
+    // 7. Signal + answer EINTR: the trampoline runs on the return path.
     publish_staging(StagingKind::Exec);
     // SAFETY: send the reserved signal to the exact tracked sandbox thread.
     if unsafe { libc::syscall(libc::SYS_tgkill, t.real_tgid, t.real_tid, avisor_abi::signal::SIGUSR2) } != 0 {

@@ -179,7 +179,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `mount`, `umount2` | 165, 166 | ⛔ | `EPERM` — the native unprivileged answer; no tmpfs virtualization. |
 | `unshare`, `setns` | 272, 308 | ⛔ | `ENOSYS` by design (namespaces). |
 | `/dev/null`, `/dev/zero` | via `openat` | ✅ | Virtual device nodes in the Sentry; no host device touched. |
-| `/dev/tty` | via `openat` | ✅ | Supervisor-owned host fd (`FdEntry::Tty`); terminal ioctls are performed supervisor-side; `TIOCGPGRP`, `TIOCSPGRP`, and `TIOCGSID` translate virtual IDs while retaining host-backed job control; `ENXIO` when the CLI has no controlling terminal. |
+| `/dev/tty` | via `openat` | ✅ | Supervisor-owned host fd (`FdEntry::Tty`); foreground `run` opens the CLI terminal, while managed exec duplicates its task-specific retained PTY; terminal ioctls are performed supervisor-side; managed `TIOCGPGRP`, `TIOCSPGRP`, and `TIOCGSID` use Sentry-owned virtual terminal IDs because the detached shim is outside the exec's host terminal session; `ENXIO` when the task has no controlling terminal. |
 | `getpgrp`, `getpgid`, `setpgid`, `getsid`, `setsid` | 111, 121, 109, 124, 112 | 🟡 | Host process-group/session operations execute under the lifecycle tracer; PID arguments and positive results are translated through the Sentry PID namespace. Terminal foreground-group ioctls use the same translation. |
 | `mkdir`, `rmdir`, `unlink` (legacy nrs) | 83, 84, 87 | ✅ | Aliases of the `*at` handlers; `mkdir("/")` is `EEXIST`. |
 
@@ -199,7 +199,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, and one pending signal per read; blocking eventfd reads/writes and timerfd/signalfd reads use the Stage 14 reactor; no complete timer clock/flag support. |
 | `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, inherited host descriptors preserve requested read/write readiness, `epoll_pwait` mask ignored. |
 | `chdir`, `fchdir`, `getcwd`, `umask`, `ioctl` | 80, 81, 79, 95, 16 | 🟡 | Virtual cwd and umask; narrow ioctl subset. |
-| `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat`, `getdents64` | 257, 0, 5, 267, 217 | 🟡 | Synthetic read-only files; `/proc` enumerates namespace-local process leaders and reports virtual PID/TGID/PPID/process-group fields. See the [Stage 19 design notes](design/stage-19-virtual-pid-namespace.md). |
+| `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat`, `getdents64` | 257, 0, 5, 267, 217 | 🟡 | Synthetic read-only files; `/proc` enumerates namespace-local guest process leaders, excludes the managed launcher's reserved PID zero, and reports virtual PID/TGID/PPID/process-group fields. See the [Stage 19 design notes](design/stage-19-virtual-pid-namespace.md). |
 
 ## Stage 3 coverage (additions)
 
@@ -267,6 +267,16 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | everything else | — | ⬜ | Default arm: `ENOSYS` + trace line. `readlink` (`/proc/self/exe` probe) is knowingly refused — static glibc tolerates it. |
 
 ## Known gaps carried forward
+
+## Stage 20 runtime control
+
+Stage 20 adds no guest-visible Linux syscall. `avisor create --id NAME`
+retains a per-container shim, and `avisor exec NAME PROGRAM` asks its existing
+Sentry to create another process. The hidden launcher uses private trapped
+number `0xA715`; ordinary guest tasks receive `ENOSYS` for it.
+The externally created process otherwise uses this same compatibility matrix,
+the same Gofer connection, VFS/tmpfs mounts, virtual PID namespace, UTS
+identity, Unix-socket namespace, netstack, and pending-syscall reactor.
 
 - **fd identity for stdio**: fds 0–2 are the supervisor's identically-numbered
   fds; identity reads/writes CONTINUE, and dup'd stdio fds are serviced by

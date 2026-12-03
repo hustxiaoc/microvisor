@@ -45,7 +45,11 @@ const SYSCALL_STOP: i32 = libc::SIGTRAP | 0x80;
 /// Translation action retained from a lifecycle syscall's seccomp event
 /// until its syscall-exit stop.
 enum ExitAction {
-    Clone { virtual_child: i32, thread: bool },
+    Clone {
+        virtual_child: i32,
+        thread: bool,
+        translate_result: bool,
+    },
     PidResult,
     Wait4,
     WaitId { info: u64 },
@@ -205,9 +209,16 @@ impl LifecycleTracer {
                 ExitAction::Clone {
                     virtual_child,
                     thread: flags & CLONE_THREAD != 0,
+                    translate_result: !task.internal.load(std::sync::atomic::Ordering::Acquire),
                 }
             }
             SYS_WAIT4 => {
+                if task.internal.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(PreparedSyscall {
+                        action: ExitAction::Plain,
+                        defer: None,
+                    });
+                }
                 let virtual_selector = regs.rdi as u32 as i32;
                 translate_wait_selector(&self.kernel, &mut regs.rdi)?;
                 let real_selector = regs.rdi as u32 as i32;
@@ -294,6 +305,7 @@ impl LifecycleTracer {
                     ExitAction::Clone {
                         virtual_child,
                         thread,
+                        translate_result,
                     } if host_result > 0 => {
                         if !thread {
                             self.kernel
@@ -302,7 +314,9 @@ impl LifecycleTracer {
                                 .unwrap()
                                 .bind_process_id(virtual_child, host_result as i32);
                         }
-                        regs.rax = virtual_child as u64;
+                        if translate_result {
+                            regs.rax = virtual_child as u64;
+                        }
                     }
                     ExitAction::PidResult if host_result > 0 => {
                         regs.rax = self

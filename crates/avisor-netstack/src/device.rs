@@ -74,10 +74,20 @@ impl HostDevice {
     /// `EPERM` without `CAP_NET_RAW` (Packet) or without ownership of the
     /// tap (Tap); `ENODEV` for unknown interfaces.
     pub fn open(backend: Backend, iface: &str) -> io::Result<Self> {
-        match backend {
+        let result = match backend {
             Backend::Packet => Self::open_packet(iface),
             Backend::Tap => Self::open_tap(iface),
-        }
+        };
+        result.map_err(|error| {
+            let backend_name = match backend {
+                Backend::Packet => "AF_PACKET",
+                Backend::Tap => "TAP",
+            };
+            io::Error::new(
+                error.kind(),
+                format!("failed to attach {backend_name} interface {iface:?}: {error}"),
+            )
+        })
     }
 
     /// AF_PACKET on an existing interface, using the interface's own MAC.
