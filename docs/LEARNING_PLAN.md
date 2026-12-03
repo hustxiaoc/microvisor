@@ -752,7 +752,7 @@ Stage 16 tests.
 > ✅ The guest is root while the host side stays unprivileged — learning
 > document:
 > [`docs/stages/stage-17-rootless-credentials.md`](stages/stage-17-rootless-credentials.md).
-> ([commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH))
+> ([commit `f80d968`](https://github.com/provon/avisor/commit/f80d968))
 
 Virtualize process credentials the way gVisor's `auth.Credentials` and
 rootless podman do: the guest sees `uid=0(root)` and its files as

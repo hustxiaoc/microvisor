@@ -1,6 +1,6 @@
 # Stage 17 — Rootless Container: Virtual Credentials
 
-> Implementation: [commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH)
+> Implementation: [commit `f80d968`](https://github.com/provon/avisor/commit/f80d968)
 
 Stage 17 completes the container story from Stage 16: the guest now lives as
 **root** — `id` says `uid=0(root)`, `whoami` says `root`, files it owns list
