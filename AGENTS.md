@@ -58,8 +58,12 @@ preference:
   Files always go through the Gofer; terminals never do.
 - **Syscall interception uses `seccomp` + `SECCOMP_RET_USER_NOTIF`**, not `ptrace`, except
   where an edge case demonstrably requires it.
-- **No async runtime** (no tokio/async-std). Use blocking OS threads with a pool sized to
-  the CPU count.
+- **The Sentry services syscalls on one tokio multi-thread runtime** (Stage 21; worker
+  threads sized to the CPU count, the runtime built explicitly after the supervisor's
+  forks — no `#[tokio::main]`). The Gofer stays synchronous and single-threaded: no async
+  in `avisor-gofer`. Never hold a `std::sync::Mutex` guard across `.await`; only the 9P
+  client mutex is a `tokio::sync::Mutex`. This supersedes the earlier "no async runtime"
+  rule by explicit user decision — see `docs/design/stage-21-async-runtime.md`.
 - **Network stack is `smoltcp`** bridged through `AF_PACKET`; do not write a TCP/IP stack
   from scratch and do not proxy network traffic through the Gofer.
 - Target platform: **Linux x86_64, kernel 5.9+**. aarch64 is a stretch goal only.

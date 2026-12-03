@@ -9,3 +9,9 @@ avisor-abi = { path = "../avisor-abi" }
 avisor-gofer = { path = "../avisor-gofer" }
 avisor-netstack = { path = "../avisor-netstack" }
 libc = "0.2"
+# The Sentry's syscall-servicing runtime (Stage 21): one multi-thread runtime
+# replaces the blocking worker pool, pending-syscall reactor thread, and
+# netstack pump thread. Feature-minimal on purpose: no macros (the runtime is
+# built explicitly after the supervisor's forks), no fs/process/signal — the
+# Gofer stays synchronous and signal handling stays on raw sigaction.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }

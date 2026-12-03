@@ -121,9 +121,10 @@ kernel, and a **Gofer** that proxies file I/O on its behalf.
 workloads. Avisor uses `SECCOMP_RET_USER_NOTIF`:
 
 - The kernel delivers intercepted syscalls as **notifications** to a listener.
-- A pool of worker threads (sized to CPU count) handles them in parallel.
-- A small pending-syscall reactor parks deadline/readiness waits without
-  occupying those workers.
+- A tokio runtime (worker threads sized to CPU count) services them as async tasks,
+  one spawned task per trapped syscall.
+- A small pending-syscall reactor task parks deadline/readiness waits without
+  occupying dispatch tasks.
 - Syscalls that are not interesting can be allowed outright by the filter, keeping the
   hot path fast.
 
@@ -139,16 +140,23 @@ message and sent to the Gofer over a Unix socket.
 This is the single most important lesson from gVisor: the security value comes from
 *removing capability*, not from adding checks.
 
-### 3. OS thread pool, per-thread isolation
+### 3. One tokio runtime, per-task dispatch
 
-No `tokio`. The notification loop is plain blocking I/O on OS threads, one pool sized to
-`num_cpus()`. Each worker applies `unshare(CLONE_FS | CLONE_FILES)` where needed so that
-per-thread state (cwd, fd table mutations) cannot bleed across threads. Syscalls that only
-wait transfer their seccomp notification to one explicit reactor thread; Stage 12 starts
-with `nanosleep`/`clock_nanosleep`, while ordinary handlers remain synchronous.
+The Sentry services every trapped syscall as a task on one tokio multi-thread runtime
+(worker threads sized to `num_cpus()`), built explicitly after the supervisor's forks —
+no `#[tokio::main]`. A single `AsyncFd` accept task dequeues notifications: with one
+consumer, `SECCOMP_IOCTL_NOTIF_RECV` cannot block after readiness, so the old dequeue
+mutex disappears. Each notification is dispatched by its own spawned task; in-flight
+work is naturally bounded because a guest thread blocks until its syscall is answered.
+Syscalls that only wait park in one dedicated reactor task (started with
+`nanosleep`/`clock_nanosleep` in Stage 12), the netstack pump is another task, and
+unbounded host I/O (fsync, dup'd-tty reads) runs on the blocking pool. The Gofer stays
+a synchronous single-threaded process; `OpenFile` clunks are queued so `Drop` never
+blocks.
 
-This keeps the implementation debuggable with `gdb`/`strace`: the worker pool performs
-syscall work, and the reactor owns only typed wait state and final notification responses.
+This keeps the implementation debuggable with `gdb`/`strace` while matching gVisor's
+real shape (goroutines + netpoller). Stage 21 replaced the original blocking worker
+pool; see `docs/design/stage-21-async-runtime.md`.
 
 ### 4. `smoltcp` as the network engine
 

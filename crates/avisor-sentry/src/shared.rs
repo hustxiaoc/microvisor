@@ -101,7 +101,7 @@ fn stat_u64(stat: &[u8], off: usize) -> u64 {
 
 /// `MAP_SHARED` file mmap: cache lookup or copy-in, then mprotect in the
 /// caller. Returns the mapping address (via the trampoline's EINTR path).
-pub fn mmap_shared_file(
+pub async fn mmap_shared_file(
     k: &Kernel,
     t: &Task,
     fid: u32,
@@ -111,7 +111,7 @@ pub fn mmap_shared_file(
     prot: u32,
 ) -> Response {
     // The file's identity for the cache key.
-    let stat = match k.gofer.lock().unwrap().getattr_fid(fid) {
+    let stat = match k.gofer.lock().await.getattr_fid(fid).await {
         Ok(s) => s,
         Err(e) => return Response::ReturnErrno(errno_of(&e)),
     };
@@ -135,7 +135,7 @@ pub fn mmap_shared_file(
     if let Some(range) = hit {
         t.proc_.shared_refs.lock().unwrap().push(key);
         trace!("page cache hit: {path} @{offset:#x}+{len:#x} -> {:#x}", range.start);
-        return crate::exec::stage_mprotect(t, range.start, range.len, prot);
+        return crate::exec::stage_mprotect(t, range.start, range.len, prot).await;
     }
 
     // Miss: allocate a shared-arena range and copy the file in.
@@ -152,7 +152,7 @@ pub fn mmap_shared_file(
     let mut cursor = 0u64;
     while cursor < len {
         let count = (len - cursor).min(1024 * 1024) as u32;
-        match k.gofer.lock().unwrap().read(fid, offset + cursor, count) {
+        match k.gofer.lock().await.read(fid, offset + cursor, count).await {
             Ok(chunk) => {
                 let n = chunk.len() as u64;
                 data.extend_from_slice(&chunk);
@@ -185,13 +185,13 @@ pub fn mmap_shared_file(
     }
     t.proc_.shared_refs.lock().unwrap().push(key);
     trace!("page cache insert: {path} @{offset:#x}+{len:#x} -> {:#x}", range.start);
-    crate::exec::stage_mprotect(t, range.start, range.len, prot)
+    crate::exec::stage_mprotect(t, range.start, range.len, prot).await
 }
 
 /// Write one cached extent back to its file (best effort; the file may be
 /// gone — then the dirty pages die with the arena, like a real eviction
 /// under memory pressure would lose them).
-fn write_back(k: &Kernel, t: &Task, key: &CacheKey, entry: &CacheEntry) {
+async fn write_back(k: &Kernel, t: &Task, key: &CacheKey, entry: &CacheEntry) {
     if !entry.writable {
         return;
     }
@@ -199,27 +199,27 @@ fn write_back(k: &Kernel, t: &Task, key: &CacheKey, entry: &CacheEntry) {
         Ok(d) => d,
         Err(_) => return,
     };
-    let mut gofer = k.gofer.lock().unwrap();
-    let Ok((fid, _)) = gofer.lopen(&entry.path, libc::O_WRONLY as u32, 0) else {
+    let mut gofer = k.gofer.lock().await;
+    let Ok((fid, _)) = gofer.lopen(&entry.path, libc::O_WRONLY as u32, 0).await else {
         trace!("write-back: {} is gone; dropping {} dirty bytes", entry.path, data.len());
         return;
     };
     let mut cursor = 0u64;
     while cursor < data.len() as u64 {
         let end = (cursor + 1024 * 1024).min(data.len() as u64) as usize;
-        match gofer.write(fid, key.offset + cursor, &data[cursor as usize..end]) {
+        match gofer.write(fid, key.offset + cursor, &data[cursor as usize..end]).await {
             Ok(n) if n > 0 => cursor += n as u64,
             _ => break,
         }
     }
-    let _ = gofer.clunk(fid);
+    let _ = gofer.clunk(fid).await;
     trace!("write-back: {} @{:#x}+{} bytes", entry.path, key.offset, cursor);
 }
 
 /// `msync(addr, len, flags)` on shared-arena ranges: write back every
 /// cached extent overlapping the range. Other ranges are a no-op success
 /// (anonymous shared memory has nothing to flush).
-pub fn msync(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
+pub async fn msync(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
     let end = addr.saturating_add(len);
     let hits: Vec<(CacheKey, Range, String, bool)> = {
         let shared = k.shared.lock().unwrap();
@@ -232,14 +232,14 @@ pub fn msync(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
     };
     for (key, range, path, writable) in hits {
         let entry = CacheEntry { range, refs: 0, path, writable };
-        write_back(k, t, &key, &entry);
+        write_back(k, t, &key, &entry).await;
     }
     Response::ReturnValue(0)
 }
 
 /// Release one reference to a cached extent (munmap/exit): write-back and,
 /// at zero refs, free the range and drop the entry.
-pub fn release(k: &Kernel, t: &Task, key: &CacheKey) {
+pub async fn release(k: &Kernel, t: &Task, key: &CacheKey) {
     let freed = {
         let mut shared = k.shared.lock().unwrap();
         let Some(entry) = shared.cache.get_mut(key) else {
@@ -255,14 +255,14 @@ pub fn release(k: &Kernel, t: &Task, key: &CacheKey) {
         }
     };
     if let Some(entry) = freed {
-        write_back(k, t, key, &entry);
+        write_back(k, t, key, &entry).await;
     }
 }
 
 /// `munmap` on a shared-arena range: release the exact cached extent, or
 /// free a plain shared-anon range. Partial unmaps of cached extents leave
 /// the extent cached (documented).
-pub fn munmap(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
+pub async fn munmap(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
     let key = {
         let shared = k.shared.lock().unwrap();
         shared
@@ -272,7 +272,7 @@ pub fn munmap(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
             .map(|(key, _)| *key)
     };
     if let Some(key) = key {
-        release(k, t, &key);
+        release(k, t, &key).await;
         // Drop the process's reference to it.
         t.proc_.shared_refs.lock().unwrap().retain(|k2| k2 != &key);
         return Response::ReturnValue(0);
@@ -288,10 +288,10 @@ pub fn munmap(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
 }
 
 /// `exit_group`: release every cached extent the process references.
-pub fn release_all(k: &Kernel, t: &Task) {
+pub async fn release_all(k: &Kernel, t: &Task) {
     let keys = std::mem::take(&mut *t.proc_.shared_refs.lock().unwrap());
     for key in keys {
-        release(k, t, &key);
+        release(k, t, &key).await;
     }
 }
 
@@ -319,7 +319,7 @@ pub fn contains(addr: u64, len: u64) -> bool {
 
 /// Shared-arena mmap for anonymous mappings: allocate a global range and
 /// mprotect in the caller.
-pub fn mmap_shared_anon(k: &Kernel, t: &Task, len: u64, prot: u32) -> Response {
+pub async fn mmap_shared_anon(k: &Kernel, t: &Task, len: u64, prot: u32) -> Response {
     let range = {
         let mut shared = k.shared.lock().unwrap();
         match shared.arena.alloc(len) {
@@ -327,5 +327,5 @@ pub fn mmap_shared_anon(k: &Kernel, t: &Task, len: u64, prot: u32) -> Response {
             None => return Response::ReturnErrno(errno::ENOMEM),
         }
     };
-    crate::exec::stage_mprotect(t, range.start, range.len, prot)
+    crate::exec::stage_mprotect(t, range.start, range.len, prot).await
 }

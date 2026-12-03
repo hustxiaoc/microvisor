@@ -611,8 +611,9 @@ impl PendingSleep {
     ///
     /// `None` keeps the seccomp notification parked. `Some` is already
     /// wrapped by the normal signal-delivery path and must be sent exactly
-    /// once by the reactor.
-    pub fn poll(&self) -> Option<Response> {
+    /// once by the reactor. Async since Stage 21 because delivery acquires
+    /// the shared staging gate.
+    pub async fn poll(&self) -> Option<Response> {
         let response = if crate::signal::deliverable_pending(&self.task) {
             if self.rem_ptr != 0 {
                 let rem = Timespec::from_total_ns(self.deadline - self.clocks.uptime_ns());
@@ -620,7 +621,7 @@ impl PendingSleep {
                     return Some(crate::signal::deliver_on_answer(
                         &self.task,
                         Response::ReturnErrno(error),
-                    ));
+                    ).await);
                 }
             }
             Response::ReturnErrno(errno::EINTR)
@@ -629,7 +630,7 @@ impl PendingSleep {
         } else {
             return None;
         };
-        Some(crate::signal::deliver_on_answer(&self.task, response))
+        Some(crate::signal::deliver_on_answer(&self.task, response).await)
     }
 }
 

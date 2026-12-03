@@ -444,7 +444,7 @@ impl PendingSignalSuspend {
 
     /// Check for a zombified child and for signals unblocked by the temporary
     /// suspension mask.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         synthesize_pending_sigchld(&self.task);
         if !deliverable_pending(&self.task) {
             return None;
@@ -453,7 +453,7 @@ impl PendingSignalSuspend {
             let mut signals = self.task.proc_.signals.lock().unwrap();
             signals.suspend_restore = Some((self.task.real_tid, self.old_mask));
         }
-        let response = deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR));
+        let response = deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await;
         let delivered = {
             let mut signals = self.task.proc_.signals.lock().unwrap();
             if signals.suspend_restore.is_none() {
@@ -496,7 +496,7 @@ impl Drop for PendingSignalSuspend {
 
 /// `rt_sigsuspend(mask, sigsetsize)` — `man 2 rt_sigsuspend`. Atomically
 /// install the temporary mask and transfer the wait to the Stage 14 reactor.
-pub fn sys_rt_sigsuspend(
+pub async fn sys_rt_sigsuspend(
     k: &Kernel,
     t: Arc<Task>,
     mask_ptr: u64,
@@ -520,7 +520,7 @@ pub fn sys_rt_sigsuspend(
         old_mask,
         cleanup_armed: AtomicBool::new(true),
     };
-    if let Some(response) = pending.poll(k) {
+    if let Some(response) = pending.poll(k).await {
         Ok(response)
     } else {
         Err(PendingSyscall::SignalSuspend(pending))
@@ -573,7 +573,11 @@ pub fn deliverable_pending(t: &Task) -> bool {
 /// Wrap the computed answer: if the task has a deliverable pending signal,
 /// stage it and raise the reserved SIGUSR2. Preserve completed emulated
 /// results so a successful `kill(2)` or `rt_sigprocmask(2)` does not fail.
-pub fn deliver_on_answer(t: &Task, response: Response) -> Response {
+///
+/// Async since Stage 21 because staging may have to wait for the shared
+/// staging gate (`exec::reserve_staging`); callers in the pending-syscall
+/// reactor await it like any other delivery.
+pub async fn deliver_on_answer(t: &Task, response: Response) -> Response {
     // Never hijack: trampoline syscalls (exec in flight) — the staged exec
     // owns the answer.
     if t.proc_.exec_steps.load(Ordering::Relaxed) > 0 {
@@ -610,7 +614,7 @@ pub fn deliver_on_answer(t: &Task, response: Response) -> Response {
         }
         return response;
     }
-    crate::exec::reserve_staging(t.real_tgid);
+    crate::exec::reserve_staging(t.real_tgid).await;
     // SA_RESETHAND: reset to SIG_DFL after delivery (one-shot).
     if action.flags & SA_RESETHAND != 0 {
         let mut signals = t.proc_.signals.lock().unwrap();

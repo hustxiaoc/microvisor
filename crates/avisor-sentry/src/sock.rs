@@ -301,7 +301,7 @@ impl PendingSend {
     /// Any positive TCP partial write or complete UDP datagram wins over a
     /// simultaneously pending signal. If no bytes can be queued, a
     /// deliverable signal returns `EINTR` without consuming payload.
-    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         match kernel.send_snapshot(
             &self.task,
             self.fd,
@@ -313,12 +313,12 @@ impl PendingSend {
             SendSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             SendSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             SendSnapshot::Pending => None,
         }
@@ -344,7 +344,7 @@ impl PendingRecv {
     /// Data or EOF wins over a simultaneously pending signal, matching the
     /// other Stage 14 readiness continuations. A signal returns `EINTR`
     /// without consuming data when the receive queue is still empty.
-    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         match kernel.recv_snapshot(
             &self.task,
             self.fd,
@@ -355,12 +355,12 @@ impl PendingRecv {
             RecvSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             RecvSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             RecvSnapshot::Pending => None,
         }
@@ -415,22 +415,22 @@ impl PendingConnect {
     /// A completed handshake or peer error wins over a simultaneously
     /// pending signal. Signals beat the timeout and leave the handshake in
     /// progress, matching Linux's interruptible blocking-connect model.
-    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         match kernel.connect_snapshot(&self.task, self.fd, self.handle, false) {
             ConnectSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             ConnectSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             ConnectSnapshot::Pending if Instant::now() >= self.deadline => {
                 match kernel.connect_snapshot(&self.task, self.fd, self.handle, true) {
                     ConnectSnapshot::Complete(response) => Some(
-                        crate::signal::deliver_on_answer(&self.task, response),
+                        crate::signal::deliver_on_answer(&self.task, response).await,
                     ),
                     ConnectSnapshot::Pending => unreachable!("expired connect must complete"),
                 }
@@ -459,7 +459,7 @@ impl PendingAccept {
     /// A completed handshake wins over a simultaneously pending signal, like
     /// the other Stage 14 readiness continuations. `None` leaves the seccomp
     /// notification parked without retaining a syscall worker.
-    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         match kernel.accept_snapshot(
             &self.task,
             self.fd,
@@ -470,12 +470,12 @@ impl PendingAccept {
             AcceptSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             AcceptSnapshot::WouldBlock if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             AcceptSnapshot::WouldBlock => None,
         }
@@ -502,21 +502,21 @@ impl PendingSelect {
     /// Readiness wins over a simultaneously pending signal. Timeout
     /// completion writes empty fd sets, matching Linux's destructive fd-set
     /// output contract.
-    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         let mut fds = self.fds.clone();
         match kernel.poll_fds_snapshot(&self.task, &mut fds) {
-            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response)),
+            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
             Ok(ready) if ready > 0 => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
-            )),
+            ).await),
             Ok(_) if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)),
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
             ),
             Ok(_) if timeout_zero(&self.deadline) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
-            )),
+            ).await),
             Ok(_) => None,
         }
     }
@@ -691,7 +691,7 @@ impl Kernel {
     /// The destination name is resolved once in the Sentry namespace before
     /// the operation can enter the pending-syscall reactor. Explicit
     /// destinations are accepted only on unconnected sockets in this stage.
-    pub(crate) fn unix_datagram_sendto(
+    pub(crate) async fn unix_datagram_sendto(
         &self,
         task: Arc<Task>,
         fd: i32,
@@ -724,7 +724,7 @@ impl Kernel {
                 .is_some_and(|slot| slot.status & avisor_abi::poll::O_NONBLOCK != 0);
             (endpoint, nonblocking)
         };
-        let destination = match self.read_unix_address(&task, address, address_length) {
+        let destination = match self.read_unix_address(&task, address, address_length).await {
             Ok(destination) => destination,
             Err(error) => return Ok(Response::ReturnErrno(error)),
         };
@@ -824,7 +824,7 @@ impl Kernel {
     /// Pathname addresses are C strings resolved through Avisor's VFS and
     /// returned root-relative. Abstract addresses preserve the exact bytes
     /// after their leading NUL, including embedded and trailing NUL bytes.
-    fn read_unix_address(
+    async fn read_unix_address(
         &self,
         t: &Task,
         addr: u64,
@@ -851,12 +851,14 @@ impl Kernel {
             // Resolve relative pathname socket addresses from the virtual cwd
             // exactly as ordinary path syscalls do.
             let cwd = t.proc_.files.lock().unwrap().cwd().to_string();
-            let vfs = self.vfs.read().unwrap();
-            let resolved = vfs.resolve(self, t, &cwd, path, true)?;
+            // Clone the mount table so the non-`Send` read guard is dropped
+            // before the resolver's Gofer awaits (see resolve_path_ex).
+            let vfs = self.vfs.read().unwrap().clone();
+            let resolved = vfs.resolve(self, t, &cwd, path, true).await?;
             return Ok(UnixAddress::Path(vfs.full_path(&resolved)));
         }
-        let vfs = self.vfs.read().unwrap();
-        let resolved = vfs.resolve(self, t, "", path, true)?;
+        let vfs = self.vfs.read().unwrap().clone();
+        let resolved = vfs.resolve(self, t, "", path, true).await?;
         Ok(UnixAddress::Path(vfs.full_path(&resolved)))
     }
 
@@ -867,7 +869,7 @@ impl Kernel {
     /// node in its Sentry registry, but it must still consult the backing VFS
     /// for the same parent/target preconditions. This performs metadata-only
     /// Gofer requests; no host Unix socket is created.
-    fn validate_unix_bind_path(&self, path: &str) -> Result<(), i32> {
+    async fn validate_unix_bind_path(&self, path: &str) -> Result<(), i32> {
         if path.is_empty() {
             return Err(errno::EADDRINUSE);
         }
@@ -889,7 +891,7 @@ impl Kernel {
             return Err(errno::EROFS);
         }
 
-        match self.gofer.lock().unwrap().getattr_path(path, true) {
+        match self.gofer.lock().await.getattr_path(path, true).await {
             Ok(_) => return Err(errno::EADDRINUSE),
             Err(error) if errno_of(&error) != errno::ENOENT => {
                 return Err(errno_of(&error));
@@ -900,8 +902,9 @@ impl Kernel {
         let stat = self
             .gofer
             .lock()
-            .unwrap()
+            .await
             .getattr_path(parent, false)
+            .await
             .map_err(|error| errno_of(&error))?;
         let mode = stat
             .get(24..28)
@@ -984,7 +987,7 @@ impl Kernel {
     }
 
     /// `bind(sockfd, addr, len)` — `man 2 bind`.
-    pub(crate) fn sys_bind(&self, t: &Task, fd: u64, addr: u64, len: u64) -> Response {
+    pub(crate) async fn sys_bind(&self, t: &Task, fd: u64, addr: u64, len: u64) -> Response {
         let fd = fd as u32 as i32;
         let unix_socket = {
             let files = t.proc_.files.lock().unwrap();
@@ -999,12 +1002,12 @@ impl Kernel {
             }
         };
         if let Some(socket) = unix_socket {
-            let address = match self.read_unix_address(t, addr, len) {
+            let address = match self.read_unix_address(t, addr, len).await {
                 Ok(address) => address,
                 Err(error) => return Response::ReturnErrno(error),
             };
             if let UnixAddress::Path(path) = &address
-                && let Err(error) = self.validate_unix_bind_path(path)
+                && let Err(error) = self.validate_unix_bind_path(path).await
             {
                 return Response::ReturnErrno(error);
             }
@@ -1031,7 +1034,7 @@ impl Kernel {
             }
         };
         if let Some(endpoint) = unix_datagram {
-            let address = match self.read_unix_address(t, addr, len) {
+            let address = match self.read_unix_address(t, addr, len).await {
                 Ok(address) => address,
                 Err(error) => return Response::ReturnErrno(error),
             };
@@ -1039,7 +1042,7 @@ impl Kernel {
                 return Response::ReturnErrno(errno::EINVAL);
             }
             if let UnixAddress::Path(path) = &address
-                && let Err(error) = self.validate_unix_bind_path(path)
+                && let Err(error) = self.validate_unix_bind_path(path).await
             {
                 return Response::ReturnErrno(error);
             }
@@ -1157,7 +1160,7 @@ impl Kernel {
     }
 
     /// `connect(sockfd, addr, len)` — `man 2 connect`.
-    pub(crate) fn sys_connect(
+    pub(crate) async fn sys_connect(
         &self,
         t: std::sync::Arc<Task>,
         fd: u64,
@@ -1178,7 +1181,7 @@ impl Kernel {
             }
         };
         if let Some(client_socket) = unix_socket {
-            let address = match self.read_unix_address(&t, addr, len) {
+            let address = match self.read_unix_address(&t, addr, len).await {
                 Ok(address) => address,
                 Err(error) => return Ok(Response::ReturnErrno(error)),
             };
@@ -1247,7 +1250,7 @@ impl Kernel {
             }
         };
         if let Some(endpoint) = unix_datagram {
-            let address = match self.read_unix_address(&t, addr, len) {
+            let address = match self.read_unix_address(&t, addr, len).await {
                 Ok(address) => address,
                 Err(error) => return Ok(Response::ReturnErrno(error)),
             };
@@ -1670,7 +1673,7 @@ impl Kernel {
 
     /// `sendmsg(sockfd, msghdr, flags)` — `man 2 sendmsg`. Iovecs and the
     /// destination are supported; ancillary data is refused (`EOPNOTSUPP`).
-    pub(crate) fn sys_sendmsg(
+    pub(crate) async fn sys_sendmsg(
         &self,
         t: std::sync::Arc<Task>,
         fd: u64,
@@ -1756,7 +1759,7 @@ impl Kernel {
                 if endpoint.peer.lock().unwrap().is_some() {
                     return Ok(Response::ReturnErrno(errno::EISCONN));
                 }
-                let destination = match self.read_unix_address(&t, name, namelen) {
+                let destination = match self.read_unix_address(&t, name, namelen).await {
                     Ok(destination) => destination,
                     Err(error) => return Ok(Response::ReturnErrno(error)),
                 };
@@ -1818,7 +1821,7 @@ impl Kernel {
     /// returns the completed prefix, or `EAGAIN` when no entry was sent.
     /// Nonblocking sockets, including glibc's DNS resolver sockets, have the
     /// same observable behavior as Linux.
-    pub(crate) fn sys_sendmmsg(
+    pub(crate) async fn sys_sendmmsg(
         &self,
         t: std::sync::Arc<Task>,
         fd: u64,
@@ -1859,7 +1862,7 @@ impl Kernel {
                 };
             };
             let response =
-                self.sys_sendmsg(std::sync::Arc::clone(&t), fd, message, flags);
+                self.sys_sendmsg(std::sync::Arc::clone(&t), fd, message, flags).await;
             let sent = match response {
                 Ok(Response::ReturnValue(sent)) => sent,
                 Ok(Response::ReturnErrno(error)) => {

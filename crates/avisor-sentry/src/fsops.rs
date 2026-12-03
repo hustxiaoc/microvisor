@@ -55,11 +55,11 @@ const O_PATH: u32 = libc::O_PATH as u32;
 /// `fchmodat(2)`, and glibc's `chmod` (which emits 452 directly). `flags`
 /// other than `AT_SYMLINK_NOFOLLOW` are refused (`fchmodat2`'s whole point
 /// over `fchmodat`); `chmod` never applies the umask (unlike open/mkdir).
-pub fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64, flags: u32) -> Response {
+pub async fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64, flags: u32) -> Response {
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0) {
+    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -84,7 +84,7 @@ pub fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64, flag
         mode: mode as u32,
         ..Default::default()
     };
-    let rc = k.gofer.lock().unwrap().setattr_path(&resolved, &attrs);
+    let rc = k.gofer.lock().await.setattr_path(&resolved, &attrs).await;
     match rc {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -95,9 +95,9 @@ pub fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64, flag
 /// the kernel answers against the real fd (ENOTTY on pipes, real change on
 /// a tty-backed regular file is impossible, matching native behavior where
 /// fchmod on a terminal fails).
-pub fn sys_fchmod(k: &Kernel, t: &Task, fd: u64, mode: u64) -> Response {
+pub async fn sys_fchmod(k: &Kernel, t: &Task, fd: u64, mode: u64) -> Response {
     match fid_of_entry(k, t, fd) {
-        FdTarget::Fid(fid) => match k.gofer.lock().unwrap().setattr(fid, SETATTR_MODE, mode as u32, 0, 0, 0) {
+        FdTarget::Fid(fid) => match k.gofer.lock().await.setattr(fid, SETATTR_MODE, mode as u32, 0, 0, 0).await {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
@@ -116,7 +116,7 @@ pub fn sys_fchmod(k: &Kernel, t: &Task, fd: u64, mode: u64) -> Response {
 /// `fchownat(dirfd, path, uid, gid, flags)` — also backs `chown`/`lchown`
 /// (glibc routes both through 339). A `uid`/`gid` of -1 leaves the field
 /// unchanged, per `man 2 chown`.
-pub fn sys_fchownat(
+pub async fn sys_fchownat(
     k: &Kernel,
     t: &Task,
     dirfd: u64,
@@ -128,7 +128,7 @@ pub fn sys_fchownat(
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0) {
+    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -155,7 +155,7 @@ pub fn sys_fchownat(
     }
     if mask == 0 {
         // Both fields "unchanged": the call still validates the path.
-        return match access_check(k, &resolved, flags) {
+        return match access_check(k, &resolved, flags).await {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(e),
         };
@@ -167,7 +167,7 @@ pub fn sys_fchownat(
         gid,
         ..Default::default()
     };
-    let rc = k.gofer.lock().unwrap().setattr_path(&resolved, &attrs);
+    let rc = k.gofer.lock().await.setattr_path(&resolved, &attrs).await;
     match rc {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -175,12 +175,12 @@ pub fn sys_fchownat(
 }
 
 /// `fchown(fd, uid, gid)` — fid-based; stdio/pre-jump CONTINUE.
-pub fn sys_fchown(k: &Kernel, t: &Task, fd: u64, uid: u64, gid: u64) -> Response {
+pub async fn sys_fchown(k: &Kernel, t: &Task, fd: u64, uid: u64, gid: u64) -> Response {
     match fid_of_entry(k, t, fd) {
         FdTarget::Fid(fid) => {
             let mask = if uid as i32 != -1 { SETATTR_UID } else { 0 }
                 | if gid as i32 != -1 { SETATTR_GID } else { 0 };
-            match k.gofer.lock().unwrap().setattr(fid, mask, 0, uid as u32, gid as u32, 0) {
+            match k.gofer.lock().await.setattr(fid, mask, 0, uid as u32, gid as u32, 0).await {
                 Ok(()) => Response::ReturnValue(0),
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
             }
@@ -204,8 +204,8 @@ pub fn sys_fchown(k: &Kernel, t: &Task, fd: u64, uid: u64, gid: u64) -> Response
 /// `truncate(path, len)` — path-based size setattr. The Gofer opens the file
 /// writable (so the permission check matches `man 2 truncate`: the file must
 /// be writable) and applies `ftruncate`.
-pub fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response {
-    let resolved = match k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path) {
+pub async fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response {
+    let resolved = match k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -231,7 +231,7 @@ pub fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response {
         size: len,
         ..Default::default()
     };
-    let rc = k.gofer.lock().unwrap().setattr_path(&resolved, &attrs);
+    let rc = k.gofer.lock().await.setattr_path(&resolved, &attrs).await;
     match rc {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -241,7 +241,7 @@ pub fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response {
 /// `ftruncate(fd, len)` — fid-based; stdio/pre-jump CONTINUE (the kernel
 /// returns EINVAL on non-extendable fds, which is the honest native answer
 /// for e.g. pipes). A writable MemFile (memfd) resizes its content.
-pub fn sys_ftruncate(k: &Kernel, t: &Task, fd: u64, len: u64) -> Response {
+pub async fn sys_ftruncate(k: &Kernel, t: &Task, fd: u64, len: u64) -> Response {
     // memfd: resize the in-Sentry content (zero-fill on extension).
     let mem = {
         let files = t.proc_.files.lock().unwrap();
@@ -259,7 +259,7 @@ pub fn sys_ftruncate(k: &Kernel, t: &Task, fd: u64, len: u64) -> Response {
         return Response::ReturnValue(0);
     }
     match fid_of_entry(k, t, fd) {
-        FdTarget::Fid(fid) => match k.gofer.lock().unwrap().setattr(fid, SETATTR_SIZE, 0, 0, 0, len) {
+        FdTarget::Fid(fid) => match k.gofer.lock().await.setattr(fid, SETATTR_SIZE, 0, 0, 0, len).await {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
@@ -283,7 +283,7 @@ pub fn sys_ftruncate(k: &Kernel, t: &Task, fd: u64, len: u64) -> Response {
 /// `renameat2(olddirfd, old, newdirfd, new, flags)` — also backs `rename`
 /// and `renameat`. Both paths resolve virtually; the Gofer confines both
 /// parents and executes `renameat2(2)` with the guest's flags.
-pub fn sys_renameat2(
+pub async fn sys_renameat2(
     k: &Kernel,
     t: &Task,
     oldfd: u64,
@@ -297,11 +297,11 @@ pub fn sys_renameat2(
     }
     // Neither path's final component is followed: rename moves the name
     // itself (a symlink is renamed, not its target).
-    let old = match k.resolve_path_ex(t, oldfd, old, false) {
+    let old = match k.resolve_path_ex(t, oldfd, old, false).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
-    let new = match k.resolve_path_ex(t, newfd, new, false) {
+    let new = match k.resolve_path_ex(t, newfd, new, false).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -319,7 +319,7 @@ pub fn sys_renameat2(
             Err(e) => Response::ReturnErrno(e),
         };
     }
-    match k.gofer.lock().unwrap().rename(&old, &new, flags as u32) {
+    match k.gofer.lock().await.rename(&old, &new, flags as u32).await {
         Ok(()) => {
             k.dentry.invalidate(&old);
             k.dentry.invalidate(&new);
@@ -332,12 +332,12 @@ pub fn sys_renameat2(
 /// `symlinkat(target, dirfd, path)` — also backs `symlink`. The target is
 /// stored verbatim (read from the child, never resolved); only the link's
 /// own path goes through virtual resolution.
-pub fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: u64) -> Response {
+pub async fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: u64) -> Response {
     let target = match child_mem::read_cstr(t.mem_pid(), target, 4096) {
         Ok(s) => s,
         Err(e) => return Response::ReturnErrno(errno_of(&e)),
     };
-    let resolved = match k.resolve_path_ex(t, dirfd, path, false) {
+    let resolved = match k.resolve_path_ex(t, dirfd, path, false).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -351,7 +351,7 @@ pub fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: u64) -
             Err(e) => Response::ReturnErrno(e),
         };
     }
-    match k.gofer.lock().unwrap().symlink(&target, &resolved) {
+    match k.gofer.lock().await.symlink(&target, &resolved).await {
         Ok(()) => {
             k.dentry.invalidate(&resolved);
             Response::ReturnValue(0)
@@ -364,17 +364,17 @@ pub fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: u64) -
 /// Hard links stay inside the root (both parents are confined in the Gofer).
 /// `AT_SYMLINK_FOLLOW` is not honored (documented): the existing path's
 /// final symlink is never dereferenced, matching linkat's default.
-pub fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u64, flags: u64) -> Response {
+pub async fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u64, flags: u64) -> Response {
     if flags != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
     // linkat's default: the existing path's final symlink is not
     // dereferenced; the new name is not followed either.
-    let old = match k.resolve_path_ex(t, oldfd, old, false) {
+    let old = match k.resolve_path_ex(t, oldfd, old, false).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
-    let new = match k.resolve_path_ex(t, newfd, new, false) {
+    let new = match k.resolve_path_ex(t, newfd, new, false).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -391,7 +391,7 @@ pub fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u
             Err(e) => Response::ReturnErrno(e),
         };
     }
-    match k.gofer.lock().unwrap().link(&old, &new) {
+    match k.gofer.lock().await.link(&old, &new).await {
         Ok(()) => {
             k.dentry.invalidate(&new);
             Response::ReturnValue(0)
@@ -410,7 +410,7 @@ pub fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u
 /// Sentry-side tmpfs (the previous contents of the mount point are hidden,
 /// like Linux). Other filesystem types are `ENODEV` (gVisor virtualizes
 /// more; we document the subset).
-pub fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> Response {
+pub async fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> Response {
     let fstype = match child_mem::read_cstr(t.mem_pid(), fstype, 64) {
         Ok(s) => s,
         Err(e) => return Response::ReturnErrno(errno_of(&e)),
@@ -419,7 +419,7 @@ pub fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _
         trace!("mount fstype={fstype:?} -> ENODEV (only tmpfs is virtualized)");
         return Response::ReturnErrno(errno::ENODEV);
     }
-    let resolved = match k.resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true) {
+    let resolved = match k.resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -430,7 +430,7 @@ pub fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _
     } else if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
         matches!(fs.lookup(&rel), Ok(Some(n)) if matches!(n.kind, crate::tmpfs::TmpfsKind::Dir(_)))
     } else {
-        match k.gofer.lock().unwrap().getattr_path(&resolved, false) {
+        match k.gofer.lock().await.getattr_path(&resolved, false).await {
             Ok(stat) => {
                 stat.get(24..28)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
@@ -462,8 +462,8 @@ pub fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _
 
 /// `umount2(target, flags)` — Stage 8: detach a tmpfs mount. `EBUSY` while
 /// any fd references the instance (like Linux); built-in mounts are `EINVAL`.
-pub fn sys_umount2(k: &Kernel, t: &Task, target: u64, _flags: u64) -> Response {
-    let resolved = match k.resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true) {
+pub async fn sys_umount2(k: &Kernel, t: &Task, target: u64, _flags: u64) -> Response {
+    let resolved = match k.resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -508,25 +508,32 @@ pub fn sys_umount2(k: &Kernel, t: &Task, target: u64, _flags: u64) -> Response {
 }
 
 /// `fsync(fd)` / `fdatasync(fd)` — fid-based; stdio/pre-jump CONTINUE.
-pub fn sys_fsync(k: &Kernel, t: &Task, fd: u64, datasync: bool) -> Response {
+pub async fn sys_fsync(k: &Kernel, t: &Task, fd: u64, datasync: bool) -> Response {
     match fid_of_entry(k, t, fd) {
-        FdTarget::Fid(fid) => match k.gofer.lock().unwrap().fsync(fid, datasync) {
+        FdTarget::Fid(fid) => match k.gofer.lock().await.fsync(fid, datasync).await {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
         FdTarget::Real => Response::Continue,
         FdTarget::HostFd(host_fd) => {
-            // SAFETY: host_fd is our own /dev/tty handle (fsync on a
-            // terminal fails EINVAL natively, which passes through).
-            let ret = if datasync {
-                unsafe { libc::fdatasync(host_fd) }
-            } else {
-                unsafe { libc::fsync(host_fd) }
-            };
-            if ret != 0 {
-                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            // fsync on a host fd can block in the kernel's writeback path
+            // without bound: run it on the blocking pool so a slow flush
+            // never pins a tokio executor worker.
+            let ret = tokio::task::spawn_blocking(move || {
+                // SAFETY: host_fd is our own /dev/tty handle (fsync on a
+                // terminal fails EINVAL natively, which passes through).
+                if datasync {
+                    unsafe { libc::fdatasync(host_fd) }
+                } else {
+                    unsafe { libc::fsync(host_fd) }
+                }
+            })
+            .await;
+            match ret {
+                Ok(0) => Response::ReturnValue(0),
+                Ok(_) => Response::ReturnErrno(errno_of(&std::io::Error::last_os_error())),
+                Err(_) => Response::ReturnErrno(errno::EIO),
             }
-            Response::ReturnValue(0)
         }
         // Linux answers EINVAL for fsync on pipes/sockets.
         FdTarget::Err(e) => Response::ReturnErrno(e),
@@ -536,10 +543,16 @@ pub fn sys_fsync(k: &Kernel, t: &Task, fd: u64, datasync: bool) -> Response {
 /// `syncfs(fd)` — a whole-filesystem sync. Our "filesystem" is the Gofer's
 /// view of the host fs; an honest global flush is `sync(2)`, which the
 /// Sentry performs on the Gofer's behalf. Cheap and correct enough.
-pub fn sys_syncfs(k: &Kernel) -> Response {
-    // SAFETY: sync(2) touches no userspace memory and cannot fail.
-    unsafe { libc::sync() };
+pub async fn sys_syncfs(k: &Kernel) -> Response {
     let _ = k;
+    // sync(2) walks every superblock's writeback and can block for seconds
+    // under load — far too long to hold a tokio executor worker, so it runs
+    // on the blocking pool.
+    let _ = tokio::task::spawn_blocking(|| {
+        // SAFETY: sync(2) touches no userspace memory and cannot fail.
+        unsafe { libc::sync() };
+    })
+    .await;
     Response::ReturnValue(0)
 }
 
@@ -553,7 +566,7 @@ pub fn sys_syncfs(k: &Kernel) -> Response {
 /// and attributes stay unreported (mask bits clear), which several real
 /// filesystems do too. `AT_EMPTY_PATH` with an empty path stats the fd
 /// itself — for stdio that means CONTINUE, so the kernel fstats the real fd.
-pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: u64, out: u64) -> Response {
+pub async fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: u64, out: u64) -> Response {
     const STATX_SYNC_TYPE: u64 = 0x6000; // ASYNC | FORCE_SYNC | DONT_SYNC
     // AT_NO_AUTOMOUNT (0x800) is what glibc's lstat passes on modern
     // systems; automounts do not exist in the virtual VFS, so it is a
@@ -574,7 +587,7 @@ pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: 
         p.is_empty()
     };
     let stat: Vec<u8> = if empty_path && flags as u32 & AT_EMPTY_PATH != 0 {
-        match stat_fd(k, t, dirfd as u32 as i32) {
+        match stat_fd(k, t, dirfd as u32 as i32).await {
             Ok(s) => s,
             Err(FdErr::Real) => return Response::Continue,
             Err(FdErr::Errno(e)) => return Response::ReturnErrno(e),
@@ -583,7 +596,7 @@ pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: 
         return Response::ReturnErrno(errno::ENOENT);
     } else {
         let follow = flags as u32 & AT_SYMLINK_NOFOLLOW == 0;
-        let resolved = match k.resolve_path_ex(t, dirfd, path, follow) {
+        let resolved = match k.resolve_path_ex(t, dirfd, path, follow).await {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -635,8 +648,9 @@ pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: 
         match k
             .gofer
             .lock()
-            .unwrap()
+            .await
             .getattr_path(&resolved, flags as u32 & AT_SYMLINK_NOFOLLOW != 0)
+            .await
         {
             Ok(s) => s,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
@@ -702,49 +716,76 @@ enum FdErr {
 
 /// Stat one fd the way `fstat` does (reusing the handler's per-kind table),
 /// returning the raw 144-byte `struct stat`.
-fn stat_fd(k: &Kernel, t: &Task, fd: i32) -> Result<Vec<u8>, FdErr> {
-    let files = t.proc_.files.lock().unwrap();
-    match files.get(fd) {
-        Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => {
-            k.gofer.lock().unwrap().getattr_fid(file.fid).map_err(|e| FdErr::Errno(errno_of(&e)))
+async fn stat_fd(k: &Kernel, t: &Task, fd: i32) -> Result<Vec<u8>, FdErr> {
+    // Classify under a scoped guard so the Gofer await holds no table lock.
+    enum StatTarget {
+        Fid(u32),
+        Direct(Result<Vec<u8>, FdErr>),
+    }
+    let target = {
+        let files = t.proc_.files.lock().unwrap();
+        match files.get(fd) {
+            Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => {
+                StatTarget::Fid(file.fid)
+            }
+            Some(FdEntry::Stdio { .. }) | Some(FdEntry::RealFd { .. }) => {
+                StatTarget::Direct(Err(FdErr::Real))
+            }
+            // /dev/tty stats like the terminal it is (a character device).
+            Some(FdEntry::Tty { .. }) => {
+                StatTarget::Direct(Ok(crate::handlers::fake_stat(libc::S_IFCHR, 0)))
+            }
+            // Synthesized kinds: build the same fake stat fstat would produce.
+            Some(FdEntry::Socket(_))
+            | Some(FdEntry::UnixStream(_))
+            | Some(FdEntry::UnixDatagram(_))
+            | Some(FdEntry::UnixSocket(_)) => {
+                StatTarget::Direct(Ok(crate::handlers::fake_stat(libc::S_IFSOCK, 0)))
+            }
+            Some(FdEntry::PipeRead { .. }) | Some(FdEntry::PipeWrite { .. }) => {
+                StatTarget::Direct(Ok(crate::handlers::fake_stat(libc::S_IFIFO, 0)))
+            }
+            Some(FdEntry::MemFile(state)) => {
+                let size = state.lock().unwrap().content.len() as u64;
+                StatTarget::Direct(Ok(crate::handlers::fake_stat(libc::S_IFREG, size)))
+            }
+            Some(FdEntry::EventFd(_))
+            | Some(FdEntry::TimerFd(_))
+            | Some(FdEntry::SignalFd(_))
+            | Some(FdEntry::EpollFd(_)) => {
+                StatTarget::Direct(Ok(crate::handlers::fake_stat(libc::S_IFIFO, 0)))
+            }
+            // /dev/null and /dev/zero are character devices.
+            Some(FdEntry::NullDev { .. }) => {
+                StatTarget::Direct(Ok(crate::handlers::fake_stat(libc::S_IFCHR, 0)))
+            }
+            // Synthetic directories stat as directories.
+            Some(FdEntry::SynthDir { .. }) => {
+                StatTarget::Direct(Ok(crate::handlers::fake_stat(libc::S_IFDIR, 0)))
+            }
+            // tmpfs nodes stat from the inode.
+            Some(FdEntry::TmpfsFile { node, .. }) | Some(FdEntry::TmpfsDir { node, .. }) => {
+                StatTarget::Direct(Ok(crate::tmpfs::stat_of(node)))
+            }
+            None => StatTarget::Direct(Err(FdErr::Errno(errno::EBADF))),
         }
-        Some(FdEntry::Stdio { .. }) | Some(FdEntry::RealFd { .. }) => Err(FdErr::Real),
-        // /dev/tty stats like the terminal it is (a character device).
-        Some(FdEntry::Tty { .. }) => Ok(crate::handlers::fake_stat(libc::S_IFCHR, 0)),
-        // Synthesized kinds: build the same fake stat fstat would produce.
-        Some(FdEntry::Socket(_))
-        | Some(FdEntry::UnixStream(_))
-        | Some(FdEntry::UnixDatagram(_))
-        | Some(FdEntry::UnixSocket(_)) => {
-            Ok(crate::handlers::fake_stat(libc::S_IFSOCK, 0))
-        }
-        Some(FdEntry::PipeRead { .. }) | Some(FdEntry::PipeWrite { .. }) => {
-            Ok(crate::handlers::fake_stat(libc::S_IFIFO, 0))
-        }
-        Some(FdEntry::MemFile(state)) => {
-            let size = state.lock().unwrap().content.len() as u64;
-            Ok(crate::handlers::fake_stat(libc::S_IFREG, size))
-        }
-        Some(FdEntry::EventFd(_))
-        | Some(FdEntry::TimerFd(_))
-        | Some(FdEntry::SignalFd(_))
-        | Some(FdEntry::EpollFd(_)) => Ok(crate::handlers::fake_stat(libc::S_IFIFO, 0)),
-        // /dev/null and /dev/zero are character devices.
-        Some(FdEntry::NullDev { .. }) => Ok(crate::handlers::fake_stat(libc::S_IFCHR, 0)),
-        // Synthetic directories stat as directories.
-        Some(FdEntry::SynthDir { .. }) => Ok(crate::handlers::fake_stat(libc::S_IFDIR, 0)),
-        // tmpfs nodes stat from the inode.
-        Some(FdEntry::TmpfsFile { node, .. }) | Some(FdEntry::TmpfsDir { node, .. }) => {
-            Ok(crate::tmpfs::stat_of(node))
-        }
-        None => Err(FdErr::Errno(errno::EBADF)),
+    };
+    match target {
+        StatTarget::Direct(result) => result,
+        StatTarget::Fid(fid) => k
+            .gofer
+            .lock()
+            .await
+            .getattr_fid(fid)
+            .await
+            .map_err(|e| FdErr::Errno(errno_of(&e))),
     }
 }
 
 /// Both-fields-unchanged `fchownat` still validates the target exists and
 /// is reachable — an O_PATH open is exactly that check (confinement-safe).
-fn access_check(k: &Kernel, resolved: &str, flags: u32) -> Result<(), i32> {
-    let mut gofer = k.gofer.lock().unwrap();
+async fn access_check(k: &Kernel, resolved: &str, flags: u32) -> Result<(), i32> {
+    let mut gofer = k.gofer.lock().await;
     let nofollow = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         libc::O_NOFOLLOW as u32
     } else {
@@ -752,8 +793,9 @@ fn access_check(k: &Kernel, resolved: &str, flags: u32) -> Result<(), i32> {
     };
     let (fid, _qid) = gofer
         .lopen(resolved, O_PATH | nofollow, 0)
+        .await
         .map_err(|e| errno_of(&e))?;
-    let _ = gofer.clunk(fid);
+    let _ = gofer.clunk(fid).await;
     Ok(())
 }
 

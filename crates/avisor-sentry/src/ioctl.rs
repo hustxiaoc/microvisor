@@ -96,11 +96,19 @@ const TERMINAL_PID_REQUESTS: [u64; 3] = [TIOCGPGRP, TIOCSPGRP, TIOCGSID];
 /// output buffer), `ENOTTY` (request the fd kind does not take), `EINVAL`
 /// (malformed argument); terminal requests on stdio CONTINUE and so take
 /// their errors from the real kernel.
-pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Response {
+pub async fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Response {
     let fd = fd as u32 as i32;
-    let files = t.proc_.files.lock().unwrap();
-    let Some(slot) = files.slot(fd) else {
-        return Response::ReturnErrno(errno::EBADF);
+    // The fd-table guard is scoped to this snapshot: std guards are not
+    // `Send`, and the regular-file FIONREAD path below must `.await` on the
+    // Gofer. Acting on a cloned slot is what the pre-tokio arms already did
+    // (they dropped the guard before every side effect); arms that mutate
+    // the table re-lock it themselves.
+    let slot = {
+        let files = t.proc_.files.lock().unwrap();
+        let Some(slot) = files.slot(fd) else {
+            return Response::ReturnErrno(errno::EBADF);
+        };
+        slot.clone()
     };
     if matches!(
         slot.entry,
@@ -111,7 +119,6 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
                 Ok(value) => value != 0,
                 Err(error) => return Response::ReturnErrno(error),
             };
-            drop(files);
             let mut files = t.proc_.files.lock().unwrap();
             let Some(slot) = files.slot_mut(fd) else {
                 return Response::ReturnErrno(errno::EBADF);
@@ -147,13 +154,34 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         }
         return Response::ReturnErrno(errno::ENOTTY);
     }
+    // Regular files: FIONREAD reports size − position, like the kernel's
+    // generic path; no other request exists for files. Hoisted out of the
+    // match below so the Gofer await happens with no table guard held.
+    if let FdEntry::File { file, .. } = &slot.entry {
+        if request != FIONREAD {
+            return Response::ReturnErrno(errno::ENOTTY);
+        }
+        let file = std::sync::Arc::clone(file);
+        let stat = match k.gofer.lock().await.getattr_fid(file.fid).await {
+            Ok(s) => s,
+            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        };
+        // x86_64 struct stat: st_size (i64) at byte offset 48.
+        let size = stat
+            .get(48..56)
+            .and_then(|b| b.try_into().ok())
+            .map(i64::from_le_bytes)
+            .unwrap_or(0);
+        let pos = *file.offset.lock().unwrap() as i64;
+        let pending = (size - pos).max(0) as i32;
+        return write_i32(t, arg, pending);
+    }
     match &slot.entry {
         // Pre-jump real fds are identically numbered by definition: the
         // vetted terminal set and generic nonblocking toggle execute for
         // real on the identity descriptor.
         FdEntry::RealFd { .. } => {
             if TERMINAL_PID_REQUESTS.contains(&request) {
-                drop(files);
                 return tty_ioctl_via_host(k, t, fd, request, arg);
             }
             if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
@@ -172,7 +200,6 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
             let host_fd = *host_fd;
             if host_fd == fd {
                 if TERMINAL_PID_REQUESTS.contains(&request) {
-                    drop(files);
                     return tty_ioctl_via_host(k, t, host_fd, request, arg);
                 }
                 if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
@@ -181,7 +208,6 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
                 }
                 return Response::ReturnErrno(errno::ENOTTY);
             }
-            drop(files);
             tty_ioctl_via_host(k, t, host_fd, request, arg)
         }
         // /dev/tty: the virtual fd number is not the host fd, so CONTINUE
@@ -189,29 +215,11 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
         // terminal ioctl on the host /dev/tty and copies the result.
         FdEntry::Tty { host_fd } => {
             let host_fd = *host_fd;
-            drop(files);
             tty_ioctl_via_host(k, t, host_fd, request, arg)
         }
-        // Regular files: FIONREAD reports size − position, like the kernel's
-        // generic path; no other request exists for files.
-        FdEntry::File { file, .. } => {
-            if request != FIONREAD {
-                return Response::ReturnErrno(errno::ENOTTY);
-            }
-            let stat = match k.gofer.lock().unwrap().getattr_fid(file.fid) {
-                Ok(s) => s,
-                Err(e) => return Response::ReturnErrno(errno_of(&e)),
-            };
-            // x86_64 struct stat: st_size (i64) at byte offset 48.
-            let size = stat
-                .get(48..56)
-                .and_then(|b| b.try_into().ok())
-                .map(i64::from_le_bytes)
-                .unwrap_or(0);
-            let pos = *file.offset.lock().unwrap() as i64;
-            let pending = (size - pos).max(0) as i32;
-            write_i32(t, arg, pending)
-        }
+        // Regular files were handled before this match (the Gofer await
+        // cannot hold the table guard).
+        FdEntry::File { .. } => unreachable!("regular-file FIONREAD handled above"),
         // A pipe's buffered byte count and nonblocking state are visible
         // through either end, matching Linux's generic pipe ioctls.
         FdEntry::PipeRead { inner } | FdEntry::PipeWrite { inner } => {
@@ -226,7 +234,6 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
                 Ok(value) => value != 0,
                 Err(error) => return Response::ReturnErrno(error),
             };
-            drop(files);
             let mut files = t.proc_.files.lock().unwrap();
             let slot = files.slot_mut(fd).expect("pipe slot present");
             const O_NONBLOCK: u32 = 0o4000;

@@ -620,8 +620,10 @@ The next compatibility work is ordered by application value and dependency:
 3. **Exact epoll semantics.** Strengthen edge, one-shot, descriptor reuse,
    close races, and high-cardinality behavior.
 4. **Event-driven reactor wakeups.** Replace bounded two-millisecond scans
-   with explicit descriptor-state wake commands while retaining one blocking
-   OS reactor thread and no async runtime.
+   with explicit descriptor-state wake commands. (The original "retain one
+   blocking OS reactor thread and no async runtime" premise is superseded by
+   Stage 21: the reactor is now a task on the tokio runtime; descriptor-state
+   wakeups remain future work.)
 5. **Coherent file-backed shared mappings.** Unify `read`/`write`, `mmap`,
    `msync`, fork, and multiple mappings without `userfaultfd`.
 6. **Process and thread correctness.** Add multithreaded `execve` de-threading,
@@ -922,6 +924,61 @@ the original `avisor run` behavior and test suite remain unchanged.
 - `man 7 unix`, `man 2 recvmsg`, `man 3 openpty`, `man 4 pts`
 - runc `libcontainer/container_linux.go`
 - gVisor `runsc/container` and `pkg/sentry/kernel`
+
+---
+
+## Stage 21 — Async Sentry Runtime (tokio)
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-21-async-sentry-runtime.md`](stages/stage-21-async-sentry-runtime.md);
+> design record:
+> [`docs/design/stage-21-async-runtime.md`](design/stage-21-async-runtime.md).
+> Supersedes the "no async runtime" architecture constraint by explicit user
+> decision. The commit link is added after this stage is committed.
+
+Replace the blocking worker pool, the pending-syscall reactor thread, and
+the netstack pump thread with one tokio multi-thread runtime that services
+every guest syscall as an async task. The Gofer stays synchronous and
+single-threaded; the main thread keeps process reaping and drives shutdown.
+
+**Concepts to learn**
+- How gVisor's Go runtime maps sentry work onto goroutines (M:N scheduling)
+  and what the equivalent shape looks like in Rust.
+- Readiness-driven I/O on a seccomp notification fd (`AsyncFd`) when the
+  dequeue ioctl cannot be made reliably non-blocking.
+- Structured concurrency for syscall dispatch: one spawned task per trapped
+  syscall, bounded naturally because a guest thread blocks until answered.
+- Cancellation safety: exactly-once seccomp responses across task switches.
+- Async boundaries: awaiting a synchronous Gofer without blocking executor
+  threads, and queuing `OpenFile` clunks out of `Drop`.
+
+**Tasks**
+- [x] tokio runtime built explicitly after the supervisor's forks (no
+      `#[tokio::main]`), worker threads sized to the CPU count.
+- [x] Async 9P client (tokio `UnixStream`) plus a clunk queue so
+      `OpenFile::drop` never blocks.
+- [x] Async dispatch tree: gofer calls awaited, staging-gate wait moved to
+      the blocking pool, legacy blocking read/write loops use
+      `tokio::time::sleep`, unbounded host I/O moves to `spawn_blocking`.
+- [x] One `AsyncFd` accept task replaces the worker pool and its dequeue
+      mutex; one spawned task per notification.
+- [x] Reactor and netstack pump become runtime tasks.
+- [x] Shutdown drains in-flight tasks within the existing grace bounds,
+      then closes the Gofer.
+- [x] Full test suite green; strace comparison unchanged.
+
+**Milestone:** ✅ **PASSED** (2026-12-04) — the entire Stage 20 test suite
+(63 syscall tests + 1 trace test) passes unmodified with no worker threads:
+every guest syscall is serviced by a tokio task, the Gofer remains a
+synchronous single-threaded process, and `avisor run` / managed lifecycle
+behavior is unchanged (native-vs-avisor spot check and a managed
+`create`/`exec`/`delete` cycle verified).
+
+**Study material**
+- Tokio docs: `io::unix::AsyncFd`, `task::JoinSet`,
+  `sync::{Mutex, Semaphore, Notify}`, `task::spawn_blocking`
+- gVisor: `pkg/sentry/kernel` (goroutine task model), `pkg/waiter`
+- `man 2 seccomp` (`SECCOMP_IOCTL_NOTIF_RECV` blocking semantics)
 
 ---
 

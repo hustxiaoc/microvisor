@@ -37,7 +37,7 @@ const SYS_PIDFD_GETFD: libc::c_long = 438;
 ///
 /// The call decodes a launch request from the caller, replaces its inherited
 /// process state, and enters the same staged image path as `execve(2)`.
-pub fn dispatch(kernel: &Kernel, task: &Task, number: i32, request: u64, length: u64) -> Response {
+pub async fn dispatch(kernel: &Kernel, task: &Task, number: i32, request: u64, length: u64) -> Response {
     if !task.internal.load(Ordering::Acquire) {
         return Response::ReturnErrno(errno::ENOSYS);
     }
@@ -71,7 +71,7 @@ pub fn dispatch(kernel: &Kernel, task: &Task, number: i32, request: u64, length:
             return Response::ReturnErrno(errno_of(&error));
         }
     };
-    match crate::exec::stage_external_exec(kernel, task, &program, argv, envp, files, creds) {
+    match crate::exec::stage_external_exec(kernel, task, &program, argv, envp, files, creds).await {
         Ok(()) => {
             *task.proc_.controlling_tty.lock().unwrap() =
                 controlling_tty.map(|host_fd| {

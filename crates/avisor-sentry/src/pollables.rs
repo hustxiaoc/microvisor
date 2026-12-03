@@ -10,7 +10,10 @@
 //! in Stage 3. Stage 14 moves poll-family waits, pipe I/O, direct
 //! eventfd/timerfd/signalfd scalar and vectored reads, and scalar eventfd
 //! writes into the shared reactor. There are no condition variables or
-//! background threads per descriptor.
+//! background threads per descriptor. Stage 21 turns the remaining legacy
+//! sleep-retry loops (`read_fd`/`write_fd`) into `tokio::time::sleep` awaits
+//! and the readiness snapshots into async reactor polls; the snapshot logic
+//! itself is unchanged.
 
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -175,7 +178,7 @@ impl PendingPipeRead {
     ///
     /// Buffered data and EOF win over a simultaneously pending signal.
     /// `EINTR` is returned only while the queue is empty and writers remain.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match pipe_read_snapshot(
             &self.task,
             self.fd,
@@ -185,12 +188,12 @@ impl PendingPipeRead {
             PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -219,26 +222,32 @@ impl PendingPipeWrite {
     ///
     /// Once a large write has committed bytes, signal interruption or reader
     /// closure returns that partial count rather than discarding progress.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
-        let mut written = self.written.lock().unwrap();
-        match pipe_write_snapshot(
-            &self.task,
-            self.fd,
-            &self.endpoint,
-            &self.data,
-            &mut written,
-        ) {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        // The progress guard is scoped so it dies before the delivery
+        // `.await` (std guards are !Send).
+        let (snapshot, written) = {
+            let mut written = self.written.lock().unwrap();
+            let snapshot = pipe_write_snapshot(
+                &self.task,
+                self.fd,
+                &self.endpoint,
+                &self.data,
+                &mut written,
+            );
+            (snapshot, *written)
+        };
+        match snapshot {
             PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => {
-                let response = if *written > 0 {
-                    Response::ReturnValue(*written as i64)
+                let response = if written > 0 {
+                    Response::ReturnValue(written as i64)
                 } else {
                     Response::ReturnErrno(errno::EINTR)
                 };
-                Some(crate::signal::deliver_on_answer(&self.task, response))
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
             }
             PipeSnapshot::Pending => None,
         }
@@ -276,17 +285,17 @@ impl PendingPollableRead {
     ///
     /// Descriptor readiness wins over signal interruption. A blocked signal
     /// selected by signalfd is readiness, not a deliverable interruption.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match pollable_read_snapshot(&self.task, self.fd, &self.state, &self.output) {
             PollableSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PollableSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             PollableSnapshot::Pending => None,
         }
@@ -324,7 +333,7 @@ impl PendingUnixStreamRead {
     ///
     /// Buffered bytes and peer EOF win over a simultaneously deliverable
     /// signal. Empty live streams remain pending.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match unix_stream_read_snapshot(
             &self.task,
             self.fd,
@@ -335,12 +344,12 @@ impl PendingUnixStreamRead {
             PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -381,7 +390,7 @@ impl PendingUnixDatagramRead {
     }
 
     /// Attempt one packet receive without occupying a syscall worker.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match unix_datagram_read_snapshot(
             &self.task,
             self.fd,
@@ -393,12 +402,12 @@ impl PendingUnixDatagramRead {
             PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -425,7 +434,7 @@ impl PendingUnixDatagramWrite {
     }
 
     /// Attempt one atomic packet enqueue without occupying a worker.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match unix_datagram_write_snapshot(
             &self.task,
             self.fd,
@@ -437,12 +446,12 @@ impl PendingUnixDatagramWrite {
             PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -456,7 +465,7 @@ impl PendingUnixStreamWrite {
     }
 
     /// Attempt one stream write without sleeping.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match unix_stream_write_snapshot(
             &self.task,
             self.fd,
@@ -467,12 +476,12 @@ impl PendingUnixStreamWrite {
             PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -486,17 +495,17 @@ impl PendingEventFdWrite {
     }
 
     /// Attempt one eventfd counter addition without sleeping.
-    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match eventfd_write_snapshot(&self.task, self.fd, &self.state, self.add) {
             PollableSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
                 &self.task,
                 response,
-            )),
+            ).await),
             PollableSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
                 crate::signal::deliver_on_answer(
                     &self.task,
                     Response::ReturnErrno(errno::EINTR),
-                ),
+                ).await,
             ),
             PollableSnapshot::Pending => None,
         }
@@ -541,20 +550,20 @@ impl PendingPoll {
     ///
     /// `None` leaves the seccomp notification parked. A returned response is
     /// signal-wrapped and ready for the reactor to send exactly once.
-    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         let mut fds = self.fds.clone();
         match kernel.poll_fds_snapshot(&self.task, &mut fds) {
-            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response)),
+            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
             Ok(ready) if ready > 0 => {
                 let bytes = avisor_abi::socket::serialize_pollfds(&fds);
                 let response = match child_mem::write(self.task.mem_pid(), self.fds_ptr, &bytes) {
                     Ok(()) => Response::ReturnValue(ready as i64),
                     Err(error) => Response::ReturnErrno(errno_of(&error)),
                 };
-                Some(crate::signal::deliver_on_answer(&self.task, response))
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
             }
             Ok(_) if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)),
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
             ),
             Ok(_) if deadline_expired(self.deadline) => {
                 let bytes = avisor_abi::socket::serialize_pollfds(&fds);
@@ -562,7 +571,7 @@ impl PendingPoll {
                     Ok(()) => Response::ReturnValue(0),
                     Err(error) => Response::ReturnErrno(errno_of(&error)),
                 };
-                Some(crate::signal::deliver_on_answer(&self.task, response))
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
             }
             Ok(_) => None,
         }
@@ -596,7 +605,7 @@ impl PendingEpollWait {
     ///
     /// Readiness wins over a concurrently pending signal, as it does in the
     /// poll-family path. `None` keeps the notification parked.
-    pub fn poll(&self, kernel: &Kernel) -> Option<Response> {
+    pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         match epoll_snapshot(
             kernel,
             &self.task,
@@ -604,13 +613,13 @@ impl PendingEpollWait {
             self.events_ptr,
             self.maxevents,
         ) {
-            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response)),
-            Ok(Some(response)) => Some(crate::signal::deliver_on_answer(&self.task, response)),
+            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
+            Ok(Some(response)) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
             Ok(None) if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)),
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
             ),
             Ok(None) if deadline_expired(self.deadline) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnValue(0)),
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnValue(0)).await,
             ),
             Ok(None) => None,
         }
@@ -848,90 +857,140 @@ pub(crate) fn signalfd_mask_ready(t: &Task, mask: SigSet) -> bool {
 
 /// `read` on a PipeRead/EventFd/TimerFd/SignalFd/MemFile fd (the caller has
 /// already matched the kind and dropped the files lock).
-pub fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response {
-    let files = t.proc_.files.lock().unwrap();
-    match files.get(fd) {
-        Some(FdEntry::PipeRead { inner }) => {
-            let inner = Arc::clone(inner);
-            let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
-            drop(files);
-            loop {
-                let mut p = inner.queue.lock().unwrap();
-                if !p.buf.is_empty() {
-                    let n = (count as usize).min(p.buf.len());
-                    let chunk: Vec<u8> = p.buf.drain(..n).collect();
-                    drop(p);
-                    return match child_mem::write(t.mem_pid(), buf, &chunk) {
-                        Ok(()) => Response::ReturnValue(n as i64),
-                        Err(e) => Response::ReturnErrno(errno_of(&e)),
-                    };
-                }
-                if !p.write_open {
-                    return Response::ReturnValue(0); // EOF: all writers closed
-                }
-                drop(p);
-                if nonblock {
-                    return Response::ReturnErrno(errno::EAGAIN);
-                }
-                std::thread::sleep(BLOCK_TICK);
-            }
+///
+/// Async since Stage 21: the legacy blocking loops below park on
+/// `tokio::time::sleep` instead of `std::thread::sleep`, so a blocked guest
+/// read yields its executor worker (the Stage 14 reactor paths already
+/// avoid occupying one at all).
+pub async fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response {
+    // What to read, decided under one scoped fd-table guard: std guards are
+    // not `Send`, so the guard must die before any of the sleep `.await`s
+    // below (a branch-local `drop` does not convince the generator analysis
+    // when later arms use the same binding).
+    enum ReadTarget {
+        PipeRead(Arc<crate::fs::PipeEnd>, bool),
+        EventFd(Arc<Mutex<EventFdState>>, bool),
+        TimerFd(Arc<Mutex<TimerFdState>>, bool),
+        SignalFd(Arc<Mutex<SignalFdState>>, bool),
+        MemFile(Arc<Mutex<MemFileState>>),
+        NullDev(bool),
+        BadFd,
+    }
+    let target = {
+        let files = t.proc_.files.lock().unwrap();
+        let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
+        match files.get(fd) {
+            Some(FdEntry::PipeRead { inner }) => ReadTarget::PipeRead(Arc::clone(inner), nonblock),
+            Some(FdEntry::EventFd(state)) => ReadTarget::EventFd(Arc::clone(state), nonblock),
+            Some(FdEntry::TimerFd(state)) => ReadTarget::TimerFd(Arc::clone(state), nonblock),
+            Some(FdEntry::SignalFd(state)) => ReadTarget::SignalFd(Arc::clone(state), nonblock),
+            Some(FdEntry::MemFile(state)) => ReadTarget::MemFile(Arc::clone(state)),
+            Some(FdEntry::NullDev { zero }) => ReadTarget::NullDev(*zero),
+            _ => ReadTarget::BadFd,
         }
-        Some(FdEntry::EventFd(state)) => {
-            let state = Arc::clone(state);
-            let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
-            drop(files);
+    };
+    match target {
+        ReadTarget::PipeRead(inner, nonblock) => {
             loop {
-                let mut e = state.lock().unwrap();
-                if e.counter > 0 {
-                    let value: u64 = if e.semaphore {
-                        e.counter -= 1;
-                        1
+                // One locked attempt per iteration; the guard is scoped so
+                // it dies before the sleep `.await` (std guards are !Send).
+                enum Attempt {
+                    Data(Vec<u8>),
+                    Eof,
+                    Blocked,
+                }
+                let attempt = {
+                    let mut p = inner.queue.lock().unwrap();
+                    if !p.buf.is_empty() {
+                        let n = (count as usize).min(p.buf.len());
+                        Attempt::Data(p.buf.drain(..n).collect())
+                    } else if !p.write_open {
+                        Attempt::Eof
                     } else {
-                        std::mem::take(&mut e.counter)
-                    };
-                    drop(e);
-                    return match child_mem::write(t.mem_pid(), buf, &value.to_le_bytes()) {
-                        Ok(()) => Response::ReturnValue(8),
-                        Err(err) => Response::ReturnErrno(errno_of(&err)),
-                    };
+                        Attempt::Blocked
+                    }
+                };
+                match attempt {
+                    Attempt::Data(chunk) => {
+                        return match child_mem::write(t.mem_pid(), buf, &chunk) {
+                            Ok(()) => Response::ReturnValue(chunk.len() as i64),
+                            Err(e) => Response::ReturnErrno(errno_of(&e)),
+                        };
+                    }
+                    Attempt::Eof => return Response::ReturnValue(0), // all writers closed
+                    Attempt::Blocked => {
+                        if nonblock {
+                            return Response::ReturnErrno(errno::EAGAIN);
+                        }
+                        tokio::time::sleep(BLOCK_TICK).await;
+                    }
                 }
-                drop(e);
-                if nonblock {
-                    return Response::ReturnErrno(errno::EAGAIN);
-                }
-                std::thread::sleep(BLOCK_TICK);
             }
         }
-        Some(FdEntry::TimerFd(state)) => {
-            let state = Arc::clone(state);
-            let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
-            drop(files);
+        ReadTarget::EventFd(state, nonblock) => {
             loop {
-                let mut timer = state.lock().unwrap();
-                timer.fire_due();
-                if timer.expirations > 0 {
-                    let n = timer.expirations;
-                    timer.expirations = 0;
-                    drop(timer);
-                    return match child_mem::write(t.mem_pid(), buf, &n.to_le_bytes()) {
-                        Ok(()) => Response::ReturnValue(8),
-                        Err(err) => Response::ReturnErrno(errno_of(&err)),
-                    };
+                let value = {
+                    let mut e = state.lock().unwrap();
+                    if e.counter > 0 {
+                        Some(if e.semaphore {
+                            e.counter -= 1;
+                            1
+                        } else {
+                            std::mem::take(&mut e.counter)
+                        })
+                    } else {
+                        None
+                    }
+                };
+                match value {
+                    Some(value) => {
+                        return match child_mem::write(t.mem_pid(), buf, &value.to_le_bytes()) {
+                            Ok(()) => Response::ReturnValue(8),
+                            Err(err) => Response::ReturnErrno(errno_of(&err)),
+                        };
+                    }
+                    None => {
+                        if nonblock {
+                            return Response::ReturnErrno(errno::EAGAIN);
+                        }
+                        tokio::time::sleep(BLOCK_TICK).await;
+                    }
                 }
-                drop(timer);
-                if nonblock {
-                    return Response::ReturnErrno(errno::EAGAIN);
-                }
-                std::thread::sleep(BLOCK_TICK);
             }
         }
-        Some(FdEntry::SignalFd(state)) => {
+        ReadTarget::TimerFd(state, nonblock) => {
+            loop {
+                let expirations = {
+                    let mut timer = state.lock().unwrap();
+                    timer.fire_due();
+                    if timer.expirations > 0 {
+                        let n = timer.expirations;
+                        timer.expirations = 0;
+                        Some(n)
+                    } else {
+                        None
+                    }
+                };
+                match expirations {
+                    Some(n) => {
+                        return match child_mem::write(t.mem_pid(), buf, &n.to_le_bytes()) {
+                            Ok(()) => Response::ReturnValue(8),
+                            Err(err) => Response::ReturnErrno(errno_of(&err)),
+                        };
+                    }
+                    None => {
+                        if nonblock {
+                            return Response::ReturnErrno(errno::EAGAIN);
+                        }
+                        tokio::time::sleep(BLOCK_TICK).await;
+                    }
+                }
+            }
+        }
+        ReadTarget::SignalFd(state, nonblock) => {
             if count < 128 {
                 return Response::ReturnErrno(errno::EINVAL);
             }
-            let state = Arc::clone(state);
-            let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
-            drop(files);
             loop {
                 let mask = state.lock().unwrap().mask;
                 let info = {
@@ -963,12 +1022,10 @@ pub fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response
                 if nonblock {
                     return Response::ReturnErrno(errno::EAGAIN);
                 }
-                std::thread::sleep(BLOCK_TICK);
+                tokio::time::sleep(BLOCK_TICK).await;
             }
         }
-        Some(FdEntry::MemFile(state)) => {
-            let state = Arc::clone(state);
-            drop(files);
+        ReadTarget::MemFile(state) => {
             let mut st = state.lock().unwrap();
             if st.offset >= st.content.len() as u64 {
                 return Response::ReturnValue(0); // EOF
@@ -982,9 +1039,7 @@ pub fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
             }
         }
-        Some(FdEntry::NullDev { zero }) => {
-            let zero = *zero;
-            drop(files);
+        ReadTarget::NullDev(zero) => {
             if !zero {
                 return Response::ReturnValue(0); // /dev/null: instant EOF
             }
@@ -995,7 +1050,7 @@ pub fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Response
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
             }
         }
-        _ => Response::ReturnErrno(errno::EBADF),
+        ReadTarget::BadFd => Response::ReturnErrno(errno::EBADF),
     }
 }
 
@@ -2388,44 +2443,79 @@ fn raise_sigpipe_if_default(t: &Task) {
 }
 
 /// `write` on a PipeWrite/EventFd fd.
-pub fn write_fd(_k: &Kernel, t: &Task, fd: i32, data: &[u8]) -> Response {
-    let files = t.proc_.files.lock().unwrap();
-    match files.get(fd) {
-        Some(FdEntry::PipeWrite { inner }) => {
-            let inner = Arc::clone(inner);
-            let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
-            drop(files);
+///
+/// Async for the same reason as [`read_fd`]: the full-pipe/full-counter
+/// retry loops sleep on the runtime's timer, not on the OS thread.
+pub async fn write_fd(_k: &Kernel, t: &Task, fd: i32, data: &[u8]) -> Response {
+    // Same scoped-classification discipline as read_fd: the fd-table guard
+    // dies before any sleep `.await`.
+    enum WriteTarget {
+        PipeWrite(Arc<crate::fs::PipeEnd>, bool),
+        EventFd(Arc<Mutex<EventFdState>>, bool),
+        MemFile(Arc<Mutex<MemFileState>>),
+        NullDev,
+        BadFd,
+    }
+    let target = {
+        let files = t.proc_.files.lock().unwrap();
+        let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
+        match files.get(fd) {
+            Some(FdEntry::PipeWrite { inner }) => {
+                WriteTarget::PipeWrite(Arc::clone(inner), nonblock)
+            }
+            Some(FdEntry::EventFd(state)) => WriteTarget::EventFd(Arc::clone(state), nonblock),
+            Some(FdEntry::MemFile(state)) => WriteTarget::MemFile(Arc::clone(state)),
+            Some(FdEntry::NullDev { .. }) => WriteTarget::NullDev,
+            _ => WriteTarget::BadFd,
+        }
+    };
+    match target {
+        WriteTarget::PipeWrite(inner, nonblock) => {
             let mut written = 0usize;
             while written < data.len() {
-                let mut p = inner.queue.lock().unwrap();
-                if !p.read_open {
-                    drop(p);
-                    raise_sigpipe_if_default(t);
-                    return Response::ReturnErrno(errno::EPIPE);
+                enum Attempt {
+                    Wrote(usize),
+                    Closed,
+                    Full,
                 }
-                let space = PIPE_CAPACITY - p.buf.len();
-                if space > 0 {
-                    let n = space.min(data.len() - written);
-                    p.buf.extend(&data[written..written + n]);
-                    written += n;
-                    continue;
-                }
-                drop(p);
-                if nonblock {
-                    return if written > 0 {
-                        Response::ReturnValue(written as i64)
+                let attempt = {
+                    let mut p = inner.queue.lock().unwrap();
+                    if !p.read_open {
+                        Attempt::Closed
                     } else {
-                        Response::ReturnErrno(errno::EAGAIN)
-                    };
+                        let space = PIPE_CAPACITY - p.buf.len();
+                        if space > 0 {
+                            let n = space.min(data.len() - written);
+                            p.buf.extend(&data[written..written + n]);
+                            Attempt::Wrote(n)
+                        } else {
+                            Attempt::Full
+                        }
+                    }
+                };
+                match attempt {
+                    Attempt::Wrote(n) => {
+                        written += n;
+                    }
+                    Attempt::Closed => {
+                        raise_sigpipe_if_default(t);
+                        return Response::ReturnErrno(errno::EPIPE);
+                    }
+                    Attempt::Full => {
+                        if nonblock {
+                            return if written > 0 {
+                                Response::ReturnValue(written as i64)
+                            } else {
+                                Response::ReturnErrno(errno::EAGAIN)
+                            };
+                        }
+                        tokio::time::sleep(BLOCK_TICK).await;
+                    }
                 }
-                std::thread::sleep(BLOCK_TICK);
             }
             Response::ReturnValue(written as i64)
         }
-        Some(FdEntry::EventFd(state)) => {
-            let state = Arc::clone(state);
-            let nonblock = files.slot(fd).is_some_and(|s| s.status & O_NONBLOCK != 0);
-            drop(files);
+        WriteTarget::EventFd(state, nonblock) => {
             if data.len() < 8 {
                 return Response::ReturnErrno(errno::EINVAL);
             }
@@ -2434,27 +2524,31 @@ pub fn write_fd(_k: &Kernel, t: &Task, fd: i32, data: &[u8]) -> Response {
                 return Response::ReturnErrno(errno::EINVAL); // overflow by definition
             }
             loop {
-                let mut e = state.lock().unwrap();
-                if e.counter + add <= e.max {
-                    e.counter += add;
+                let added = {
+                    let mut e = state.lock().unwrap();
+                    if e.counter + add <= e.max {
+                        e.counter += add;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if added {
                     return Response::ReturnValue(8);
                 }
-                drop(e);
                 if nonblock {
                     return Response::ReturnErrno(errno::EAGAIN);
                 }
-                std::thread::sleep(BLOCK_TICK);
+                tokio::time::sleep(BLOCK_TICK).await;
             }
         }
-        Some(FdEntry::MemFile(state)) => {
+        WriteTarget::MemFile(state) => {
             // memfd content is writable; /proc stubs are not (they get the
             // same EBADF the missing arm produced before Stage 5).
-            let state = Arc::clone(state);
             let writable = state.lock().unwrap().writable;
             if !writable {
                 return Response::ReturnErrno(errno::EBADF);
             }
-            drop(files);
             let mut st = state.lock().unwrap();
             let start = st.offset as usize;
             let end = start + data.len();
@@ -2465,12 +2559,12 @@ pub fn write_fd(_k: &Kernel, t: &Task, fd: i32, data: &[u8]) -> Response {
             st.offset = end as u64;
             Response::ReturnValue(data.len() as i64)
         }
-        Some(FdEntry::NullDev { .. }) => {
+        WriteTarget::NullDev => {
             // Writes to /dev/null and /dev/zero vanish (the byte count is
             // still reported, per POSIX).
             Response::ReturnValue(data.len() as i64)
         }
-        _ => Response::ReturnErrno(errno::EBADF),
+        WriteTarget::BadFd => Response::ReturnErrno(errno::EBADF),
     }
 }
 
@@ -2678,12 +2772,12 @@ pub fn sys_fcntl(k: &Kernel, t: &Task, fd: u64, cmd: i32, arg: u64) -> Response 
 
 /// `chdir(path)` — validates the directory through the Gofer, then updates
 /// the virtual cwd.
-pub fn sys_chdir(k: &Kernel, t: &Task, path: u64) -> Response {
-    let resolved = match k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path) {
+pub async fn sys_chdir(k: &Kernel, t: &Task, path: u64) -> Response {
+    let resolved = match k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path).await {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
-    let stat = k.gofer.lock().unwrap().getattr_path(&resolved, false);
+    let stat = k.gofer.lock().await.getattr_path(&resolved, false).await;
     match stat {
         Ok(stat) if u32::from_le_bytes(stat[24..28].try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR => {
             t.proc_.files.lock().unwrap().set_cwd(resolved);
@@ -2695,16 +2789,17 @@ pub fn sys_chdir(k: &Kernel, t: &Task, path: u64) -> Response {
 }
 
 /// `fchdir(fd)` — like `chdir`, starting from a dirfd.
-pub fn sys_fchdir(k: &Kernel, t: &Task, fd: u64) -> Response {
+pub async fn sys_fchdir(k: &Kernel, t: &Task, fd: u64) -> Response {
     let fd = fd as u32 as i32;
-    let files = t.proc_.files.lock().unwrap();
-    let path = match files.get(fd) {
-        Some(FdEntry::Dir { path, .. }) => path.clone(),
-        Some(_) => return Response::ReturnErrno(errno::ENOTDIR),
-        None => return Response::ReturnErrno(errno::EBADF),
+    let path = {
+        let files = t.proc_.files.lock().unwrap();
+        match files.get(fd) {
+            Some(FdEntry::Dir { path, .. }) => path.clone(),
+            Some(_) => return Response::ReturnErrno(errno::ENOTDIR),
+            None => return Response::ReturnErrno(errno::EBADF),
+        }
     };
-    drop(files);
-    match k.gofer.lock().unwrap().getattr_path(&path, false) {
+    match k.gofer.lock().await.getattr_path(&path, false).await {
         Ok(_) => {
             t.proc_.files.lock().unwrap().set_cwd(path);
             Response::ReturnValue(0)

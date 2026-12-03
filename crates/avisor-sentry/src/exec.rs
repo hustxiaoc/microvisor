@@ -55,6 +55,14 @@
 //! Unlike [gVisor's loader](https://github.com/google/gvisor/tree/master/pkg/sentry/loader),
 //! this trampoline must run inside the application's native address space.
 //!
+//! Stage 21 note: the gate *word* must stay in the shared region — the
+//! release side runs **inside the sandbox child** (the trampoline calls
+//! [`release_staging`] after consuming the payload), and a Sentry-local
+//! `tokio::sync::Semaphore` could never receive that permit back. What the
+//! tokio runtime changes is only where the *waiting* happens: the contended
+//! CAS+sleep loop runs on the blocking thread pool (see
+//! [`reserve_staging`]), so a busy gate never parks an executor worker.
+//!
 //! ## Stage 6 file mappings
 //!
 //! The same reserved signal solves another seccomp-notify limitation:
@@ -483,21 +491,21 @@ unsafe fn trampoline_exec(hdr: *const u64) -> ! {
 /// `execve(path, argv, envp)` — `man 2 execve`, virtualized per the module
 /// docs. On success the answer is `EINTR` and the trampoline does the rest;
 /// on failure the answer is the real errno and the old program continues.
-pub fn sys_execve(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Response {
-    match exec_staged(k, t, path, argv_ptr, envp_ptr) {
+pub async fn sys_execve(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Response {
+    match exec_staged(k, t, path, argv_ptr, envp_ptr).await {
         Ok(()) => Response::ReturnErrno(errno::EINTR),
         Err(err) => Response::ReturnErrno(err),
     }
 }
 
 /// Prepare the image, then reserve and publish its staging payload.
-fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Result<(), i32> {
-    let resolved = k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path)?;
+async fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Result<(), i32> {
+    let resolved = k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path).await?;
     let argv = read_strvec(t, argv_ptr)
         .inspect_err(|err| trace!("execve({resolved}): argv errno {err}"))?;
     let envp = read_strvec(t, envp_ptr)
         .inspect_err(|err| trace!("execve({resolved}): envp errno {err}"))?;
-    stage_image(k, t, &resolved, argv, envp, None)
+    stage_image(k, t, &resolved, argv, envp, None).await
 }
 
 /// Stage a fresh image for a process created by the managed-container
@@ -506,7 +514,7 @@ fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) ->
 /// Unlike [`sys_execve`], this replaces the fork snapshot with explicitly
 /// supplied stdio/cwd and credentials before publishing the image. The ELF
 /// and interpreter still come exclusively through the existing Gofer.
-pub fn stage_external_exec(
+pub async fn stage_external_exec(
     kernel: &Kernel,
     task: &Task,
     program: &str,
@@ -524,13 +532,14 @@ pub fn stage_external_exec(
         envp,
         Some((files, creds)),
     )
+    .await
 }
 
 /// Read, plan, and publish one executable image.
 ///
 /// `fresh_process` is present only for managed external exec. Ordinary
 /// `execve(2)` preserves the existing process's fd table and credentials.
-fn stage_image(
+async fn stage_image(
     k: &Kernel,
     t: &Task,
     resolved: &str,
@@ -539,7 +548,7 @@ fn stage_image(
     fresh_process: Option<(crate::fs::FdTable, crate::task::Creds)>,
 ) -> Result<(), i32> {
     // 1. Read the ELF through the Gofer.
-    let file_bytes = read_via_gofer(k, resolved).map_err(|error| {
+    let file_bytes = read_via_gofer(k, resolved).await.map_err(|error| {
         trace!("execve({resolved}): Gofer read failed: {error}");
         errno_of(&error)
     })?;
@@ -560,7 +569,7 @@ fn stage_image(
     };
     if let Some(interpreter_path) = plan.interpreter_path.clone() {
         let interpreter_resolved = crate::fs::normalize(&interpreter_path);
-        let interpreter_bytes = read_via_gofer(k, &interpreter_resolved).map_err(|error| {
+        let interpreter_bytes = read_via_gofer(k, &interpreter_resolved).await.map_err(|error| {
             trace!("execve({resolved}): interpreter {interpreter_path} read failed: {error}");
             errno_of(&error)
         })?;
@@ -605,7 +614,7 @@ fn stage_image(
         trace!("execve({resolved}): image too large for the staging region");
         return Err(errno::E2BIG);
     }
-    reserve_staging(t.real_tgid);
+    reserve_staging(t.real_tgid).await;
 
     // SAFETY: the staging region is mapped read/write for STAGING_LEN; all
     // offsets were bounds-checked above.
@@ -716,8 +725,8 @@ fn stage_image(
 }
 
 /// Read a whole file through the Gofer (positioned reads in 1 MiB chunks).
-fn read_via_gofer(k: &Kernel, resolved: &str) -> io::Result<Vec<u8>> {
-    k.gofer.lock().unwrap().read_whole_file(resolved, STAGING_LEN / 2)
+async fn read_via_gofer(k: &Kernel, resolved: &str) -> io::Result<Vec<u8>> {
+    k.gofer.lock().await.read_whole_file(resolved, STAGING_LEN / 2).await
 }
 
 /// Read a NULL-terminated `char **`-style argv/envp vector from the child.
@@ -739,9 +748,32 @@ fn read_strvec(t: &Task, ptr: u64) -> Result<Vec<String>, i32> {
 
 /// Reserve the staging mapping for one execve(2) or signal transaction.
 /// The caller must publish a payload or release the gate on failure.
-pub(crate) fn reserve_staging(tgid: i32) {
-    while staging_owner().compare_exchange(0, tgid, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+///
+/// The mutual-exclusion primitive is the `staging_owner` word in the shared
+/// staging region, **not** a Sentry-local `tokio::sync::Semaphore`: the
+/// release side runs inside the sandbox child (the trampoline calls
+/// [`release_staging`] once it has consumed the payload), and a child can
+/// zero a shared word but could never return a semaphore permit to the
+/// parent's runtime — a semaphore-based gate deadlocks on the first
+/// child-side release. What Stage 21 changes is where the contended wait
+/// runs: the 1 ms CAS+sleep loop is offloaded to the blocking thread pool
+/// so a busy gate never parks a tokio executor worker. The owner-pid
+/// bookkeeping (and its reaping via [`reap_staging`]) is unchanged.
+pub(crate) async fn reserve_staging(tgid: i32) {
+    let acquired = tokio::task::spawn_blocking(move || {
+        while staging_owner()
+            .compare_exchange(0, tgid, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    })
+    .await;
+    if let Err(error) = acquired {
+        // The blocking pool only fails to run the closure if the runtime is
+        // going away; the gate word is unaffected either way, so proceed —
+        // the worst case is the same unbounded wait the pre-tokio spin had.
+        trace!("staging gate wait task failed: {error}");
     }
     staging_kind().store(0, Ordering::Relaxed);
 }
@@ -757,7 +789,7 @@ pub(crate) fn publish_staging(kind: StagingKind) {
 /// and read `data` through the Gofer. The original `mmap(2)` notification is
 /// answered with `EINTR`; signal delivery replaces that saved result with
 /// the mapping address before returning to user space.
-pub(crate) fn stage_file_mmap(
+pub(crate) async fn stage_file_mmap(
     task: &Task,
     address: u64,
     length: u64,
@@ -767,7 +799,7 @@ pub(crate) fn stage_file_mmap(
     if data.len() as u64 > length || DATA_OFF + data.len() as u64 > STAGING_LEN {
         return Response::ReturnErrno(errno::ENOMEM);
     }
-    reserve_staging(task.real_tgid);
+    reserve_staging(task.real_tgid).await;
     // SAFETY: staging is writable for STAGING_LEN and the payload bounds
     // were checked above.
     unsafe {
@@ -838,8 +870,8 @@ unsafe fn trampoline_mprotect_only(hdr: *const u64, uctx: *mut libc::ucontext_t)
 /// already exist MAP_SHARED; the child just applies the protection. The
 /// original trapped syscall is answered EINTR; the trampoline replaces the
 /// saved result with the address (or a negative errno).
-pub(crate) fn stage_mprotect(task: &Task, address: u64, length: u64, protection: u32) -> Response {
-    reserve_staging(task.real_tgid);
+pub(crate) async fn stage_mprotect(task: &Task, address: u64, length: u64, protection: u32) -> Response {
+    reserve_staging(task.real_tgid).await;
     // SAFETY: staging is writable for STAGING_LEN.
     unsafe {
         let header = STAGING_BASE as *mut u64;
@@ -868,12 +900,19 @@ pub(crate) fn stage_mprotect(task: &Task, address: u64, length: u64, protection:
 }
 
 /// Release the gate after the trampoline's final read or a failed send.
+///
+/// Deliberately synchronous and async-agnostic: it runs inside the sandbox
+/// child (the trampoline, where no runtime exists) and on dispatch error
+/// paths alike — it touches only the shared gate words.
 pub(crate) fn release_staging() {
     staging_kind().store(0, Ordering::Relaxed);
     staging_owner().store(0, Ordering::Release);
 }
 
 /// Reclaim a staging reservation abandoned by a reaped process.
+///
+/// Runs on the supervisor's main reaper thread, so it must stay synchronous:
+/// clearing the shared owner word is enough to free the next acquirer.
 pub(crate) fn reap_staging(tgid: i32) {
     let _ = staging_owner().compare_exchange(tgid, 0, Ordering::Release, Ordering::Relaxed);
 }

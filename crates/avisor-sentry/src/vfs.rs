@@ -36,6 +36,11 @@ use crate::handlers::Kernel;
 use crate::task::Task;
 
 /// A mounted filesystem kind.
+///
+/// `Clone` (like [`Vfs`] itself) so path resolution can snapshot the mount
+/// table and release the `RwLock` read guard before awaiting the Gofer —
+/// std's read guard is not `Send` and must never cross an `.await`
+/// (Stage 21).
 #[derive(Debug, Clone)]
 pub enum MountKind {
     /// The Gofer-backed host rootfs (confined by `RESOLVE_IN_ROOT`).
@@ -58,7 +63,7 @@ pub enum MountKind {
 }
 
 /// One entry of the mount table.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Mount {
     /// Mount point as a root-relative path ("" = the root itself).
     pub point: String,
@@ -81,7 +86,11 @@ pub struct Resolved {
 
 /// The sandbox's mount table, longest mount point first so `locate` is a
 /// linear longest-prefix scan.
-#[derive(Debug)]
+///
+/// Cheap to clone (a handful of entries, `Arc` payloads): [`Kernel`]'s path
+/// resolution clones the table, drops the read guard, then walks the clone —
+/// see [`MountKind`]'s note.
+#[derive(Debug, Clone)]
 pub struct Vfs {
     /// The mounts, ordered for longest-prefix matching.
     mounts: Vec<Mount>,
@@ -234,10 +243,14 @@ impl Vfs {
     /// expansion, `ELOOP` after 40 hops, and a follow-final flag (`false`
     /// for `lstat`/`readlink`/`unlink` — the final symlink is left intact).
     ///
+    /// Async since Stage 21: each host-filesystem component check is a 9P
+    /// round trip through the Gofer, and awaiting it yields the executor
+    /// instead of pinning a worker.
+    ///
     /// # Errors
     /// `ELOOP` (too many hops), `ENOENT` (a readlink target vanished),
     /// `EIO` (Gofer failure), `ENOMEM` (path too long after expansion).
-    pub fn resolve(
+    pub async fn resolve(
         &self,
         k: &Kernel,
         t: &Task,
@@ -258,12 +271,12 @@ impl Vfs {
                     let next = if cur.is_empty() { name.to_string() } else { format!("{cur}/{name}") };
                     let (mount, rel) = self.locate(&next);
                     let follow = !queue.is_empty() || follow_final;
-                    if follow && self.is_symlink(k, t, mount, &rel)? {
+                    if follow && self.is_symlink(k, t, mount, &rel).await? {
                         hops += 1;
                         if hops > 40 {
                             return Err(errno::ELOOP);
                         }
-                        let target = self.readlink(k, t, mount, &rel)?;
+                        let target = self.readlink(k, t, mount, &rel).await?;
                         if target.len() + cur.len() + queue.iter().map(|c| c.len() + 1).sum::<usize>() > 4096 {
                             return Err(errno::ENAMETOOLONG);
                         }
@@ -290,7 +303,7 @@ impl Vfs {
     /// underlying filesystem (e.g. ENOENT for a not-yet-created final
     /// component) mean "not a symlink" — the walk continues and the
     /// operation's own error surfaces later, matching Linux.
-    fn is_symlink(&self, k: &Kernel, _t: &Task, mount: usize, rel: &str) -> Result<bool, i32> {
+    async fn is_symlink(&self, k: &Kernel, _t: &Task, mount: usize, rel: &str) -> Result<bool, i32> {
         if rel.is_empty() {
             return Ok(false); // a mount root is a directory
         }
@@ -302,7 +315,7 @@ impl Vfs {
                     crate::trace!("dentry hit: {rel} -> symlink={hit}");
                     return Ok(hit);
                 }
-                let stat = k.gofer.lock().unwrap().getattr_path(rel, true);
+                let stat = k.gofer.lock().await.getattr_path(rel, true).await;
                 let Ok(stat) = stat else {
                     // ENOENT (a not-yet-created component) and friends mean
                     // "not a symlink"; the operation's own error surfaces
@@ -332,13 +345,14 @@ impl Vfs {
     }
 
     /// Read a symlink's target within its mount.
-    fn readlink(&self, k: &Kernel, t: &Task, mount: usize, rel: &str) -> Result<String, i32> {
+    async fn readlink(&self, k: &Kernel, t: &Task, mount: usize, rel: &str) -> Result<String, i32> {
         match self.kind(mount) {
             MountKind::Host => k
                 .gofer
                 .lock()
-                .unwrap()
+                .await
                 .readlink(rel)
+                .await
                 .map_err(|e| crate::handlers::errno_of(&e)),
             MountKind::Proc => {
                 let who = rel.strip_suffix("/exe").ok_or(errno::ENOENT)?;

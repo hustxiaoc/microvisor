@@ -28,6 +28,20 @@
 //! take them in that order (`files` → `gofer`), never the reverse, so the
 //! pool cannot deadlock. With multi-process sandboxes several syscalls are
 //! genuinely outstanding at once — the discipline is load-bearing now.
+//!
+//! Stage 21 (tokio runtime) adds two refinements:
+//!
+//! - `gofer` is a `tokio::sync::Mutex`: it is the one lock designed to be
+//!   held across `.await`s (every 9P round trip awaits inside it), and it
+//!   serializes positioned-I/O cursor updates. Every other mutex stays a
+//!   `std::sync::Mutex` and its guard must be dropped before any `.await`
+//!   (a std guard is not `Send`, and holding one across a yield point can
+//!   deadlock the executor) — the compiler enforces this.
+//! - `OpenFile::offset` is a **leaf** lock ordered *after* `gofer`: cursor
+//!   read/advance sequences run inside the gofer critical section, so two
+//!   tasks sharing one open description cannot interleave a positioned read
+//!   with its offset update (the same atomicity the blocking pool got from
+//!   holding the offset guard across the 9P call).
 
 use std::io;
 use std::sync::atomic::Ordering;
@@ -78,8 +92,20 @@ struct MmapRequest {
 pub struct Kernel {
     /// All live tasks (keyed by real tid) plus fork snapshots.
     pub(crate) tasks: Mutex<TaskTable>,
-    /// The Gofer connection (all host file I/O goes through it).
-    pub(crate) gofer: std::sync::Arc<Mutex<P9Client>>,
+    /// The Gofer connection (all host file I/O goes through it). A
+    /// `tokio::sync::Mutex` since Stage 21: it is held across 9P `.await`s
+    /// by design, and its serialization is what makes cursor read/advance
+    /// sequences on shared open descriptions atomic (see the module docs).
+    pub(crate) gofer: std::sync::Arc<tokio::sync::Mutex<P9Client>>,
+    /// Fid-clunk queue (Stage 21): `OpenFile::drop` cannot lock the async
+    /// gofer mutex, so it sends the fid here; the supervisor's drainer task
+    /// receives and issues the `Tclunk`. Unbounded: sends must never block
+    /// (they can fire from Drop on any thread).
+    pub(crate) clunk_tx: tokio::sync::mpsc::UnboundedSender<u32>,
+    /// The receiving half, taken once by `Sandbox::run_inner` to spawn the
+    /// drainer task. A std Mutex because it is only ever touched from
+    /// synchronous setup code.
+    pub(crate) clunk_rx: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<u32>>>,
     /// The network stack, if the sandbox was started with `--net`.
     pub(crate) net: Mutex<Option<NetStack>>,
     /// The sandbox's virtual clocks, anchored at spawn (Stage 5).
@@ -121,9 +147,12 @@ impl Kernel {
     ) -> Self {
         let mut tasks = TaskTable::default();
         tasks.register_init(init);
+        let (clunk_tx, clunk_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             tasks: Mutex::new(tasks),
-            gofer: std::sync::Arc::new(Mutex::new(gofer)),
+            gofer: std::sync::Arc::new(tokio::sync::Mutex::new(gofer)),
+            clunk_tx,
+            clunk_rx: Mutex::new(Some(clunk_rx)),
             net: Mutex::new(net),
             clocks: crate::time::Clocks::snapshot(),
             rng: Mutex::new(crate::time::Rng::seeded_from_host()),
@@ -140,9 +169,11 @@ impl Kernel {
     }
 
     /// Close the Gofer connection (sandbox shutdown: the Gofer sees EOF and
-    /// exits, and the supervisor reaps it).
-    pub fn close_gofer(&self) {
-        self.gofer.lock().unwrap().close();
+    /// exits, and the supervisor reaps it). Async since Stage 21 — called
+    /// from the shutdown `block_on` after every dispatch task has drained,
+    /// so no task can be mid-transaction on the mutex.
+    pub async fn close_gofer(&self) {
+        self.gofer.lock().await.close().await;
     }
 
     /// Route one trapped syscall to its handler.
@@ -152,7 +183,11 @@ impl Kernel {
     /// immediate responses itself and must transfer pending responses without
     /// also answering their notification IDs. This `match` is the syscall
     /// table; keep it explicit and exhaustive per `AGENTS.md`.
-    pub fn dispatch(&self, notif: &Notification) -> DispatchResult {
+    ///
+    /// Async since Stage 21: handlers that do 9P I/O, stage exec/signal
+    /// payloads, or wait on pollable fds `.await` inside; the dispatch future
+    /// runs as one tokio task per notification.
+    pub async fn dispatch(&self, notif: &Notification) -> DispatchResult {
         let a = &notif.data.args;
         let nr = notif.data.nr;
         let tid = notif.pid as i32;
@@ -171,7 +206,7 @@ impl Kernel {
         );
 
         if nr == crate::managed::SYS_AVISOR_EXEC {
-            return DispatchResult::Immediate(crate::managed::dispatch(self, &t, nr, a[0], a[1]));
+            return DispatchResult::Immediate(crate::managed::dispatch(self, &t, nr, a[0], a[1]).await);
         }
 
         // A managed container's hidden launcher uses real host socket,
@@ -217,7 +252,7 @@ impl Kernel {
                 a[0],
                 a[1],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -230,7 +265,7 @@ impl Kernel {
                 a[2],
                 a[3],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -245,7 +280,7 @@ impl Kernel {
                 self.sys_ppoll(std::sync::Arc::clone(&t), a[0], a[1], a[2], a[3])
             };
             return match result {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -258,7 +293,7 @@ impl Kernel {
                 a[2],
                 a[3] as i32,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -275,7 +310,7 @@ impl Kernel {
                 a[4],
                 nr == SYS_PSELECT6,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -288,7 +323,7 @@ impl Kernel {
                 a[2],
                 flags,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -298,8 +333,8 @@ impl Kernel {
                 a[0],
                 a[1],
                 a[2],
-            ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+            ).await {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -312,7 +347,7 @@ impl Kernel {
                     return DispatchResult::Immediate(signal::deliver_on_answer(
                         &t,
                         Response::ReturnErrno(errno::EOPNOTSUPP),
-                    ));
+                    ).await);
                 }
                 let source_output = (a[4] != 0).then_some((a[4], a[5]));
                 return match pollables::unix_datagram_recvfrom(
@@ -323,7 +358,7 @@ impl Kernel {
                     source_output,
                 ) {
                     Ok(response) => {
-                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await)
                     }
                     Err(pending) => DispatchResult::Pending(pending),
                 };
@@ -336,7 +371,7 @@ impl Kernel {
                     return DispatchResult::Immediate(signal::deliver_on_answer(
                         &t,
                         Response::ReturnErrno(errno::EOPNOTSUPP),
-                    ));
+                    ).await);
                 }
                 return match pollables::unix_stream_read(
                     std::sync::Arc::clone(&t),
@@ -345,7 +380,7 @@ impl Kernel {
                     a[2],
                 ) {
                     Ok(response) => {
-                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await)
                     }
                     Err(pending) => DispatchResult::Pending(pending),
                 };
@@ -359,13 +394,13 @@ impl Kernel {
                 a[4],
                 a[5],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
         if nr == SYS_RECVMSG {
             return match self.sys_recvmsg(std::sync::Arc::clone(&t), a[0], a[1], a[2]) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -384,7 +419,7 @@ impl Kernel {
                 0,
                 0,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -400,7 +435,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -416,7 +451,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -432,7 +467,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -450,7 +485,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -465,7 +500,7 @@ impl Kernel {
                         return DispatchResult::Immediate(signal::deliver_on_answer(
                             &t,
                             Response::ReturnErrno(errno_of(&error)),
-                        ));
+                        ).await);
                     }
                 };
                 return match self.unix_datagram_sendto(
@@ -475,9 +510,9 @@ impl Kernel {
                     a[3],
                     a[4],
                     a[5],
-                ) {
+                ).await {
                     Ok(response) => {
-                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await)
                     }
                     Err(pending) => DispatchResult::Pending(pending),
                 };
@@ -490,7 +525,7 @@ impl Kernel {
                     return DispatchResult::Immediate(signal::deliver_on_answer(
                         &t,
                         Response::ReturnErrno(errno::EOPNOTSUPP),
-                    ));
+                    ).await);
                 }
                 let data = match child_mem::read(t.mem_pid(), a[1], a[2]) {
                     Ok(data) => data,
@@ -498,7 +533,7 @@ impl Kernel {
                         return DispatchResult::Immediate(signal::deliver_on_answer(
                             &t,
                             Response::ReturnErrno(errno_of(&error)),
-                        ));
+                        ).await);
                     }
                 };
                 return match pollables::unix_stream_write(
@@ -507,7 +542,7 @@ impl Kernel {
                     data,
                 ) {
                     Ok(response) => {
-                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await)
                     }
                     Err(pending) => DispatchResult::Pending(pending),
                 };
@@ -521,13 +556,13 @@ impl Kernel {
                 a[4],
                 a[5],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
         if nr == SYS_SENDMSG {
-            return match self.sys_sendmsg(std::sync::Arc::clone(&t), a[0], a[1], a[2]) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+            return match self.sys_sendmsg(std::sync::Arc::clone(&t), a[0], a[1], a[2]).await {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -538,8 +573,8 @@ impl Kernel {
                 a[1],
                 a[2],
                 a[3],
-            );
-            return DispatchResult::Immediate(signal::deliver_on_answer(&t, response));
+            ).await;
+            return DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await);
         }
         if nr == SYS_WRITE
             && matches!(
@@ -556,7 +591,7 @@ impl Kernel {
                 0,
                 0,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -572,7 +607,7 @@ impl Kernel {
                     return DispatchResult::Immediate(signal::deliver_on_answer(
                         &t,
                         Response::ReturnErrno(errno_of(&error)),
-                    ));
+                    ).await);
                 }
             };
             return match pollables::unix_datagram_write(
@@ -580,7 +615,7 @@ impl Kernel {
                 a[0] as u32 as i32,
                 data,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -596,7 +631,7 @@ impl Kernel {
                     return DispatchResult::Immediate(signal::deliver_on_answer(
                         &t,
                         Response::ReturnErrno(errno_of(&error)),
-                    ));
+                    ).await);
                 }
             };
             return match pollables::pipe_write(
@@ -604,7 +639,7 @@ impl Kernel {
                 a[0] as u32 as i32,
                 data,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -620,7 +655,7 @@ impl Kernel {
                     return DispatchResult::Immediate(signal::deliver_on_answer(
                         &t,
                         Response::ReturnErrno(errno_of(&error)),
-                    ));
+                    ).await);
                 }
             };
             return match pollables::unix_stream_write(
@@ -628,7 +663,7 @@ impl Kernel {
                 a[0] as u32 as i32,
                 data,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -644,7 +679,7 @@ impl Kernel {
                     return DispatchResult::Immediate(signal::deliver_on_answer(
                         &t,
                         Response::ReturnErrno(errno_of(&error)),
-                    ));
+                    ).await);
                 }
             };
             return match pollables::eventfd_write(
@@ -652,7 +687,7 @@ impl Kernel {
                 a[0] as u32 as i32,
                 &data,
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -668,7 +703,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -684,7 +719,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -700,7 +735,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -718,7 +753,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -734,7 +769,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -750,7 +785,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -766,7 +801,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -782,7 +817,7 @@ impl Kernel {
                 a[1],
                 a[2],
             ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
@@ -792,50 +827,50 @@ impl Kernel {
                 std::sync::Arc::clone(&t),
                 a[0],
                 a[1],
-            ) {
-                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+            ).await {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
         let response = match nr {
             // -- Virtualized: I/O -------------------------------------------
-            SYS_READ => self.sys_read(&t, a[0], a[1], a[2]),
-            SYS_WRITE => self.sys_write(&t, a[0], a[1], a[2]),
-            SYS_WRITEV => self.sys_writev(&t, a[0], a[1], a[2]),
+            SYS_READ => self.sys_read(&t, a[0], a[1], a[2]).await,
+            SYS_WRITE => self.sys_write(&t, a[0], a[1], a[2]).await,
+            SYS_WRITEV => self.sys_writev(&t, a[0], a[1], a[2]).await,
             SYS_CLOSE => self.sys_close(&t, a[0]),
-            SYS_LSEEK => self.sys_lseek(&t, a[0], a[1], a[2]),
-            SYS_FSTAT => self.sys_fstat(&t, a[0], a[1]),
-            SYS_STAT => self.sys_newfstatat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], 0),
+            SYS_LSEEK => self.sys_lseek(&t, a[0], a[1], a[2]).await,
+            SYS_FSTAT => self.sys_fstat(&t, a[0], a[1]).await,
+            SYS_STAT => self.sys_newfstatat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], 0).await,
             SYS_LSTAT => {
-                self.sys_newfstatat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], 0x100)
+                self.sys_newfstatat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], 0x100).await
             }
-            SYS_NEWFSTATAT => self.sys_newfstatat(&t, a[0], a[1], a[2], a[3]),
+            SYS_NEWFSTATAT => self.sys_newfstatat(&t, a[0], a[1], a[2], a[3]).await,
 
             // -- Virtualized: the file system (Stage 2) ----------------------
-            SYS_OPEN => self.sys_openat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], a[2]),
+            SYS_OPEN => self.sys_openat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], a[2]).await,
             SYS_CREAT => self.sys_openat(
                 &t,
                 avisor_abi::AT_FDCWD as u64,
                 a[0],
                 (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC) as u64,
                 a[1],
-            ),
-            SYS_OPENAT => self.sys_openat(&t, a[0], a[1], a[2], a[3]),
-            SYS_GETDENTS64 => self.sys_getdents64(&t, a[0], a[1], a[2]),
-            SYS_READLINK => self.sys_readlinkat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], a[2]),
-            SYS_READLINKAT => self.sys_readlinkat(&t, a[0], a[1], a[2], a[3]),
-            SYS_ACCESS => self.sys_faccessat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1]),
-            SYS_FACCESSAT => self.sys_faccessat(&t, a[0], a[1], a[2]),
-            SYS_FACCESSAT2 => self.sys_faccessat(&t, a[0], a[1], a[2]), // flags ignored (documented)
-            SYS_MKDIRAT => self.sys_mkdirat(&t, a[0], a[1], a[2]),
-            SYS_UNLINKAT => self.sys_unlinkat(&t, a[0], a[1], a[2]),
+            ).await,
+            SYS_OPENAT => self.sys_openat(&t, a[0], a[1], a[2], a[3]).await,
+            SYS_GETDENTS64 => self.sys_getdents64(&t, a[0], a[1], a[2]).await,
+            SYS_READLINK => self.sys_readlinkat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1], a[2]).await,
+            SYS_READLINKAT => self.sys_readlinkat(&t, a[0], a[1], a[2], a[3]).await,
+            SYS_ACCESS => self.sys_faccessat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1]).await,
+            SYS_FACCESSAT => self.sys_faccessat(&t, a[0], a[1], a[2]).await,
+            SYS_FACCESSAT2 => self.sys_faccessat(&t, a[0], a[1], a[2]).await, // flags ignored (documented)
+            SYS_MKDIRAT => self.sys_mkdirat(&t, a[0], a[1], a[2]).await,
+            SYS_UNLINKAT => self.sys_unlinkat(&t, a[0], a[1], a[2]).await,
 
             // -- Virtualized: mutating file ops (Stage 5, crate::fsops) ------
-            SYS_CHMOD => fsops::sys_fchmodat(self, &t, avisor_abi::AT_FDCWD as u64, a[0], a[1], 0),
-            SYS_FCHMODAT => fsops::sys_fchmodat(self, &t, a[0], a[1], a[2], a[3] as u32),
-            SYS_FCHMODAT2 => fsops::sys_fchmodat(self, &t, a[0], a[1], a[2], a[3] as u32),
-            SYS_FCHMOD => fsops::sys_fchmod(self, &t, a[0], a[1]),
-            SYS_CHOWN => fsops::sys_fchownat(self, &t, avisor_abi::AT_FDCWD as u64, a[0], a[1], a[2], 0),
+            SYS_CHMOD => fsops::sys_fchmodat(self, &t, avisor_abi::AT_FDCWD as u64, a[0], a[1], 0).await,
+            SYS_FCHMODAT => fsops::sys_fchmodat(self, &t, a[0], a[1], a[2], a[3] as u32).await,
+            SYS_FCHMODAT2 => fsops::sys_fchmodat(self, &t, a[0], a[1], a[2], a[3] as u32).await,
+            SYS_FCHMOD => fsops::sys_fchmod(self, &t, a[0], a[1]).await,
+            SYS_CHOWN => fsops::sys_fchownat(self, &t, avisor_abi::AT_FDCWD as u64, a[0], a[1], a[2], 0).await,
             SYS_LCHOWN => fsops::sys_fchownat(
                 self,
                 &t,
@@ -844,11 +879,11 @@ impl Kernel {
                 a[1],
                 a[2],
                 0x100, // AT_SYMLINK_NOFOLLOW
-            ),
-            SYS_FCHOWN => fsops::sys_fchown(self, &t, a[0], a[1], a[2]),
-            SYS_FCHOWNAT => fsops::sys_fchownat(self, &t, a[0], a[1], a[2], a[3], a[4] as u32),
-            SYS_TRUNCATE => fsops::sys_truncate(self, &t, a[0], a[1]),
-            SYS_FTRUNCATE => fsops::sys_ftruncate(self, &t, a[0], a[1]),
+            ).await,
+            SYS_FCHOWN => fsops::sys_fchown(self, &t, a[0], a[1], a[2]).await,
+            SYS_FCHOWNAT => fsops::sys_fchownat(self, &t, a[0], a[1], a[2], a[3], a[4] as u32).await,
+            SYS_TRUNCATE => fsops::sys_truncate(self, &t, a[0], a[1]).await,
+            SYS_FTRUNCATE => fsops::sys_ftruncate(self, &t, a[0], a[1]).await,
             SYS_RENAME => fsops::sys_renameat2(
                 self,
                 &t,
@@ -857,22 +892,22 @@ impl Kernel {
                 avisor_abi::AT_FDCWD as u64,
                 a[1],
                 0,
-            ),
-            SYS_RENAMEAT => fsops::sys_renameat2(self, &t, a[0], a[1], a[2], a[3], 0),
-            SYS_RENAMEAT2 => fsops::sys_renameat2(self, &t, a[0], a[1], a[2], a[3], a[4]),
-            SYS_SYMLINK => fsops::sys_symlinkat(self, &t, a[0], avisor_abi::AT_FDCWD as u64, a[1]),
-            SYS_SYMLINKAT => fsops::sys_symlinkat(self, &t, a[0], a[1], a[2]),
-            SYS_LINK => fsops::sys_linkat(self, &t, avisor_abi::AT_FDCWD as u64, a[0], avisor_abi::AT_FDCWD as u64, a[1], 0),
-            SYS_LINKAT => fsops::sys_linkat(self, &t, a[0], a[1], a[2], a[3], a[4]),
-            SYS_FSYNC => fsops::sys_fsync(self, &t, a[0], false),
-            SYS_FDATASYNC => fsops::sys_fsync(self, &t, a[0], true),
-            SYS_SYNCFS => fsops::sys_syncfs(self),
-            SYS_STATX => fsops::sys_statx(self, &t, a[0], a[1], a[2], a[3], a[4]),
+            ).await,
+            SYS_RENAMEAT => fsops::sys_renameat2(self, &t, a[0], a[1], a[2], a[3], 0).await,
+            SYS_RENAMEAT2 => fsops::sys_renameat2(self, &t, a[0], a[1], a[2], a[3], a[4]).await,
+            SYS_SYMLINK => fsops::sys_symlinkat(self, &t, a[0], avisor_abi::AT_FDCWD as u64, a[1]).await,
+            SYS_SYMLINKAT => fsops::sys_symlinkat(self, &t, a[0], a[1], a[2]).await,
+            SYS_LINK => fsops::sys_linkat(self, &t, avisor_abi::AT_FDCWD as u64, a[0], avisor_abi::AT_FDCWD as u64, a[1], 0).await,
+            SYS_LINKAT => fsops::sys_linkat(self, &t, a[0], a[1], a[2], a[3], a[4]).await,
+            SYS_FSYNC => fsops::sys_fsync(self, &t, a[0], false).await,
+            SYS_FDATASYNC => fsops::sys_fsync(self, &t, a[0], true).await,
+            SYS_SYNCFS => fsops::sys_syncfs(self).await,
+            SYS_STATX => fsops::sys_statx(self, &t, a[0], a[1], a[2], a[3], a[4]).await,
 
             // -- Stage 5: vectored/positioned I/O, select, memfd, mremap ----
-            SYS_READV => self.sys_readv(&t, a[0], a[1], a[2]),
-            SYS_PREAD64 => self.sys_pread64(&t, a[0], a[1], a[2], a[3]),
-            SYS_PWRITE64 => self.sys_pwrite64(&t, a[0], a[1], a[2], a[3]),
+            SYS_READV => self.sys_readv(&t, a[0], a[1], a[2]).await,
+            SYS_PREAD64 => self.sys_pread64(&t, a[0], a[1], a[2], a[3]).await,
+            SYS_PWRITE64 => self.sys_pwrite64(&t, a[0], a[1], a[2], a[3]).await,
             SYS_MEMFD_CREATE => pollables::sys_memfd_create(self, &t, a[0], a[1] as i32),
             SYS_MREMAP => self.sys_mremap(&t, a[0], a[1], a[2], a[3], a[4]),
 
@@ -913,14 +948,14 @@ impl Kernel {
             SYS_GETGROUPS => misc::sys_getgroups(&t, a[0], a[1]),
             SYS_SETGROUPS => misc::sys_setgroups(&t, a[0], a[1]),
             // Legacy path forms busybox's static applets still use.
-            SYS_MKDIR => self.sys_mkdirat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1]),
-            SYS_RMDIR => self.sys_unlinkat(&t, avisor_abi::AT_FDCWD as u64, a[0], 0x200),
-            SYS_UNLINK => self.sys_unlinkat(&t, avisor_abi::AT_FDCWD as u64, a[0], 0),
+            SYS_MKDIR => self.sys_mkdirat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1]).await,
+            SYS_RMDIR => self.sys_unlinkat(&t, avisor_abi::AT_FDCWD as u64, a[0], 0x200).await,
+            SYS_UNLINK => self.sys_unlinkat(&t, avisor_abi::AT_FDCWD as u64, a[0], 0).await,
 
             // -- Virtualized: sockets (Stage 3, implemented in crate::sock) --
             SYS_SOCKET => self.sys_socket(&t, a[0], a[1], a[2]),
             SYS_SOCKETPAIR => self.sys_socketpair(&t, a[0], a[1], a[2], a[3]),
-            SYS_BIND => self.sys_bind(&t, a[0], a[1], a[2]),
+            SYS_BIND => self.sys_bind(&t, a[0], a[1], a[2]).await,
             SYS_LISTEN => self.sys_listen(&t, a[0], a[1]),
             SYS_SHUTDOWN => self.sys_shutdown(&t, a[0], a[1]),
             SYS_GETSOCKNAME => self.sys_getsockname(&t, a[0], a[1], a[2], false),
@@ -940,8 +975,8 @@ impl Kernel {
                     fd: a[4] as u32 as i32,
                     offset: a[5],
                 },
-            ),
-            SYS_MUNMAP => self.sys_munmap(&t, a[0], a[1]),
+            ).await,
+            SYS_MUNMAP => self.sys_munmap(&t, a[0], a[1]).await,
             SYS_MPROTECT => self.sys_mprotect(&t, a[0], a[1], a[2]),
             // Sandbox tasks are real host tasks, and their futex words live
             // in their real shared address space. Continuing preserves the
@@ -955,7 +990,7 @@ impl Kernel {
             // own semantics (SIGCHLD fork; VFORK|VM vfork) on CONTINUE.
             SYS_FORK => process::sys_clone(self, &t, 0),
             SYS_VFORK => process::sys_clone(self, &t, crate::task::CLONE_VFORK | crate::task::CLONE_VM),
-            SYS_EXECVE => exec::sys_execve(self, &t, a[0], a[1], a[2]),
+            SYS_EXECVE => exec::sys_execve(self, &t, a[0], a[1], a[2]).await,
             SYS_KILL => signal::sys_kill(self, &t, a[0] as i32, a[1] as i32),
             SYS_TKILL => signal::sys_tkill(self, &t, a[0] as i32, a[1] as i32),
             SYS_TGKILL => signal::sys_tgkill(self, &t, a[0] as i32, a[1] as i32, a[2] as i32),
@@ -1000,11 +1035,11 @@ impl Kernel {
             }
             SYS_EPOLL_CTL => pollables::sys_epoll_ctl(self, &t, a[0], a[1] as i32, a[2], a[3]),
             // -- Virtualized: cwd and misc process state ---------------------
-            SYS_CHDIR => pollables::sys_chdir(self, &t, a[0]),
-            SYS_FCHDIR => pollables::sys_fchdir(self, &t, a[0]),
+            SYS_CHDIR => pollables::sys_chdir(self, &t, a[0]).await,
+            SYS_FCHDIR => pollables::sys_fchdir(self, &t, a[0]).await,
             SYS_GETCWD => pollables::sys_getcwd(self, &t, a[0], a[1]),
             SYS_UMASK => pollables::sys_umask(&t, a[0]),
-            SYS_IOCTL => ioctl::sys_ioctl(self, &t, a[0], a[1], a[2]),
+            SYS_IOCTL => ioctl::sys_ioctl(self, &t, a[0], a[1], a[2]).await,
 
             // -- Virtualized: time and randomness (Stage 5, crate::time) -----
             SYS_CLOCK_GETTIME => time::sys_clock_gettime(self, &t, a[0], a[1]),
@@ -1032,7 +1067,7 @@ impl Kernel {
             SYS_EXIT_GROUP => {
                 // Stage 11: write back and release the process's page-cache
                 // extents before the tasks go away.
-                crate::shared::release_all(self, &t);
+                crate::shared::release_all(self, &t).await;
                 self.tasks.lock().unwrap().remove_tgid(t.real_tgid);
                 return DispatchResult::Immediate(Response::Continue);
             }
@@ -1064,12 +1099,12 @@ impl Kernel {
             }
             // Memory/file advice: no-ops. msync writes back shared-arena
             // extents (Stage 11); madvise/fadvise are hints we ignore.
-            SYS_MSYNC => crate::shared::msync(self, &t, a[0], a[1]),
+            SYS_MSYNC => crate::shared::msync(self, &t, a[0], a[1]).await,
             SYS_MADVISE | SYS_FADVISE64 => Response::ReturnValue(0),
             // mount/umount2: Stage 8 virtualizes tmpfs (Sentry-side); other
             // filesystem types are ENODEV. Built-in mounts never unmount.
-            SYS_MOUNT => fsops::sys_mount(self, &t, a[0], a[1], a[2], a[3], a[4]),
-            SYS_UMOUNT2 => fsops::sys_umount2(self, &t, a[0], a[1]),
+            SYS_MOUNT => fsops::sys_mount(self, &t, a[0], a[1], a[2], a[3], a[4]).await,
+            SYS_UMOUNT2 => fsops::sys_umount2(self, &t, a[0], a[1]).await,
             // Namespaces are the one thing a user-space kernel cannot fake:
             // ENOSYS by design (clone3's namespace flags are refused the
             // same way).
@@ -1088,7 +1123,7 @@ impl Kernel {
         // Stage 4 signal delivery: if the task has a deliverable pending
         // signal, the answer is wrapped — the staged frame plus the reserved
         // SIGUSR2 run on the return-to-userspace path instead (see signal.rs).
-        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+        DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await)
     }
 
     // -----------------------------------------------------------------------
@@ -1097,14 +1132,19 @@ impl Kernel {
 
     /// Read a path argument out of the child and resolve it against `dirfd`.
     /// Returns the root-relative path or an errno.
-    fn resolve_path(&self, t: &Task, dirfd: u64, path_ptr: u64) -> Result<String, i32> {
-        self.resolve_path_ex(t, dirfd, path_ptr, true)
+    async fn resolve_path(&self, t: &Task, dirfd: u64, path_ptr: u64) -> Result<String, i32> {
+        self.resolve_path_ex(t, dirfd, path_ptr, true).await
     }
 
     /// [`Kernel::resolve_path`] with an explicit follow-final flag: `false`
     /// leaves a final symlink intact (`lstat`, `readlink`, `unlink`,
     /// `rename`, `symlink`, `link`, and the `AT_SYMLINK_NOFOLLOW` forms).
-    pub(crate) fn resolve_path_ex(
+    ///
+    /// Holds the VFS read lock across the resolver's Gofer awaits — safe
+    /// because the Gofer never touches the VFS, and identical to the
+    /// pre-tokio blocking behavior (a mount/umount writer simply waits out
+    /// the in-flight resolution).
+    pub(crate) async fn resolve_path_ex(
         &self,
         t: &Task,
         dirfd: u64,
@@ -1130,15 +1170,20 @@ impl Kernel {
         };
         // Stage 8: component-wise VFS resolution (symlinks expand in place,
         // `..` applies to the resolved directory, ELOOP after 40 hops).
-        let vfs = self.vfs.read().unwrap();
-        let resolved = vfs.resolve(self, t, &base, &path, follow_final)?;
+        // The mount table is cloned out of the RwLock so the read guard —
+        // std guards are not `Send` — is released before the resolver's
+        // Gofer awaits. The table only changes on mount/umount, and a
+        // change mid-walk is no more racy than the pre-tokio code, which
+        // also resolved against one lock snapshot.
+        let vfs = self.vfs.read().unwrap().clone();
+        let resolved = vfs.resolve(self, t, &base, &path, follow_final).await?;
         Ok(vfs.full_path(&resolved))
     }
 
     /// [`Kernel::resolve_path`] with public visibility for the sibling
     /// handler modules (`crate::pollables`, `crate::process`, ...).
-    pub(crate) fn resolve_path_pub(&self, t: &Task, dirfd: u64, path_ptr: u64) -> Result<String, i32> {
-        self.resolve_path(t, dirfd, path_ptr)
+    pub(crate) async fn resolve_path_pub(&self, t: &Task, dirfd: u64, path_ptr: u64) -> Result<String, i32> {
+        self.resolve_path(t, dirfd, path_ptr).await
     }
 
     /// The synthetic mount kind and mount-relative path of a resolved path,
@@ -1207,141 +1252,220 @@ impl Kernel {
     /// Stage 1 identity rule); Gofer files do a positioned `Tread` and
     /// advance the virtual offset; Stage 4 pollables (pipes, eventfd,
     /// timerfd, signalfd, /proc files) are served by `crate::pollables`.
-    fn sys_read(&self, t: &Task, fd: u64, buf: u64, count: u64) -> Response {
+    async fn sys_read(&self, t: &Task, fd: u64, buf: u64, count: u64) -> Response {
         let fd = fd as u32 as i32;
-        let mut fs = t.proc_.files.lock().unwrap();
-        match fs.get_mut(fd) {
-            Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
-                let host_fd = *host_fd;
-                drop(fs);
-                if host_fd == fd {
-                    // Identity holds: the guest's fd IS this host fd, so the
-                    // kernel can execute the read directly. This matters for
-                    // terminals: after the foreground handoff the SUPERVISOR
-                    // is a background process and its tty reads would fail
-                    // (SIGTTIN/EIO), while the guest is in the foreground
-                    // and reads fine — with correct SIGTTIN semantics if a
-                    // backgrounded guest job reads the tty.
-                    return Response::Continue;
+        // What to do once the fd-table guard is released. No std guard may
+        // cross an `.await` (it is not Send), so the locked section below
+        // only classifies the fd and clones what the I/O phase needs.
+        enum ReadOp {
+            /// Answer immediately (errors, EOF-style cases, CONTINUE).
+            Done(Response),
+            /// A dup of a stdio/tty fd: the supervisor reads the host fd.
+            HostRead(i32),
+            /// A positioned Gofer read on an open description.
+            GoferRead(std::sync::Arc<crate::p9client::OpenFile>),
+            /// A Stage 4 pollable or virtual device (crate::pollables).
+            Pollable,
+            /// A tmpfs file (in-Sentry content).
+            Tmpfs(
+                std::sync::Arc<crate::tmpfs::TmpfsNode>,
+                std::sync::Arc<std::sync::Mutex<u64>>,
+            ),
+        }
+        let op = {
+            let mut fs = t.proc_.files.lock().unwrap();
+            match fs.get_mut(fd) {
+                Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
+                    let host_fd = *host_fd;
+                    if host_fd == fd {
+                        // Identity holds: the guest's fd IS this host fd, so the
+                        // kernel can execute the read directly. This matters for
+                        // terminals: after the foreground handoff the SUPERVISOR
+                        // is a background process and its tty reads would fail
+                        // (SIGTTIN/EIO), while the guest is in the foreground
+                        // and reads fine — with correct SIGTTIN semantics if a
+                        // backgrounded guest job reads the tty.
+                        ReadOp::Done(Response::Continue)
+                    } else {
+                        // A dup of a stdio fd: the virtual number has no real
+                        // counterpart, so the supervisor reads on the guest's behalf.
+                        ReadOp::HostRead(host_fd)
+                    }
                 }
-                // A dup of a stdio fd: the virtual number has no real
-                // counterpart, so the supervisor reads on the guest's behalf.
+                Some(FdEntry::File { file, .. }) => {
+                    ReadOp::GoferRead(std::sync::Arc::clone(file))
+                }
+                Some(FdEntry::Dir { .. }) => ReadOp::Done(Response::ReturnErrno(errno::EISDIR)),
+                Some(FdEntry::Socket(_)) => {
+                    // Socket reads take the immediate-or-pending path before
+                    // reaching this ordinary synchronous dispatcher.
+                    unreachable!("socket read dispatched before sys_read")
+                }
+                Some(FdEntry::UnixStream(_)) => {
+                    unreachable!("Unix stream read dispatched before sys_read")
+                }
+                // Stage 4 pollables and the Stage 5 virtual devices.
+                Some(FdEntry::PipeRead { .. })
+                | Some(FdEntry::EventFd(_))
+                | Some(FdEntry::TimerFd(_))
+                | Some(FdEntry::SignalFd(_))
+                | Some(FdEntry::MemFile(_))
+                | Some(FdEntry::NullDev { .. }) => ReadOp::Pollable,
+                Some(FdEntry::TmpfsFile { node, desc, .. }) => {
+                    ReadOp::Tmpfs(node.clone(), desc.clone())
+                }
+                _ => ReadOp::Done(Response::ReturnErrno(errno::EBADF)),
+            }
+        };
+        match op {
+            ReadOp::Done(response) => response,
+            ReadOp::HostRead(host_fd) => {
                 let mut data = vec![0u8; count.min(16 * 1024 * 1024) as usize];
-                // SAFETY: `data` is valid for its length.
-                let n = unsafe { libc::read(host_fd, data.as_mut_ptr().cast(), data.len()) };
+                // A read on a host terminal/pipe can block without bound, so
+                // it must not pin a tokio executor worker: offload it to the
+                // blocking pool and await the result.
+                let (data, n) = match tokio::task::spawn_blocking(move || {
+                    // SAFETY: `data` is valid for its length; host_fd is a
+                    // live descriptor owned by the supervisor (the fd-table
+                    // entry keeps it open).
+                    let n = unsafe { libc::read(host_fd, data.as_mut_ptr().cast(), data.len()) };
+                    (data, n)
+                })
+                .await
+                {
+                    Ok(v) => v,
+                    Err(_) => return Response::ReturnErrno(errno::EIO),
+                };
                 if n < 0 {
                     return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
                 }
+                let mut data = data;
                 data.truncate(n as usize);
                 match child_mem::write(t.mem_pid(), buf, &data) {
                     Ok(()) => Response::ReturnValue(n as i64),
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
                 }
             }
-            Some(FdEntry::File { file, .. }) => {
-                let mut offset = file.offset.lock().unwrap();
-                let data = match self.gofer.lock().unwrap().read(file.fid, *offset, count.min(u32::MAX as u64) as u32) {
+            ReadOp::GoferRead(file) => {
+                // The gofer mutex is the outer serializer for the whole
+                // cursor read/advance sequence (see the module's locking
+                // docs); the offset leaf lock is only ever held between
+                // awaits, never across one.
+                let mut gofer = self.gofer.lock().await;
+                let offset = *file.offset.lock().unwrap();
+                let data = match gofer
+                    .read(file.fid, offset, count.min(u32::MAX as u64) as u32)
+                    .await
+                {
                     Ok(d) => d,
                     Err(e) => return Response::ReturnErrno(errno_of(&e)),
                 };
-                *offset += data.len() as u64;
+                *file.offset.lock().unwrap() += data.len() as u64;
                 match child_mem::write(t.mem_pid(), buf, &data) {
                     Ok(()) => Response::ReturnValue(data.len() as i64),
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
                 }
             }
-            Some(FdEntry::Dir { .. }) => Response::ReturnErrno(errno::EISDIR),
-            Some(FdEntry::Socket(_)) => {
-                // Socket reads take the immediate-or-pending path before
-                // reaching this ordinary synchronous dispatcher.
-                unreachable!("socket read dispatched before sys_read")
-            }
-            Some(FdEntry::UnixStream(_)) => {
-                unreachable!("Unix stream read dispatched before sys_read")
-            }
-            // Stage 4 pollables and the Stage 5 virtual devices.
-            Some(FdEntry::PipeRead { .. })
-            | Some(FdEntry::EventFd(_))
-            | Some(FdEntry::TimerFd(_))
-            | Some(FdEntry::SignalFd(_))
-            | Some(FdEntry::MemFile(_))
-            | Some(FdEntry::NullDev { .. }) => {
-                drop(fs);
-                pollables::read_fd(self, t, fd, buf, count)
-            }
-            Some(FdEntry::TmpfsFile { node, desc, .. }) => {
-                let (node, desc) = (node.clone(), desc.clone());
-                drop(fs);
-                crate::tmpfs::read(t, &node, &desc, buf, count)
-            }
-            _ => Response::ReturnErrno(errno::EBADF),
+            ReadOp::Pollable => pollables::read_fd(self, t, fd, buf, count).await,
+            ReadOp::Tmpfs(node, desc) => crate::tmpfs::read(t, &node, &desc, buf, count),
         }
     }
 
     /// `write(fd, buf, count)` — `man 2 write`.
-    fn sys_write(&self, t: &Task, fd: u64, buf: u64, count: u64) -> Response {
+    async fn sys_write(&self, t: &Task, fd: u64, buf: u64, count: u64) -> Response {
         let fd = fd as u32 as i32;
         let data = match child_mem::read(t.mem_pid(), buf, count) {
             Ok(d) => d,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
-        let mut fs = t.proc_.files.lock().unwrap();
-        match fs.get_mut(fd) {
-            Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
-                let host_fd = *host_fd;
-                drop(fs);
-                if host_fd == fd {
-                    // Identity holds: let the kernel write directly (see
-                    // sys_read for why the supervisor must not do tty I/O
-                    // from the background).
-                    return Response::Continue;
+        // Classify under the lock, act after it (no std guard across await).
+        enum WriteOp {
+            Done(Response),
+            HostWrite(i32),
+            GoferWrite(std::sync::Arc<crate::p9client::OpenFile>),
+            Pollable,
+            Tmpfs(
+                std::sync::Arc<crate::tmpfs::TmpfsNode>,
+                std::sync::Arc<std::sync::Mutex<u64>>,
+            ),
+        }
+        let op = {
+            let mut fs = t.proc_.files.lock().unwrap();
+            match fs.get_mut(fd) {
+                Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
+                    let host_fd = *host_fd;
+                    if host_fd == fd {
+                        // Identity holds: let the kernel write directly (see
+                        // sys_read for why the supervisor must not do tty I/O
+                        // from the background).
+                        WriteOp::Done(Response::Continue)
+                    } else {
+                        WriteOp::HostWrite(host_fd)
+                    }
                 }
-                // SAFETY: `data` is valid for its length; the supervisor
-                // performs the I/O on the sandbox's behalf.
-                let n = unsafe { libc::write(host_fd, data.as_ptr().cast(), data.len()) };
+                Some(FdEntry::File { file, .. }) => {
+                    WriteOp::GoferWrite(std::sync::Arc::clone(file))
+                }
+                Some(FdEntry::Socket(_)) => {
+                    // Socket writes take the immediate-or-pending path before
+                    // reaching this ordinary synchronous dispatcher.
+                    unreachable!("socket write dispatched before sys_write")
+                }
+                Some(FdEntry::UnixStream(_)) => {
+                    unreachable!("Unix stream write dispatched before sys_write")
+                }
+                Some(FdEntry::PipeWrite { .. })
+                | Some(FdEntry::EventFd(_))
+                | Some(FdEntry::MemFile(_))
+                | Some(FdEntry::NullDev { .. }) => WriteOp::Pollable,
+                Some(FdEntry::TmpfsFile { node, desc, .. }) => {
+                    WriteOp::Tmpfs(node.clone(), desc.clone())
+                }
+                _ => WriteOp::Done(Response::ReturnErrno(errno::EBADF)),
+            }
+        };
+        match op {
+            WriteOp::Done(response) => response,
+            WriteOp::HostWrite(host_fd) => {
+                // A write to a host terminal/pipe can block without bound:
+                // offload to the blocking pool so no executor worker pins.
+                let n = match tokio::task::spawn_blocking(move || {
+                    // SAFETY: `data` is valid for its length; the supervisor
+                    // performs the I/O on the sandbox's behalf on a live fd.
+                    unsafe { libc::write(host_fd, data.as_ptr().cast(), data.len()) }
+                })
+                .await
+                {
+                    Ok(n) => n,
+                    Err(_) => return Response::ReturnErrno(errno::EIO),
+                };
                 if n < 0 {
                     return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
                 }
                 trace!("write(fd={fd}) -> {n}");
                 Response::ReturnValue(n as i64)
             }
-            Some(FdEntry::File { file, .. }) => {
-                let mut offset = file.offset.lock().unwrap();
-                match self.gofer.lock().unwrap().write(file.fid, *offset, &data) {
+            WriteOp::GoferWrite(file) => {
+                // Same cursor discipline as sys_read: gofer lock outside,
+                // offset leaf lock between awaits.
+                let mut gofer = self.gofer.lock().await;
+                let offset = *file.offset.lock().unwrap();
+                match gofer.write(file.fid, offset, &data).await {
                     Ok(n) => {
-                        *offset += n as u64;
+                        *file.offset.lock().unwrap() += n as u64;
                         Response::ReturnValue(n as i64)
                     }
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
                 }
             }
-            Some(FdEntry::Socket(_)) => {
-                // Socket writes take the immediate-or-pending path before
-                // reaching this ordinary synchronous dispatcher.
-                unreachable!("socket write dispatched before sys_write")
-            }
-            Some(FdEntry::UnixStream(_)) => {
-                unreachable!("Unix stream write dispatched before sys_write")
-            }
-            Some(FdEntry::PipeWrite { .. })
-            | Some(FdEntry::EventFd(_))
-            | Some(FdEntry::MemFile(_))
-            | Some(FdEntry::NullDev { .. }) => {
-                drop(fs);
-                pollables::write_fd(self, t, fd, &data)
-            }
-            Some(FdEntry::TmpfsFile { node, desc, .. }) => {
-                let (node, desc) = (node.clone(), desc.clone());
-                drop(fs);
-                crate::tmpfs::write(t, &node, &desc, &data)
-            }
-            _ => Response::ReturnErrno(errno::EBADF),
+            WriteOp::Pollable => pollables::write_fd(self, t, fd, &data).await,
+            WriteOp::Tmpfs(node, desc) => crate::tmpfs::write(t, &node, &desc, &data),
         }
     }
 
     /// `writev(fd, iovec, iovcnt)` — `man 2 writev`. Gathers the child's
     /// buffers, then behaves like `write` (stdio identity or Gofer `Twrite`).
-    fn sys_writev(&self, t: &Task, fd: u64, iov_ptr: u64, iovcnt: u64) -> Response {
+    async fn sys_writev(&self, t: &Task, fd: u64, iov_ptr: u64, iovcnt: u64) -> Response {
         if iovcnt == 0 || iovcnt > 1024 {
             return Response::ReturnErrno(errno::EINVAL);
         }
@@ -1361,43 +1485,68 @@ impl Kernel {
         }
         // Reuse the write path on the gathered bytes.
         let fd32 = fd as u32 as i32;
-        let mut fs = t.proc_.files.lock().unwrap();
-        match fs.get_mut(fd32) {
-            Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
-                let host_fd = *host_fd;
-                drop(fs);
-                if host_fd == fd32 {
-                    // Preserve the scalar write identity rule: managed exec
-                    // stdio exists in the guest process, while the detached
-                    // Sentry's identically numbered descriptors point at
-                    // /dev/null. Continuing lets Linux execute the original
-                    // writev against the guest's PTY, including shell
-                    // prompts emitted as vectored output.
-                    return Response::Continue;
+        enum WritevOp {
+            Done(Response),
+            HostWrite(i32),
+            GoferWrite(std::sync::Arc<crate::p9client::OpenFile>),
+            Pollable,
+        }
+        let op = {
+            let mut fs = t.proc_.files.lock().unwrap();
+            match fs.get_mut(fd32) {
+                Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
+                    let host_fd = *host_fd;
+                    if host_fd == fd32 {
+                        // Preserve the scalar write identity rule: managed exec
+                        // stdio exists in the guest process, while the detached
+                        // Sentry's identically numbered descriptors point at
+                        // /dev/null. Continuing lets Linux execute the original
+                        // writev against the guest's PTY, including shell
+                        // prompts emitted as vectored output.
+                        WritevOp::Done(Response::Continue)
+                    } else {
+                        WritevOp::HostWrite(host_fd)
+                    }
                 }
-                // SAFETY: gathered is valid for its length.
-                let n = unsafe { libc::write(host_fd, gathered.as_ptr().cast(), gathered.len()) };
+                Some(FdEntry::File { file, .. }) => {
+                    WritevOp::GoferWrite(std::sync::Arc::clone(file))
+                }
+                Some(FdEntry::PipeWrite { .. }) | Some(FdEntry::EventFd(_)) => WritevOp::Pollable,
+                _ => WritevOp::Done(Response::ReturnErrno(errno::EBADF)),
+            }
+        };
+        match op {
+            WritevOp::Done(response) => response,
+            WritevOp::HostWrite(host_fd) => {
+                // Same unbounded-host-write rule as sys_write: blocking pool.
+                let n = match tokio::task::spawn_blocking(move || {
+                    // SAFETY: gathered is valid for its length; host_fd is a
+                    // live supervisor-owned descriptor.
+                    unsafe { libc::write(host_fd, gathered.as_ptr().cast(), gathered.len()) }
+                })
+                .await
+                {
+                    Ok(n) => n,
+                    Err(_) => return Response::ReturnErrno(errno::EIO),
+                };
                 if n < 0 {
                     return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
                 }
                 trace!("writev(fd={fd32}) -> {n}");
                 Response::ReturnValue(n as i64)
             }
-            Some(FdEntry::File { file, .. }) => {
-                let mut offset = file.offset.lock().unwrap();
-                match self.gofer.lock().unwrap().write(file.fid, *offset, &gathered) {
+            WritevOp::GoferWrite(file) => {
+                let mut gofer = self.gofer.lock().await;
+                let offset = *file.offset.lock().unwrap();
+                match gofer.write(file.fid, offset, &gathered).await {
                     Ok(n) => {
-                        *offset += n as u64;
+                        *file.offset.lock().unwrap() += n as u64;
                         Response::ReturnValue(n as i64)
                     }
                     Err(e) => Response::ReturnErrno(errno_of(&e)),
                 }
             }
-            Some(FdEntry::PipeWrite { .. }) | Some(FdEntry::EventFd(_)) => {
-                drop(fs);
-                pollables::write_fd(self, t, fd32, &gathered)
-            }
-            _ => Response::ReturnErrno(errno::EBADF),
+            WritevOp::Pollable => pollables::write_fd(self, t, fd32, &gathered).await,
         }
     }
 
@@ -1406,7 +1555,7 @@ impl Kernel {
     /// files, `pollables::read_fd` for the rest); the kernel's short-read
     /// stop rule applies — the first iovec that comes back short (or any
     /// error after progress) ends the call.
-    fn sys_readv(&self, t: &Task, fd: u64, iov_ptr: u64, iovcnt: u64) -> Response {
+    async fn sys_readv(&self, t: &Task, fd: u64, iov_ptr: u64, iovcnt: u64) -> Response {
         let fd = fd as u32 as i32;
         if iovcnt == 0 || iovcnt > 1024 {
             return Response::ReturnErrno(errno::EINVAL);
@@ -1422,7 +1571,7 @@ impl Kernel {
             if len == 0 {
                 continue;
             }
-            let resp = self.read_one(t, fd, base, len);
+            let resp = self.read_one(t, fd, base, len).await;
             match resp {
                 Response::ReturnValue(n) => {
                     total += n;
@@ -1443,21 +1592,24 @@ impl Kernel {
 
     /// One iovec's worth of read: the Gofer positioned read for files,
     /// `pollables::read_fd` for every other fd kind.
-    fn read_one(&self, t: &Task, fd: i32, buf: u64, len: u64) -> Response {
-        let is_file = matches!(t.proc_.files.lock().unwrap().get(fd), Some(FdEntry::File { .. }));
-        if !is_file {
-            return pollables::read_fd(self, t, fd, buf, len);
-        }
-        let fs = t.proc_.files.lock().unwrap();
-        let Some(FdEntry::File { file, .. }) = fs.get(fd) else {
-            unreachable!("kind checked above");
+    async fn read_one(&self, t: &Task, fd: i32, buf: u64, len: u64) -> Response {
+        let file = {
+            let fs = t.proc_.files.lock().unwrap();
+            match fs.get(fd) {
+                Some(FdEntry::File { file, .. }) => Some(std::sync::Arc::clone(file)),
+                _ => None,
+            }
         };
-        let mut offset = file.offset.lock().unwrap();
-        let data = match self.gofer.lock().unwrap().read(file.fid, *offset, len.min(u32::MAX as u64) as u32) {
+        let Some(file) = file else {
+            return pollables::read_fd(self, t, fd, buf, len).await;
+        };
+        let mut gofer = self.gofer.lock().await;
+        let offset = *file.offset.lock().unwrap();
+        let data = match gofer.read(file.fid, offset, len.min(u32::MAX as u64) as u32).await {
             Ok(d) => d,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
-        *offset += data.len() as u64;
+        *file.offset.lock().unwrap() += data.len() as u64;
         match child_mem::write(t.mem_pid(), buf, &data) {
             Ok(()) => Response::ReturnValue(data.len() as i64),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -1466,44 +1618,52 @@ impl Kernel {
 
     /// `pread64(fd, buf, count, pos)` — positioned read; the 9P protocol is
     /// positioned natively, so this is `read` without the cursor.
-    fn sys_pread64(&self, t: &Task, fd: u64, buf: u64, count: u64, pos: u64) -> Response {
+    async fn sys_pread64(&self, t: &Task, fd: u64, buf: u64, count: u64, pos: u64) -> Response {
         let fd = fd as u32 as i32;
-        let fs = t.proc_.files.lock().unwrap();
-        match fs.get(fd) {
-            Some(FdEntry::File { file, .. }) => {
-                let data = match self.gofer.lock().unwrap().read(file.fid, pos, count.min(u32::MAX as u64) as u32) {
-                    Ok(d) => d,
-                    Err(e) => return Response::ReturnErrno(errno_of(&e)),
-                };
-                match child_mem::write(t.mem_pid(), buf, &data) {
-                    Ok(()) => Response::ReturnValue(data.len() as i64),
-                    Err(e) => Response::ReturnErrno(errno_of(&e)),
-                }
+        let file = {
+            let fs = t.proc_.files.lock().unwrap();
+            match fs.get(fd) {
+                Some(FdEntry::File { file, .. }) => std::sync::Arc::clone(file),
+                Some(FdEntry::Dir { .. }) => return Response::ReturnErrno(errno::EISDIR),
+                Some(_) => return Response::ReturnErrno(errno::ESPIPE),
+                None => return Response::ReturnErrno(errno::EBADF),
             }
-            Some(FdEntry::Dir { .. }) => Response::ReturnErrno(errno::EISDIR),
-            Some(_) => Response::ReturnErrno(errno::ESPIPE),
-            None => Response::ReturnErrno(errno::EBADF),
+        };
+        let data = match self
+            .gofer
+            .lock()
+            .await
+            .read(file.fid, pos, count.min(u32::MAX as u64) as u32)
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => return Response::ReturnErrno(errno_of(&e)),
+        };
+        match child_mem::write(t.mem_pid(), buf, &data) {
+            Ok(()) => Response::ReturnValue(data.len() as i64),
+            Err(e) => Response::ReturnErrno(errno_of(&e)),
         }
     }
 
     /// `pwrite64(fd, buf, count, pos)` — positioned write (9P `Twrite`).
-    fn sys_pwrite64(&self, t: &Task, fd: u64, buf: u64, count: u64, pos: u64) -> Response {
+    async fn sys_pwrite64(&self, t: &Task, fd: u64, buf: u64, count: u64, pos: u64) -> Response {
         let fd = fd as u32 as i32;
         let data = match child_mem::read(t.mem_pid(), buf, count.min(16 * 1024 * 1024)) {
             Ok(d) => d,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
-        let fs = t.proc_.files.lock().unwrap();
-        match fs.get(fd) {
-            Some(FdEntry::File { file, .. }) => {
-                match self.gofer.lock().unwrap().write(file.fid, pos, &data) {
-                    Ok(n) => Response::ReturnValue(n as i64),
-                    Err(e) => Response::ReturnErrno(errno_of(&e)),
-                }
+        let file = {
+            let fs = t.proc_.files.lock().unwrap();
+            match fs.get(fd) {
+                Some(FdEntry::File { file, .. }) => std::sync::Arc::clone(file),
+                Some(FdEntry::Dir { .. }) => return Response::ReturnErrno(errno::EISDIR),
+                Some(_) => return Response::ReturnErrno(errno::ESPIPE),
+                None => return Response::ReturnErrno(errno::EBADF),
             }
-            Some(FdEntry::Dir { .. }) => Response::ReturnErrno(errno::EISDIR),
-            Some(_) => Response::ReturnErrno(errno::ESPIPE),
-            None => Response::ReturnErrno(errno::EBADF),
+        };
+        match self.gofer.lock().await.write(file.fid, pos, &data).await {
+            Ok(n) => Response::ReturnValue(n as i64),
+            Err(e) => Response::ReturnErrno(errno_of(&e)),
         }
     }
 
@@ -1609,99 +1769,122 @@ impl Kernel {
     ///
     /// Pure fd-table bookkeeping: 9P reads are positioned, so no Gofer
     /// round-trip is needed except for `SEEK_END` (file size via `Tgetattr`).
-    fn sys_lseek(&self, t: &Task, fd: u64, offset: u64, whence: u64) -> Response {
+    async fn sys_lseek(&self, t: &Task, fd: u64, offset: u64, whence: u64) -> Response {
         let fd = fd as u32 as i32;
         let offset = offset as i64;
-        let mut fs = t.proc_.files.lock().unwrap();
-        match fs.get_mut(fd) {
-            Some(FdEntry::File { file, .. }) => {
-                let mut cur = file.offset.lock().unwrap();
-                let base = match whence as i32 {
-                    libc::SEEK_SET => 0i64,
-                    libc::SEEK_CUR => *cur as i64,
-                    libc::SEEK_END => {
-                        let stat = match self.gofer.lock().unwrap().getattr_fid(file.fid) {
-                            Ok(s) => s,
-                            Err(e) => return Response::ReturnErrno(errno_of(&e)),
-                        };
-                        // st_size lives at byte 48 of x86_64 struct stat.
-                        i64::from_le_bytes(stat[48..56].try_into().unwrap())
+        // SEEK_END needs the file size from the Gofer; every other arm is
+        // pure table work. Classify first, then act (no guard across await).
+        enum LseekOp {
+            Done(Response),
+            End(std::sync::Arc<crate::p9client::OpenFile>),
+        }
+        let op = {
+            let mut fs = t.proc_.files.lock().unwrap();
+            match fs.get_mut(fd) {
+                Some(FdEntry::File { file, .. }) => match whence as i32 {
+                    libc::SEEK_SET | libc::SEEK_CUR => {
+                        let mut cur = file.offset.lock().unwrap();
+                        let base = if whence as i32 == libc::SEEK_SET { 0i64 } else { *cur as i64 };
+                        let new = base.saturating_add(offset);
+                        if new < 0 {
+                            return Response::ReturnErrno(errno::EINVAL);
+                        }
+                        *cur = new as u64;
+                        LseekOp::Done(Response::ReturnValue(new))
                     }
-                    _ => return Response::ReturnErrno(errno::EINVAL),
+                    libc::SEEK_END => LseekOp::End(std::sync::Arc::clone(file)),
+                    _ => LseekOp::Done(Response::ReturnErrno(errno::EINVAL)),
+                },
+                Some(FdEntry::Dir { file, .. }) => {
+                    // lseek(dir, 0, SEEK_SET) is rewinddir(3).
+                    if offset == 0 && whence as i32 == libc::SEEK_SET {
+                        *file.offset.lock().unwrap() = 0;
+                        LseekOp::Done(Response::ReturnValue(0))
+                    } else {
+                        LseekOp::Done(Response::ReturnErrno(errno::ESPIPE))
+                    }
+                }
+                Some(FdEntry::MemFile(state)) => {
+                    let state = state.clone();
+                    let mut st = state.lock().unwrap();
+                    let size = st.content.len() as i64;
+                    let base = match whence as i32 {
+                        libc::SEEK_SET => 0,
+                        libc::SEEK_CUR => st.offset as i64,
+                        libc::SEEK_END => size,
+                        _ => return Response::ReturnErrno(errno::EINVAL),
+                    };
+                    let new = base.saturating_add(offset);
+                    if new < 0 {
+                        return Response::ReturnErrno(errno::EINVAL);
+                    }
+                    st.offset = new as u64;
+                    LseekOp::Done(Response::ReturnValue(new))
+                }
+                Some(FdEntry::TmpfsFile { node, desc, .. }) => {
+                    let (node, desc) = (node.clone(), desc.clone());
+                    drop(fs);
+                    let crate::tmpfs::TmpfsKind::File(content) = &node.kind else {
+                        return Response::ReturnErrno(errno::ESPIPE);
+                    };
+                    let size = content.lock().unwrap().len() as i64;
+                    let mut offset_guard = desc.lock().unwrap();
+                    let base = match whence as i32 {
+                        libc::SEEK_SET => 0,
+                        libc::SEEK_CUR => *offset_guard as i64,
+                        libc::SEEK_END => size,
+                        _ => return Response::ReturnErrno(errno::EINVAL),
+                    };
+                    let new = base.saturating_add(offset);
+                    if new < 0 {
+                        return Response::ReturnErrno(errno::EINVAL);
+                    }
+                    *offset_guard = new as u64;
+                    return Response::ReturnValue(new);
+                }
+                Some(FdEntry::Stdio { .. })
+                | Some(FdEntry::Tty { .. })
+                | Some(FdEntry::PipeRead { .. })
+                | Some(FdEntry::PipeWrite { .. })
+                | Some(FdEntry::EventFd(_))
+                | Some(FdEntry::TimerFd(_))
+                | Some(FdEntry::SignalFd(_))
+                | Some(FdEntry::EpollFd(_))
+                | Some(FdEntry::Socket(_))
+                | Some(FdEntry::UnixStream(_))
+                | Some(FdEntry::UnixDatagram(_)) => {
+                    LseekOp::Done(Response::ReturnErrno(errno::ESPIPE))
+                }
+                _ => LseekOp::Done(Response::ReturnErrno(errno::EBADF)),
+            }
+        };
+        match op {
+            LseekOp::Done(response) => response,
+            LseekOp::End(file) => {
+                let stat = match self.gofer.lock().await.getattr_fid(file.fid).await {
+                    Ok(s) => s,
+                    Err(e) => return Response::ReturnErrno(errno_of(&e)),
                 };
+                // st_size lives at byte 48 of x86_64 struct stat.
+                let base = i64::from_le_bytes(stat[48..56].try_into().unwrap());
                 let new = base.saturating_add(offset);
                 if new < 0 {
                     return Response::ReturnErrno(errno::EINVAL);
                 }
-                *cur = new as u64;
+                *file.offset.lock().unwrap() = new as u64;
                 Response::ReturnValue(new)
             }
-            Some(FdEntry::Dir { file, .. }) => {
-                // lseek(dir, 0, SEEK_SET) is rewinddir(3).
-                if offset == 0 && whence as i32 == libc::SEEK_SET {
-                    *file.offset.lock().unwrap() = 0;
-                    Response::ReturnValue(0)
-                } else {
-                    Response::ReturnErrno(errno::ESPIPE)
-                }
-            }
-            Some(FdEntry::MemFile(state)) => {
-                let state = state.clone();
-                let mut st = state.lock().unwrap();
-                let size = st.content.len() as i64;
-                let base = match whence as i32 {
-                    libc::SEEK_SET => 0,
-                    libc::SEEK_CUR => st.offset as i64,
-                    libc::SEEK_END => size,
-                    _ => return Response::ReturnErrno(errno::EINVAL),
-                };
-                let new = base.saturating_add(offset);
-                if new < 0 {
-                    return Response::ReturnErrno(errno::EINVAL);
-                }
-                st.offset = new as u64;
-                Response::ReturnValue(new)
-            }
-            Some(FdEntry::TmpfsFile { node, desc, .. }) => {
-                let (node, desc) = (node.clone(), desc.clone());
-                drop(fs);
-                let crate::tmpfs::TmpfsKind::File(content) = &node.kind else {
-                    return Response::ReturnErrno(errno::ESPIPE);
-                };
-                let size = content.lock().unwrap().len() as i64;
-                let mut offset_guard = desc.lock().unwrap();
-                let base = match whence as i32 {
-                    libc::SEEK_SET => 0,
-                    libc::SEEK_CUR => *offset_guard as i64,
-                    libc::SEEK_END => size,
-                    _ => return Response::ReturnErrno(errno::EINVAL),
-                };
-                let new = base.saturating_add(offset);
-                if new < 0 {
-                    return Response::ReturnErrno(errno::EINVAL);
-                }
-                *offset_guard = new as u64;
-                Response::ReturnValue(new)
-            }
-            Some(FdEntry::Stdio { .. })
-            | Some(FdEntry::Tty { .. })
-            | Some(FdEntry::PipeRead { .. })
-            | Some(FdEntry::PipeWrite { .. })
-            | Some(FdEntry::EventFd(_))
-            | Some(FdEntry::TimerFd(_))
-            | Some(FdEntry::SignalFd(_))
-            | Some(FdEntry::EpollFd(_))
-            | Some(FdEntry::Socket(_))
-            | Some(FdEntry::UnixStream(_))
-            | Some(FdEntry::UnixDatagram(_)) => Response::ReturnErrno(errno::ESPIPE),
-            _ => Response::ReturnErrno(errno::EBADF),
         }
     }
 
     /// `fstat(fd, struct stat *)` — `man 2 fstat`.
-    fn sys_fstat(&self, t: &Task, fd: u64, statbuf: u64) -> Response {
+    async fn sys_fstat(&self, t: &Task, fd: u64, statbuf: u64) -> Response {
         let fd = fd as u32 as i32;
-        let stat_bytes: Vec<u8> = {
+        enum FstatOp {
+            Bytes(Vec<u8>),
+            GoferFid(u32),
+        }
+        let op = {
             let fs = t.proc_.files.lock().unwrap();
             match fs.get(fd) {
                 Some(FdEntry::Stdio { host_fd }) | Some(FdEntry::Tty { host_fd }) => {
@@ -1714,19 +1897,17 @@ impl Kernel {
                         return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
                     }
                     // SAFETY: reading the 144 bytes of a valid struct stat.
-                    unsafe {
+                    let bytes = unsafe {
                         std::slice::from_raw_parts(
                             &st as *const libc::stat as *const u8,
                             size_of::<libc::stat>(),
                         )
                     }
-                    .to_vec()
+                    .to_vec();
+                    FstatOp::Bytes(bytes)
                 }
                 Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => {
-                    match self.gofer.lock().unwrap().getattr_fid(file.fid) {
-                        Ok(s) => s,
-                        Err(e) => return Response::ReturnErrno(errno_of(&e)),
-                    }
+                    FstatOp::GoferFid(file.fid)
                 }
                 Some(FdEntry::Socket(_))
                 | Some(FdEntry::UnixStream(_))
@@ -1734,37 +1915,35 @@ impl Kernel {
                 | Some(FdEntry::UnixSocket(_)) => {
                     // Sockets have no Gofer stat; synthesize a minimal
                     // S_IFSOCK struct stat (glibc only checks the type).
-                    drop(fs);
-                    fake_stat(libc::S_IFSOCK, 0)
+                    FstatOp::Bytes(fake_stat(libc::S_IFSOCK, 0))
                 }
                 Some(FdEntry::PipeRead { .. }) | Some(FdEntry::PipeWrite { .. }) => {
-                    drop(fs);
-                    fake_stat(libc::S_IFIFO, 0)
+                    FstatOp::Bytes(fake_stat(libc::S_IFIFO, 0))
                 }
                 Some(FdEntry::MemFile(state)) => {
                     let size = state.lock().unwrap().content.len() as u64;
-                    drop(fs);
-                    fake_stat(libc::S_IFREG, size)
+                    FstatOp::Bytes(fake_stat(libc::S_IFREG, size))
                 }
                 Some(FdEntry::TmpfsFile { node, .. }) | Some(FdEntry::TmpfsDir { node, .. }) => {
-                    let bytes = crate::tmpfs::stat_of(node);
-                    drop(fs);
-                    bytes
+                    FstatOp::Bytes(crate::tmpfs::stat_of(node))
                 }
-                Some(FdEntry::SynthDir { .. }) => {
-                    drop(fs);
-                    fake_stat(libc::S_IFDIR, 0)
-                }
+                Some(FdEntry::SynthDir { .. }) => FstatOp::Bytes(fake_stat(libc::S_IFDIR, 0)),
                 Some(FdEntry::EventFd(_))
                 | Some(FdEntry::TimerFd(_))
                 | Some(FdEntry::SignalFd(_))
                 | Some(FdEntry::EpollFd(_)) => {
                     // Linux reports anon-inode fds as FIFOs.
-                    drop(fs);
-                    fake_stat(libc::S_IFIFO, 0)
+                    FstatOp::Bytes(fake_stat(libc::S_IFIFO, 0))
                 }
                 _ => return Response::ReturnErrno(errno::EBADF),
             }
+        };
+        let stat_bytes = match op {
+            FstatOp::Bytes(bytes) => bytes,
+            FstatOp::GoferFid(fid) => match self.gofer.lock().await.getattr_fid(fid).await {
+                Ok(s) => s,
+                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            },
         };
         match child_mem::write(t.mem_pid(), statbuf, &stat_bytes) {
             Ok(()) => Response::ReturnValue(0),
@@ -1777,17 +1956,17 @@ impl Kernel {
     /// `AT_EMPTY_PATH` + empty path is `fstat`; otherwise the path resolves
     /// virtually and the Gofer stats it (`AT_SYMLINK_NOFOLLOW` honored).
     /// Stage 4: paths under /proc and /sys are Sentry-synthesized.
-    fn sys_newfstatat(&self, t: &Task, dirfd: u64, path: u64, statbuf: u64, flags: u64) -> Response {
+    async fn sys_newfstatat(&self, t: &Task, dirfd: u64, path: u64, statbuf: u64, flags: u64) -> Response {
         let flags = flags as u32;
         let path_str = match child_mem::read_cstr(t.mem_pid(), path, 4096) {
             Ok(s) => s,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
         if flags & avisor_abi::AT_EMPTY_PATH != 0 && path_str.is_empty() {
-            return self.sys_fstat(t, dirfd, statbuf);
+            return self.sys_fstat(t, dirfd, statbuf).await;
         }
         let nofollow = flags & avisor_abi::AT_SYMLINK_NOFOLLOW != 0;
-        let resolved = match self.resolve_path_ex(t, dirfd, path, !nofollow) {
+        let resolved = match self.resolve_path_ex(t, dirfd, path, !nofollow).await {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -1827,7 +2006,7 @@ impl Kernel {
                 Err(e) => Response::ReturnErrno(e),
             };
         }
-        let stat_bytes = match self.gofer.lock().unwrap().getattr_path(&resolved, nofollow) {
+        let stat_bytes = match self.gofer.lock().await.getattr_path(&resolved, nofollow).await {
             Ok(s) => s,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -1849,9 +2028,9 @@ impl Kernel {
     /// table as a `File` or `Dir` entry (per the returned qid's type).
     /// `O_CLOEXEC`/`O_NONBLOCK`/`O_APPEND` are descriptor-level: masked out
     /// of the Gofer request, recorded in the fd slot.
-    fn sys_openat(&self, t: &Task, dirfd: u64, path: u64, flags: u64, mode: u64) -> Response {
+    async fn sys_openat(&self, t: &Task, dirfd: u64, path: u64, flags: u64, mode: u64) -> Response {
         let flags = flags as u32;
-        let resolved = match self.resolve_path(t, dirfd, path) {
+        let resolved = match self.resolve_path(t, dirfd, path).await {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -1889,7 +2068,7 @@ impl Kernel {
         } else {
             0
         };
-        let (fid, qid) = match self.gofer.lock().unwrap().lopen(&resolved, gofer_flags, mode) {
+        let (fid, qid) = match self.gofer.lock().await.lopen(&resolved, gofer_flags, mode).await {
             Ok(fq) => fq,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -1897,7 +2076,7 @@ impl Kernel {
             // A create may have changed the namespace: drop cached entries.
             self.dentry.invalidate(&resolved);
         }
-        let file = crate::p9client::OpenFile::new(fid, &self.gofer);
+        let file = crate::p9client::OpenFile::new(fid, &self.clunk_tx);
         let entry = if qid.qtype == 0x80 {
             FdEntry::Dir {
                 file,
@@ -2034,57 +2213,58 @@ impl Kernel {
     /// child's ABI); the Sentry tracks the resume cookie (`d_off` of the
     /// last record) per fd and copies the batch into the child. Synthetic
     /// directories (Stage 8) generate their records in-Sentry.
-    fn sys_getdents64(&self, t: &Task, fd: u64, buf: u64, count: u64) -> Response {
+    async fn sys_getdents64(&self, t: &Task, fd: u64, buf: u64, count: u64) -> Response {
         let fd = fd as u32 as i32;
-        let fs = t.proc_.files.lock().unwrap();
-        if let Some(FdEntry::SynthDir { kind, rel, offset }) = fs.get(fd) {
-            let (kind, rel, offset) = (*kind, rel.clone(), offset.clone());
-            drop(fs);
-            let entries = match procfs::dir_entries(self, t, kind, &rel) {
-                Ok(e) => e,
-                Err(e) => return Response::ReturnErrno(e),
-            };
-            let mut cookie = offset.lock().unwrap();
-            let data = procfs::dirent_records(&entries, &mut cookie, count as usize);
-            drop(cookie);
-            if data.is_empty() {
-                return Response::ReturnValue(0); // end of directory
+        let file = {
+            let fs = t.proc_.files.lock().unwrap();
+            if let Some(FdEntry::SynthDir { kind, rel, offset }) = fs.get(fd) {
+                let (kind, rel, offset) = (*kind, rel.clone(), offset.clone());
+                drop(fs);
+                let entries = match procfs::dir_entries(self, t, kind, &rel) {
+                    Ok(e) => e,
+                    Err(e) => return Response::ReturnErrno(e),
+                };
+                let mut cookie = offset.lock().unwrap();
+                let data = procfs::dirent_records(&entries, &mut cookie, count as usize);
+                drop(cookie);
+                if data.is_empty() {
+                    return Response::ReturnValue(0); // end of directory
+                }
+                return match child_mem::write(t.mem_pid(), buf, &data) {
+                    Ok(()) => Response::ReturnValue(data.len() as i64),
+                    Err(e) => Response::ReturnErrno(errno_of(&e)),
+                };
             }
-            return match child_mem::write(t.mem_pid(), buf, &data) {
-                Ok(()) => Response::ReturnValue(data.len() as i64),
-                Err(e) => Response::ReturnErrno(errno_of(&e)),
-            };
-        }
-        if let Some(FdEntry::TmpfsDir { node, desc, .. }) = fs.get(fd) {
-            let (node, desc) = (node.clone(), desc.clone());
-            drop(fs);
-            let entries = match crate::tmpfs::readdir_node(&node) {
-                Ok(e) => e,
-                Err(e) => return Response::ReturnErrno(e),
-            };
-            let mut cookie = desc.lock().unwrap();
-            let data = procfs::dirent_records(&entries, &mut cookie, count as usize);
-            drop(cookie);
-            if data.is_empty() {
-                return Response::ReturnValue(0);
+            if let Some(FdEntry::TmpfsDir { node, desc, .. }) = fs.get(fd) {
+                let (node, desc) = (node.clone(), desc.clone());
+                drop(fs);
+                let entries = match crate::tmpfs::readdir_node(&node) {
+                    Ok(e) => e,
+                    Err(e) => return Response::ReturnErrno(e),
+                };
+                let mut cookie = desc.lock().unwrap();
+                let data = procfs::dirent_records(&entries, &mut cookie, count as usize);
+                drop(cookie);
+                if data.is_empty() {
+                    return Response::ReturnValue(0);
+                }
+                return match child_mem::write(t.mem_pid(), buf, &data) {
+                    Ok(()) => Response::ReturnValue(data.len() as i64),
+                    Err(e) => Response::ReturnErrno(errno_of(&e)),
+                };
             }
-            return match child_mem::write(t.mem_pid(), buf, &data) {
-                Ok(()) => Response::ReturnValue(data.len() as i64),
-                Err(e) => Response::ReturnErrno(errno_of(&e)),
-            };
-        }
-        let file = match fs.get(fd) {
-            Some(FdEntry::Dir { file, .. }) => file,
-            Some(_) => return Response::ReturnErrno(errno::ENOTDIR),
-            None => return Response::ReturnErrno(errno::EBADF),
+            match fs.get(fd) {
+                Some(FdEntry::Dir { file, .. }) => std::sync::Arc::clone(file),
+                Some(_) => return Response::ReturnErrno(errno::ENOTDIR),
+                None => return Response::ReturnErrno(errno::EBADF),
+            }
         };
-        let mut offset = file.offset.lock().unwrap();
-        let data = match self
-            .gofer
-            .lock()
-            .unwrap()
-            .readdir(file.fid, *offset, count.min(65536) as u32)
-        {
+        // Same cursor discipline as sys_read: the gofer lock serializes the
+        // cookie read / readdir / cookie update sequence; the offset leaf
+        // lock is only held between awaits.
+        let mut gofer = self.gofer.lock().await;
+        let cookie = *file.offset.lock().unwrap();
+        let data = match gofer.readdir(file.fid, cookie, count.min(65536) as u32).await {
             Ok(d) => d,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -2094,7 +2274,7 @@ impl Kernel {
         // Walk the records to find the last d_off (resume cookie). Record
         // layout: d_ino u64 @0, d_off i64 @8, d_reclen u16 @16, d_type u8 @18.
         let mut pos = 0usize;
-        let mut last_off = *offset as i64;
+        let mut last_off = cookie as i64;
         while pos + 19 <= data.len() {
             let reclen = u16::from_le_bytes([data[pos + 16], data[pos + 17]]) as usize;
             if reclen < 19 || pos + reclen > data.len() {
@@ -2103,7 +2283,7 @@ impl Kernel {
             last_off = i64::from_le_bytes(data[pos + 8..pos + 16].try_into().unwrap());
             pos += reclen;
         }
-        *offset = last_off as u64;
+        *file.offset.lock().unwrap() = last_off as u64;
         match child_mem::write(t.mem_pid(), buf, &data) {
             Ok(()) => Response::ReturnValue(data.len() as i64),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
@@ -2111,9 +2291,9 @@ impl Kernel {
     }
 
     /// `readlinkat(dirfd, path, buf, bufsiz)` — `man 2 readlinkat`.
-    fn sys_readlinkat(&self, t: &Task, dirfd: u64, path: u64, buf: u64, bufsiz: u64) -> Response {
+    async fn sys_readlinkat(&self, t: &Task, dirfd: u64, path: u64, buf: u64, bufsiz: u64) -> Response {
         // No final follow: the caller wants the link itself.
-        let resolved = match self.resolve_path_ex(t, dirfd, path, false) {
+        let resolved = match self.resolve_path_ex(t, dirfd, path, false).await {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -2140,7 +2320,7 @@ impl Kernel {
         if self.special_file_of(&resolved).is_some() {
             return Response::ReturnErrno(errno::EINVAL);
         }
-        let target = match self.gofer.lock().unwrap().readlink(&resolved) {
+        let target = match self.gofer.lock().await.readlink(&resolved).await {
             Ok(t) => t,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
@@ -2154,8 +2334,8 @@ impl Kernel {
     }
 
     /// `faccessat(dirfd, path, mode)` — `man 2 faccessat`.
-    fn sys_faccessat(&self, t: &Task, dirfd: u64, path: u64, mode: u64) -> Response {
-        let resolved = match self.resolve_path(t, dirfd, path) {
+    async fn sys_faccessat(&self, t: &Task, dirfd: u64, path: u64, mode: u64) -> Response {
+        let resolved = match self.resolve_path(t, dirfd, path).await {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -2169,15 +2349,15 @@ impl Kernel {
                 _ => Response::ReturnValue(0),
             };
         }
-        match self.gofer.lock().unwrap().access(&resolved, mode as u32) {
+        match self.gofer.lock().await.access(&resolved, mode as u32).await {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         }
     }
 
     /// `mkdirat(dirfd, path, mode)` — `man 2 mkdirat`.
-    fn sys_mkdirat(&self, t: &Task, dirfd: u64, path: u64, mode: u64) -> Response {
-        let resolved = match self.resolve_path(t, dirfd, path) {
+    async fn sys_mkdirat(&self, t: &Task, dirfd: u64, path: u64, mode: u64) -> Response {
+        let resolved = match self.resolve_path(t, dirfd, path).await {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -2199,7 +2379,7 @@ impl Kernel {
                 Err(e) => Response::ReturnErrno(e),
             };
         }
-        match self.gofer.lock().unwrap().mkdir(&resolved, mode) {
+        match self.gofer.lock().await.mkdir(&resolved, mode).await {
             Ok(()) => {
                 self.dentry.invalidate(&resolved);
                 Response::ReturnValue(0)
@@ -2210,9 +2390,9 @@ impl Kernel {
 
     /// `unlinkat(dirfd, path, flags)` — `man 2 unlinkat` (also `rmdir` via
     /// `AT_REMOVEDIR`).
-    fn sys_unlinkat(&self, t: &Task, dirfd: u64, path: u64, flags: u64) -> Response {
+    async fn sys_unlinkat(&self, t: &Task, dirfd: u64, path: u64, flags: u64) -> Response {
         // No final follow: unlink removes the link, not its target.
-        let resolved = match self.resolve_path_ex(t, dirfd, path, false) {
+        let resolved = match self.resolve_path_ex(t, dirfd, path, false).await {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -2233,8 +2413,9 @@ impl Kernel {
         match self
             .gofer
             .lock()
-            .unwrap()
+            .await
             .unlinkat(&resolved, flags as u32)
+            .await
         {
             Ok(()) => {
                 self.dentry.invalidate(&resolved);
@@ -2266,7 +2447,7 @@ impl Kernel {
     /// child-side trusted trampoline; no host file descriptor enters the
     /// sandbox. Writable `MAP_SHARED` is refused because snapshots cannot
     /// propagate dirty pages back to the Gofer.
-    fn sys_mmap(&self, t: &Task, request: MmapRequest) -> Response {
+    async fn sys_mmap(&self, t: &Task, request: MmapRequest) -> Response {
         let MmapRequest {
             address: addr,
             length: len,
@@ -2280,26 +2461,30 @@ impl Kernel {
         }
         let anonymous = flags & avisor_abi::MAP_ANONYMOUS != 0;
         if !anonymous || fd != -1 {
-            return self.sys_file_mmap(t, request);
+            return self.sys_file_mmap(t, request).await;
         }
         // Stage 11: MAP_SHARED anonymous mappings live in the shared arena —
         // one physical object every sandbox process sees (the Stage 1
         // private arena would COW them across fork, which is wrong for
         // MAP_SHARED).
         if flags & avisor_abi::MAP_SHARED != 0 {
-            return crate::shared::mmap_shared_anon(self, t, avisor_abi::page_ceil(len), prot);
+            return crate::shared::mmap_shared_anon(self, t, avisor_abi::page_ceil(len), prot).await;
         }
-        let mut mem = t.proc_.mem.lock().unwrap();
         if flags & avisor_abi::MAP_FIXED != 0 {
             let range = crate::mem::Range { start: addr, len };
-            if !mem.mmap_arena.contains(&range) {
-                trace!("mmap MAP_FIXED({addr:#x}, {len:#x}) outside arena -> ENOMEM");
-                return Response::ReturnErrno(errno::ENOMEM);
+            // Scoped so the guard provably dies before the staging `.await`
+            // (the generator liveness analysis treats a branch-local `drop`
+            // as "maybe used later" when the variable has later uses).
+            {
+                let mut mem = t.proc_.mem.lock().unwrap();
+                if !mem.mmap_arena.contains(&range) {
+                    trace!("mmap MAP_FIXED({addr:#x}, {len:#x}) outside arena -> ENOMEM");
+                    return Response::ReturnErrno(errno::ENOMEM);
+                }
+                if !mem.mmap_arena.is_allocated(&range) && !mem.mmap_arena.alloc_at(range) {
+                    return Response::ReturnErrno(errno::ENOMEM);
+                }
             }
-            if !mem.mmap_arena.is_allocated(&range) && !mem.mmap_arena.alloc_at(range) {
-                return Response::ReturnErrno(errno::ENOMEM);
-            }
-            drop(mem);
             // MAP_FIXED anonymous mappings replace old contents with zero
             // pages. ld.so uses this for the BSS tail of a shared object.
             trace!("mmap anonymous MAP_FIXED({addr:#x}, {len:#x}) -> staged zero mapping");
@@ -2309,11 +2494,15 @@ impl Kernel {
                 avisor_abi::page_ceil(len),
                 prot,
                 &[],
-            );
+            )
+            .await;
         }
-        match mem.mmap_arena.alloc(len) {
+        let allocated = {
+            let mut mem = t.proc_.mem.lock().unwrap();
+            mem.mmap_arena.alloc(len)
+        };
+        match allocated {
             Some(base) => {
-                drop(mem);
                 // A virtual munmap leaves the arena's host VMA in place, so
                 // a reused range may still contain old bytes or read-only
                 // protections from a file mapping. Linux MAP_ANONYMOUS must
@@ -2327,6 +2516,7 @@ impl Kernel {
                     prot,
                     &[],
                 )
+                .await
             }
             None => {
                 trace!("mmap(len={len:#x}): arena exhausted -> ENOMEM");
@@ -2338,7 +2528,7 @@ impl Kernel {
     /// Materialize a Gofer-backed file mapping through the reserved-signal
     /// trampoline. This mirrors Linux `mmap(2)` address/offset validation,
     /// but implements file contents as a point-in-time snapshot.
-    fn sys_file_mmap(&self, t: &Task, request: MmapRequest) -> Response {
+    async fn sys_file_mmap(&self, t: &Task, request: MmapRequest) -> Response {
         let MmapRequest {
             address: addr,
             length: len,
@@ -2381,7 +2571,8 @@ impl Kernel {
                 offset,
                 mapped_len,
                 prot,
-            );
+            )
+            .await;
         }
         if mapped_len > crate::exec::STAGING_LEN - crate::exec::DATA_OFF {
             return Response::ReturnErrno(errno::ENOMEM);
@@ -2419,7 +2610,7 @@ impl Kernel {
         let mut cursor = 0u64;
         while cursor < len {
             let count = (len - cursor).min(1024 * 1024) as u32;
-            match self.gofer.lock().unwrap().read(file.fid, offset + cursor, count) {
+            match self.gofer.lock().await.read(file.fid, offset + cursor, count).await {
                 Ok(chunk) => {
                     let chunk_len = chunk.len() as u64;
                     data.extend_from_slice(&chunk);
@@ -2440,19 +2631,19 @@ impl Kernel {
             }
         }
 
-        crate::exec::stage_file_mmap(t, mapped_address, mapped_len, prot, &data)
+        crate::exec::stage_file_mmap(t, mapped_address, mapped_len, prot, &data).await
     }
 
     /// `munmap(addr, len)` — `man 2 munmap`. Arena ranges are virtual frees;
     /// non-arena ranges CONTINUE; partial overlaps are malformed.
-    fn sys_munmap(&self, t: &Task, addr: u64, len: u64) -> Response {
+    async fn sys_munmap(&self, t: &Task, addr: u64, len: u64) -> Response {
         if len == 0 || addr != avisor_abi::page_floor(addr) {
             return Response::ReturnErrno(errno::EINVAL);
         }
         // Stage 11: shared-arena ranges go to the shared allocator / page
         // cache (write-back + refcount).
         if crate::shared::contains(addr, len) {
-            return crate::shared::munmap(self, t, addr, len);
+            return crate::shared::munmap(self, t, addr, len).await;
         }
         let range = crate::mem::Range { start: addr, len };
         let mut mem = t.proc_.mem.lock().unwrap();

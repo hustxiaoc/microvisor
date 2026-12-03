@@ -17,9 +17,14 @@
 //! Concurrency note: `SECCOMP_IOCTL_NOTIF_RECV` *blocks* when the queue is
 //! empty, and whether `O_NONBLOCK` turns that into `EAGAIN` is
 //! kernel-version-dependent (we observed it blocking on a 5.15 kernel).
-//! The worker pool therefore never relies on non-blocking RECV: polling and
-//! dequeuing are serialized behind one mutex in `supervisor::worker_loop`,
-//! which makes the dequeue race-free on any kernel.
+//! Stage 21 therefore never relies on non-blocking RECV either: a single
+//! accept-loop task (`supervisor::accept_loop`) owns the notification fd
+//! through `tokio::io::unix::AsyncFd`, and issues exactly one RECV per
+//! readiness notification. With one consumer, "fd is readable" implies "the
+//! queue is non-empty", so that RECV cannot block; the oneshot readiness
+//! registration is cleared after every attempt, which re-arms it — a
+//! still-readable fd fires again immediately, draining the queue one
+//! notification per iteration.
 
 use std::io;
 use std::mem::size_of;
@@ -173,6 +178,22 @@ impl NotifyFd {
         self.0
     }
 
+    /// Duplicate the listener (`F_DUPFD_CLOEXEC`) so the accept loop's
+    /// `tokio::io::unix::AsyncFd` can own a `'static` copy while the
+    /// dispatcher keeps answering on the original raw fd. Both descriptors
+    /// refer to the same kernel notification queue.
+    pub fn dup(&self) -> io::Result<NotifyFd> {
+        // SAFETY: fcntl duplicates our own live fd; the returned descriptor
+        // is a fresh, independently owned reference to the same listener.
+        let fd = unsafe { libc::fcntl(self.0, libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid, owned notification-listener fd with no
+        // other owner in this process.
+        Ok(unsafe { NotifyFd::from_raw(fd) })
+    }
+
     /// Rebuild an owned `NotifyFd` from a raw fd received over SCM_RIGHTS.
     ///
     /// # Safety
@@ -180,6 +201,19 @@ impl NotifyFd {
     /// owner in this process (we will close it on drop).
     pub unsafe fn from_raw(fd: RawFd) -> Self {
         Self(fd)
+    }
+}
+
+impl std::os::fd::AsRawFd for NotifyFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0
+    }
+}
+
+impl std::os::fd::AsFd for NotifyFd {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        // SAFETY: the fd is owned by `self` and outlives the borrow.
+        unsafe { std::os::fd::BorrowedFd::borrow_raw(self.0) }
     }
 }
 
@@ -305,7 +339,9 @@ pub struct Notification {
 
 /// Dequeue the next trapped syscall. **Blocks** while no notification is
 /// queued (see the module docs for why callers must not rely on O_NONBLOCK);
-/// retries transparently on `EINTR`.
+/// retries transparently on `EINTR`. The caller must be the queue's only
+/// consumer and must have observed the fd readable first — that pairing is
+/// what makes the ioctl return without blocking.
 pub fn recv_notification(fd: RawFd) -> io::Result<Notification> {
     let mut notif = SeccompNotif::default();
     loop {

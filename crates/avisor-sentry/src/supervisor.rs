@@ -15,9 +15,11 @@
 //!                │   write notify-fd number into the shared page
 //! pidfd_getfd ──►│   (steal the notification fd remotely)
 //! Kernel::new    │   close(notify fd)   → trapped, answered CONTINUE
-//! worker pool    │   jump_to_entry()    (never returns)
-//!   9P client ═══╪══► GOFER (all host file I/O)
-//!   netstack  ═══╪══► AF_PACKET (all host network I/O, Stage 3)
+//! tokio runtime  │   jump_to_entry()    (never returns)
+//!   accept task ═╪══► one task owns the notify fd (AsyncFd)
+//!   dispatch    ═╪══► one task per notification
+//!   9P client   ═╪══► GOFER (all host file I/O)
+//!   netstack    ═╪══► AF_PACKET (all host network I/O, Stage 3)
 //! ```
 //!
 //! Design points:
@@ -31,21 +33,32 @@
 //!   themselves become virtualized socket calls.
 //! - **Ordering is deadlock-free by construction.** The child's first
 //!   post-filter syscall (`close(notify_fd)`) blocks inside the kernel until
-//!   answered; the parent steals the fd *before* starting the worker pool,
+//!   answered; the parent steals the fd *before* starting the runtime,
 //!   so the fd is guaranteed alive when `pidfd_getfd` runs, and the queued
-//!   close is answered CONTINUE once the pool starts.
+//!   close is answered CONTINUE once the accept loop runs.
 //! - **The Gofer is a separate process** forked before the sandbox; the
 //!   sandbox child closes its inherited copy of the 9P socket pre-filter.
-//! - **Worker pool with a dequeue lock** — see the Stage 1 document for why
-//!   poll+RECV is serialized behind a mutex while dispatch runs in parallel.
+//! - **One tokio multi-thread runtime services every syscall (Stage 21).**
+//!   It replaces the Stage 1 worker pool (and its poll+RECV dequeue mutex),
+//!   the pending-syscall reactor thread, and the netstack pump thread:
+//!   a single accept-loop task owns the notification fd through
+//!   `tokio::io::unix::AsyncFd` and spawns one task per notification, so
+//!   dispatch concurrency comes from the runtime's work-stealing scheduler
+//!   instead of a fixed set of blocking workers. The runtime is built in
+//!   `Sandbox::run_inner` — after every `fork` in `spawn` — because a forked
+//!   child cannot inherit live runtime worker threads. The main thread keeps
+//!   the synchronous reaper loop (`waitpid`, lifecycle, terminal restore)
+//!   and drives async shutdown through one `block_on`. The Gofer process
+//!   stays synchronous and single-threaded.
 
 use std::io;
+use std::os::fd::FromRawFd;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use avisor_abi::syscall::{
@@ -127,7 +140,7 @@ pub struct Sandbox {
     /// Managed launch socket. Present only for daemon-owned sandboxes; the
     /// direct `avisor run` path never creates or retains this descriptor.
     managed_socket: Option<std::sync::Mutex<RawFd>>,
-    /// Initial image request sent after workers are ready in managed mode.
+    /// Initial image request sent after the runtime starts in managed mode.
     managed_initial: Option<Vec<u8>>,
     /// Container-default environment inherited by managed exec processes.
     managed_envp: Vec<String>,
@@ -203,7 +216,7 @@ pub fn spawn(prepared: crate::container::Prepared) -> io::Result<Sandbox> {
 ///
 /// The returned [`Sandbox`] uses the same Sentry, Gofer, VFS, PID namespace,
 /// and network stack as [`spawn`], but its initial process is created after
-/// the worker pool starts. Later [`Sandbox::managed_exec`] calls fork more
+/// the runtime starts. Later [`Sandbox::managed_exec`] calls fork more
 /// processes from that launcher into the same virtual kernel.
 pub fn spawn_managed(prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     spawn_with_mode(prepared, true)
@@ -258,7 +271,7 @@ fn spawn_with_mode(
     for m in prepared.mounts.drain(..) {
         match m {
             crate::container::MountPlan::MaskDir { point } => {
-                match client.getattr_path(&point, false) {
+                match client.getattr_path_blocking(&point, false) {
                     Ok(stat) => {
                         let is_dir = stat
                             .get(24..28)
@@ -294,7 +307,7 @@ fn spawn_with_mode(
 
     let program = prepared.program.clone();
     const MAX_ELF: u64 = 256 * 1024 * 1024;
-    let file_bytes = match client.read_whole_file(&program, MAX_ELF) {
+    let file_bytes = match client.read_whole_file_blocking(&program, MAX_ELF) {
         Ok(b) => b,
         Err(e) => {
             kill_gofer(gofer_pid);
@@ -313,7 +326,7 @@ fn spawn_with_mode(
     let mut plan = loader::plan(&image)?;
     if let Some(interpreter) = plan.interpreter_path.as_deref() {
         let relative = interpreter.strip_prefix('/').unwrap_or(interpreter);
-        let bytes = match client.read_whole_file(relative, MAX_ELF) {
+        let bytes = match client.read_whole_file_blocking(relative, MAX_ELF) {
             Ok(b) => b,
             Err(e) => {
                 kill_gofer(gofer_pid);
@@ -510,7 +523,7 @@ fn spawn_with_mode(
     //    child; we spin (bounded) until the child publishes the fd number,
     //    then duplicate the fd out of the child with pidfd_getfd. The child
     //    cannot have closed it yet: its close(2) traps and blocks until we
-    //    answer, which only happens once the worker pool runs.
+    //    answer, which only happens once the runtime's accept loop runs.
     let result = (|| -> io::Result<(RawFd, i32)> {
         // SAFETY: pidfd_open on our live child; flags must be 0.
         let pidfd = unsafe { libc::syscall(SYS_PIDFD_OPEN, child, 0) };
@@ -647,7 +660,7 @@ fn ensure_workdir(client: &mut P9Client, cwd: &str, read_only: bool) -> io::Resu
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
             .unwrap_or(false)
     };
-    match client.getattr_path(cwd, false) {
+    match client.getattr_path_blocking(cwd, false) {
         Ok(stat) if is_dir(&stat) => return Ok(()),
         Ok(_) => {
             return Err(io::Error::new(
@@ -669,7 +682,7 @@ fn ensure_workdir(client: &mut P9Client, cwd: &str, read_only: bool) -> io::Resu
         } else {
             format!("{cur}/{comp}")
         };
-        match client.mkdir(&cur, 0o755) {
+        match client.mkdir_blocking(&cur, 0o755) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
             Err(e) => return Err(e),
@@ -684,7 +697,7 @@ fn ensure_workdir(client: &mut P9Client, cwd: &str, read_only: bool) -> io::Resu
 /// files itself). Fallback "/" like Docker when there is no entry or no
 /// passwd file (minimal rootfs).
 fn container_home(client: &mut P9Client, uid: u32) -> String {
-    let Ok(passwd) = client.read_whole_file("etc/passwd", 1024 * 1024) else {
+    let Ok(passwd) = client.read_whole_file_blocking("etc/passwd", 1024 * 1024) else {
         return "/".into();
     };
     for line in String::from_utf8_lossy(&passwd).lines() {
@@ -953,9 +966,9 @@ fn managed_child_main(
 }
 
 impl Sandbox {
-    /// Run the worker pool until the sandbox is fully reaped; returns the
-    /// init task's exit status. Shuts the Gofer down (EOF on the 9P socket)
-    /// and reaps it.
+    /// Run the Sentry's tokio runtime until the sandbox is fully reaped;
+    /// returns the init task's exit status. Shuts the Gofer down (EOF on the
+    /// 9P socket) and reaps it.
     ///
     /// Termination: the sandbox ends when the **init task has exited and the
     /// task table is empty** — fork children are reaped by their sandbox
@@ -965,8 +978,8 @@ impl Sandbox {
     /// wait for misbehaving stragglers (detached grandchildren): after the
     /// init task exits we allow a few seconds, then SIGKILL what remains —
     /// the CLI process exits right after `run` returns, which would kill
-    /// stuck workers anyway (a worker may be parked in a blocking read of a
-    /// pipe whose writer died silently).
+    /// stuck dispatch tasks anyway (one may be parked in a blocking read of
+    /// a pipe whose writer died silently).
     pub fn run(&self) -> io::Result<ExitStatus> {
         self.run_inner(None)
     }
@@ -1045,19 +1058,59 @@ impl Sandbox {
         DIE_CHILD.store(self.child_pid, Ordering::SeqCst);
         DIE_GOFER.store(self.gofer_pid, Ordering::SeqCst);
         install_die_handler();
-        let worker_count = std::thread::available_parallelism()
+        // Stage 21: ONE tokio multi-thread runtime replaces the worker pool,
+        // the reactor thread, and the pump thread. It is built here — never
+        // earlier — because every fork (Gofer, sandbox) happens in
+        // `spawn`/`spawn_gofer` before `run`: a runtime's worker threads
+        // would not survive into a forked child. Worker count mirrors the
+        // old pool sizing: Stage 14 parks readiness/signal waits in the
+        // reactor, so two executor threads cover ordinary concurrent
+        // dispatch and the cap keeps starvation tests strict.
+        let worker_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            // Stage 14 parks implemented readiness and signal waits in the
-            // reactor. Keep two workers for ordinary concurrent dispatch and
-            // cap the learning-oriented pool so starvation tests stay strict.
             .clamp(2, 8);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
+            .enable_all()
+            .build()?;
+        let handle = runtime.handle().clone();
+        // The shutdown signal comes in two shapes: the AtomicBool stays for
+        // the synchronous reaper loop on this thread, and the Notify wakes
+        // the async tasks (accept/pump/drainer) instantly instead of at
+        // their next timer tick.
         let shutdown = Arc::new(AtomicBool::new(false));
-        // Serializes poll+RECV across workers; see the module docs.
-        let recv_lock = Arc::new(std::sync::Mutex::new(()));
-        let finished = Arc::new(AtomicUsize::new(0));
-        let reactor = crate::reactor::Reactor::start(self.notify.raw(), Arc::clone(&self.kernel));
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+
+        // Switch the Gofer connection to async I/O now that a reactor
+        // exists (UnixStream::from_std needs the runtime context; the
+        // pre-fork container setup used the blocking wire — see p9client).
+        runtime.block_on(async {
+            self.kernel.gofer.lock().await.enable_async()
+        })?;
+
+        // The pending-syscall reactor (Stage 14) is now one task on the
+        // runtime; its handle keeps synchronous sends for the reaper loop.
+        let reactor = crate::reactor::Reactor::start(
+            self.notify.raw(),
+            Arc::clone(&self.kernel),
+            &handle,
+        );
         let reactor_handle = reactor.handle();
+
+        // The accept loop: ONE task owns a dup of the notification fd
+        // through AsyncFd and spawns one dispatch task per notification
+        // into a JoinSet. See `accept_loop` for the readiness invariant
+        // that makes this correct without a dequeue mutex.
+        let accept_fd = self.notify.dup()?;
+        let accept_task = handle.spawn(accept_loop(
+            accept_fd,
+            self.notify.raw(),
+            Arc::clone(&self.kernel),
+            reactor_handle.clone(),
+            Arc::clone(&shutdown),
+            Arc::clone(&shutdown_notify),
+        ));
 
         // The netstack pump (Stage 17): smoltcp is poll-driven — nothing
         // ingests frames unless the guest makes socket calls, so an inbound
@@ -1066,42 +1119,44 @@ impl Sandbox {
         // pump drives the stack on packet-fd readability plus a 10ms timer
         // tick (retransmits, delayed ACKs); parked socket waits in the
         // reactor observe the progress on their next re-check.
-        let pump = self.kernel.net.lock().unwrap().is_some().then(|| {
-            let kernel = Arc::clone(&self.kernel);
-            let shutdown = Arc::clone(&shutdown);
-            std::thread::spawn(move || {
-                while !shutdown.load(Ordering::Relaxed) {
-                    let fd = {
-                        let guard = kernel.net.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(ns) => ns.raw_fd(),
-                            None => break,
-                        }
-                    };
-                    // Wait OUTSIDE the lock so guest socket operations are
-                    // never blocked behind the pump's poll.
-                    let _ = poll_readable(fd, 10);
-                    let mut guard = kernel.net.lock().unwrap();
-                    if let Some(ns) = guard.as_mut() {
-                        ns.poll_once();
-                    }
+        let pump_task = match self.kernel.net.lock().unwrap().as_ref().map(|ns| ns.raw_fd()) {
+            Some(packet_raw) => {
+                // The AsyncFd owns a dup so it is 'static; the NetStack keeps
+                // the original (the guest can never hold either — see spawn).
+                // SAFETY: fcntl duplicates the live AF_PACKET fd; the OwnedFd
+                // closes the copy when the task ends.
+                let packet_dup = unsafe { libc::fcntl(packet_raw, libc::F_DUPFD_CLOEXEC, 0) };
+                if packet_dup < 0 {
+                    return Err(io::Error::last_os_error());
                 }
-            })
-        });
+                // SAFETY: packet_dup is a valid, owned descriptor.
+                let packet_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(packet_dup) };
+                Some(handle.spawn(netstack_pump(
+                    packet_owned,
+                    Arc::clone(&self.kernel),
+                    Arc::clone(&shutdown),
+                    Arc::clone(&shutdown_notify),
+                )))
+            }
+            None => None,
+        };
 
-        let mut workers = Vec::with_capacity(worker_count);
-        for id in 0..worker_count {
-            let notify_raw = self.notify.raw();
-            let kernel = Arc::clone(&self.kernel);
-            let shutdown = Arc::clone(&shutdown);
-            let recv_lock = Arc::clone(&recv_lock);
-            let finished = Arc::clone(&finished);
-            let reactor = reactor_handle.clone();
-            workers.push(std::thread::spawn(move || {
-                worker_loop(id, notify_raw, kernel, shutdown, recv_lock, reactor);
-                finished.fetch_add(1, Ordering::Relaxed);
-            }));
-        }
+        // The clunk drainer: OpenFile::drop can only queue fids (Drop may
+        // run on any thread, including ones with no runtime context), so a
+        // dedicated task performs the actual Tclunks against the Gofer.
+        let clunk_rx = self
+            .kernel
+            .clunk_rx
+            .lock()
+            .unwrap()
+            .take()
+            .expect("clunk receiver is taken exactly once, in run_inner");
+        let drainer_task = handle.spawn(clunk_drainer(
+            clunk_rx,
+            Arc::clone(&self.kernel),
+            Arc::clone(&shutdown),
+            Arc::clone(&shutdown_notify),
+        ));
 
         let mut initial_completion = None;
         if let (Some(request), Some(socket)) = (&self.managed_initial, &self.managed_socket) {
@@ -1362,22 +1417,71 @@ impl Sandbox {
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        // Shutdown: flag the synchronous world, wake the async tasks, then
+        // drive the whole async teardown with one block_on. Order matters:
+        // 1. the accept loop stops dequeuing and returns its JoinSet;
+        // 2. in-flight dispatches get a 2s grace to answer — after that they
+        //    are aborted, which matches the pre-tokio rule that process exit
+        //    takes genuinely stuck workers (a dispatch parked in a blocking
+        //    host read would otherwise hold the runtime open forever);
+        // 3. the reactor, pump, and drainer stop (all before the Gofer
+        //    socket closes, so none of them can be mid-9P-transaction);
+        // 4. the Gofer sees EOF and exits.
         shutdown.store(true, Ordering::Relaxed);
-        // Workers notice within their poll timeout; give them a grace period
-        // and let the process exit take any genuinely stuck ones.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while finished.load(Ordering::Relaxed) < worker_count && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        reactor.shutdown();
-        if let Some(pump) = pump {
-            // The pump notices the shutdown flag within one 10ms tick.
-            let _ = pump.join();
-        }
+        shutdown_notify.notify_waiters();
+        runtime.block_on(async {
+            // (1) The accept task returns its JoinSet once it stops
+            // accepting; it notices the Notify within one select iteration.
+            let mut join_set = match accept_task.await {
+                Ok(join_set) => join_set,
+                Err(error) => {
+                    trace!("accept task failed: {error}");
+                    return;
+                }
+            };
+            // (2) Drain in-flight dispatches with the same 2s grace the
+            // worker pool had, then abort what remains. Tasks are never
+            // aborted before this point, so a notification is always
+            // answered exactly once (or the guest is already dead).
+            let drain = async {
+                while join_set.join_next().await.is_some() {}
+            };
+            if tokio::time::timeout(Duration::from_secs(2), drain).await.is_err() {
+                trace!("dispatch grace expired; aborting stuck tasks");
+                join_set.abort_all();
+                while join_set.join_next().await.is_some() {}
+            }
+            // (3) Reactor, pump, drainer.
+            reactor.shutdown().await;
+            if let Some(pump_task) = pump_task {
+                // The pump notices the shutdown within one 10ms tick; the
+                // timeout is a backstop, after which we stop waiting (the
+                // task cannot hold anything the shutdown needs).
+                let mut pump_task = pump_task;
+                if tokio::time::timeout(Duration::from_secs(2), &mut pump_task)
+                    .await
+                    .is_err()
+                {
+                    pump_task.abort();
+                }
+            }
+            let mut drainer_task = drainer_task;
+            if tokio::time::timeout(Duration::from_secs(2), &mut drainer_task)
+                .await
+                .is_err()
+            {
+                drainer_task.abort();
+            }
+            // (4) EOF for the Gofer.
+            self.kernel.close_gofer().await;
+        });
+        // Every task was joined or aborted above; shutdown_timeout bounds the
+        // wait for any stray blocking-pool closure (a stuck host read) that
+        // cannot be aborted — process exit takes those, as before.
+        runtime.shutdown_timeout(Duration::from_secs(2));
 
         // Shut the Gofer down: closing the 9P socket gives it EOF, and it
         // exits; we reap it so no zombie outlives the sandbox.
-        self.kernel.close_gofer();
         let mut gstatus = 0;
         // SAFETY: blocking reap of our own gofer child.
         unsafe {
@@ -1415,81 +1519,282 @@ impl Sandbox {
     }
 }
 
-/// One worker's loop: acquire the dequeue lock, poll, dequeue at most one
-/// notification, release the lock, then dispatch and respond in parallel
-/// with the other workers. Exits on the shutdown flag or a dead channel.
-fn worker_loop(
-    id: usize,
+/// The Stage 21 accept loop: the single owner of the seccomp notification
+/// queue, replacing the worker pool and its poll+RECV dequeue mutex.
+///
+/// ## Why this pattern is correct
+///
+/// `SECCOMP_IOCTL_NOTIF_RECV` cannot be made reliably non-blocking
+/// (`seccomp.rs`'s module docs: it blocked despite `O_NONBLOCK` on a 5.15
+/// kernel), so the loop never calls RECV speculatively. Instead:
+///
+/// 1. `async_fd.readable().await` resolves when the kernel reports the
+///    notification fd readable — i.e. at least one notification is queued.
+/// 2. This task is the **only** consumer of the queue, so "readable" implies
+///    "the queue is non-empty for us": exactly one
+///    [`seccomp::recv_notification`] then cannot block.
+/// 3. `guard.clear_ready()` runs unconditionally after the recv attempt.
+///    AsyncFd readiness is a oneshot: re-arming on a still-readable fd fires
+///    again immediately, so a backed-up queue drains one notification per
+///    loop iteration while an empty queue pends in step 1.
+///
+/// The `AsyncFd` owns a `dup` of the notify fd (see `NotifyFd::dup`) so it
+/// is `'static`; dispatch and answer paths keep using the original
+/// `notify_raw`, whose liveness is guaranteed by the shutdown sequence:
+/// `run_inner` drains this task and its JoinSet before the `Sandbox` (owner
+/// of the `NotifyFd`) can be dropped.
+///
+/// Each notification spawns one task into a [`tokio::task::JoinSet`] that
+/// runs `kernel.dispatch` and mirrors the pre-tokio worker logic exactly:
+/// `awaiting_answer` insert/remove pairing, Immediate → answer, Pending →
+/// reactor registration with an `EINTR` answer if the reactor is gone. The
+/// loop reaps finished JoinSet entries as it goes so their metadata cannot
+/// accumulate; on shutdown it returns the JoinSet for `run_inner` to drain.
+async fn accept_loop(
+    accept_fd: NotifyFd,
     notify_raw: RawFd,
     kernel: Arc<Kernel>,
-    shutdown: Arc<AtomicBool>,
-    recv_lock: Arc<std::sync::Mutex<()>>,
     reactor: crate::reactor::ReactorHandle,
-) {
-    trace!("worker {id} started");
-    while !shutdown.load(Ordering::Relaxed) {
-        let notif = {
-            let _guard = recv_lock.lock().unwrap();
-            match poll_readable(notify_raw, 100) {
-                Ok(true) => {
-                    // Readable under the lock == a notification is queued and
-                    // no other worker can take it, so this RECV cannot block.
-                    match seccomp::recv_notification(notify_raw) {
-                        Ok(n) => Some(n),
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => None,
-                        Err(e) => {
-                            trace!("worker {id}: recv failed ({e}); exiting");
-                            return;
-                        }
-                    }
-                }
-                Ok(false) => None, // timeout: re-check shutdown
-                Err(e) => {
-                    trace!("worker {id}: poll failed ({e}); exiting");
-                    return;
-                }
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinSet<()> {
+    trace!("accept loop started");
+    // The fd must be non-blocking for tokio's reactor contract; the RECV
+    // ioctl's blocking behavior is independent of O_NONBLOCK (see
+    // seccomp.rs), and the readable-guard invariant below is what actually
+    // keeps RECV from ever blocking.
+    // SAFETY: fcntl on a live fd we own; only status flags are toggled.
+    let flags = unsafe { libc::fcntl(accept_fd.raw(), libc::F_GETFL) };
+    if flags >= 0 {
+        // SAFETY: as above.
+        unsafe { libc::fcntl(accept_fd.raw(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    // SAFETY: the AsyncFd owns the dup for its whole lifetime; nothing else
+    // performs I/O on it (RECV goes to the original fd after readiness).
+    let async_fd = match unsafe { tokio::io::unix::AsyncFd::register(accept_fd) } {
+        Ok(fd) => fd,
+        Err(error) => {
+            trace!("accept loop: AsyncFd registration failed ({error})");
+            return tokio::task::JoinSet::new();
+        }
+    };
+    let mut join_set = tokio::task::JoinSet::new();
+    // Shutdown wakeup that cannot be lost: the Notified future is enabled
+    // (registered) before the loop starts, so a notify_waiters between
+    // iterations still wakes the next select. The AtomicBool check covers
+    // the window before enable and keeps the sync/async signals in sync.
+    let shutdown_signal = shutdown_notify.notified();
+    tokio::pin!(shutdown_signal);
+    shutdown_signal.as_mut().enable();
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        // A three-way race, polled in priority order: shutdown first, then
+        // reaping finished dispatch tasks (so their metadata cannot
+        // accumulate — `pending()` when there is nothing to reap), then the
+        // notification fd itself. `select3` is this crate's plain-poll
+        // `tokio::select!` (tokio's `macros` feature is deliberately off —
+        // see reactor.rs); the losing futures are dropped, which is safe
+        // for all three (see `select2`'s contract).
+        let reap = async {
+            if join_set.is_empty() {
+                std::future::pending::<()>().await;
+            } else {
+                let _ = join_set.join_next().await;
             }
-        }; // lock released here
-        if let Some(notif) = notif {
-            // Stage 17: mark the task as awaiting its answer. The signal
-            // layer must not kick it with a real SIGWINCH — this answer
-            // path (or the reactor, once the notification is transferred)
-            // delivers pending signals already, and a real signal during a
-            // seccomp wait breaks the guest syscall with a spurious EINTR.
-            kernel
-                .awaiting_answer
-                .lock()
-                .unwrap()
-                .insert(notif.pid as i32);
-            match kernel.dispatch(&notif) {
-                crate::reactor::DispatchResult::Immediate(response) => {
-                    answer(notify_raw, notif.id, response);
-                    kernel
-                        .awaiting_answer
-                        .lock()
-                        .unwrap()
-                        .remove(&(notif.pid as i32));
-                }
-                crate::reactor::DispatchResult::Pending(pending) => {
-                    if reactor.register(notif.id, pending).is_err() {
-                        answer(
-                            notify_raw,
-                            notif.id,
-                            Response::ReturnErrno(avisor_abi::errno::EINTR),
-                        );
-                        kernel
-                            .awaiting_answer
-                            .lock()
-                            .unwrap()
-                            .remove(&(notif.pid as i32));
+        };
+        let ready = async_fd.readable();
+        match crate::reactor::select3(shutdown_signal.as_mut(), reap, ready).await {
+            crate::reactor::Either3::First(_) => break,
+            crate::reactor::Either3::Second(_) => {}
+            crate::reactor::Either3::Third(ready) => {
+                let mut guard = match ready {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        trace!("accept loop: readiness error ({error}); stopping");
+                        break;
                     }
-                    // On successful registration the reactor owns the answer
-                    // and removes the mark when it responds.
+                };
+                // The wakeup is edge-triggered (tokio's AsyncFd); confirm
+                // with a level-triggered, zero-timeout poll(2) that a
+                // notification really is queued before the RECV. RECV blocks
+                // uninterruptibly on an empty queue (seccomp.rs's O_NONBLOCK
+                // note), and an edge without a queued notification — observed
+                // in practice with a ptrace-traced child holding an
+                // unanswered notification — must never reach it: a blocked
+                // RECV pins this executor worker and wedges the whole accept
+                // loop (and with it, dispatch). This is exactly the pre-tokio
+                // worker's poll-then-RECV discipline, with AsyncFd as the
+                // wakeup instead of a 100ms poll timeout.
+                if !poll_readable(notify_raw, 0).unwrap_or(false) {
+                    guard.clear_ready();
+                    continue;
+                }
+                // Single consumer + confirmed non-empty queue ⇒ this RECV
+                // returns immediately (see the function docs).
+                match seccomp::recv_notification(notify_raw) {
+                    Ok(notif) => {
+                        let kernel = Arc::clone(&kernel);
+                        let reactor = reactor.clone();
+                        join_set.spawn(async move {
+                            // Stage 17: mark the task as awaiting its answer.
+                            // The signal layer must not kick it with a real
+                            // SIGWINCH — this answer path (or the reactor,
+                            // once the notification is transferred) delivers
+                            // pending signals already, and a real signal
+                            // during a seccomp wait breaks the guest syscall
+                            // with a spurious EINTR.
+                            kernel
+                                .awaiting_answer
+                                .lock()
+                                .unwrap()
+                                .insert(notif.pid as i32);
+                            match kernel.dispatch(&notif).await {
+                                crate::reactor::DispatchResult::Immediate(response) => {
+                                    answer(notify_raw, notif.id, response);
+                                    kernel
+                                        .awaiting_answer
+                                        .lock()
+                                        .unwrap()
+                                        .remove(&(notif.pid as i32));
+                                }
+                                crate::reactor::DispatchResult::Pending(pending) => {
+                                    if reactor.register(notif.id, pending).is_err() {
+                                        answer(
+                                            notify_raw,
+                                            notif.id,
+                                            Response::ReturnErrno(avisor_abi::errno::EINTR),
+                                        );
+                                        kernel
+                                            .awaiting_answer
+                                            .lock()
+                                            .unwrap()
+                                            .remove(&(notif.pid as i32));
+                                    }
+                                    // On successful registration the reactor
+                                    // owns the answer and removes the mark
+                                    // when it responds.
+                                }
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        // EINTR is retried inside recv_notification; anything
+                        // left (EBADF at teardown) means the listener is
+                        // going away — stop accepting, like a dead worker.
+                        trace!("accept loop: recv failed ({error}); stopping");
+                        guard.clear_ready();
+                        break;
+                    }
+                }
+                // Unconditional re-arm: a still-readable fd fires again
+                // immediately (draining a backlog one per iteration); an
+                // empty queue pends until the next notification.
+                guard.clear_ready();
+            }
+        }
+    }
+    trace!("accept loop stopped");
+    join_set
+}
+
+/// The netstack pump as a tokio task (was a dedicated OS thread). Drives
+/// smoltcp on packet-fd readability plus the 10ms retransmit/ACK tick,
+/// exactly like the thread did; the wait happens strictly OUTSIDE the
+/// netstack lock so guest socket operations are never blocked behind the
+/// pump (the same discipline the thread version documented).
+async fn netstack_pump(
+    packet_fd: std::os::fd::OwnedFd,
+    kernel: Arc<Kernel>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) {
+    use std::os::fd::AsRawFd;
+    let packet_raw = packet_fd.as_raw_fd();
+    // SAFETY: fcntl on a live fd owned by this task; only status flags are
+    // toggled (tokio's reactor contract wants O_NONBLOCK).
+    let flags = unsafe { libc::fcntl(packet_raw, libc::F_GETFL) };
+    if flags >= 0 {
+        // SAFETY: as above.
+        unsafe { libc::fcntl(packet_raw, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    // SAFETY: the AsyncFd owns the packet-fd dup for its whole lifetime;
+    // the NetStack's own descriptor is never touched through this task.
+    let packet_fd = match unsafe { tokio::io::unix::AsyncFd::register(packet_fd) } {
+        Ok(fd) => fd,
+        Err(error) => {
+            trace!("netstack pump: AsyncFd registration failed ({error})");
+            return;
+        }
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    let shutdown_signal = shutdown_notify.notified();
+    tokio::pin!(shutdown_signal);
+    shutdown_signal.as_mut().enable();
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        match crate::reactor::select3(shutdown_signal.as_mut(), tick.tick(), packet_fd.readable())
+            .await
+        {
+            crate::reactor::Either3::First(_) => break,
+            crate::reactor::Either3::Second(_) => poll_netstack(&kernel),
+            crate::reactor::Either3::Third(ready) => {
+                match ready {
+                    Ok(mut guard) => guard.clear_ready(),
+                    Err(error) => {
+                        trace!("netstack pump: readiness error ({error}); stopping");
+                        break;
+                    }
+                }
+                poll_netstack(&kernel);
+            }
+        }
+    }
+}
+
+/// One pump iteration: ingest/transmit whatever the stack has ready. CPU
+/// bound and fast, so it runs inline on the executor; the lock is never held
+/// across a wait (see `netstack_pump`).
+fn poll_netstack(kernel: &Kernel) {
+    let mut guard = kernel.net.lock().unwrap();
+    if let Some(ns) = guard.as_mut() {
+        ns.poll_once();
+    }
+}
+
+/// The clunk drainer (Stage 21): receives fids queued by `OpenFile::drop`
+/// and issues the real `Tclunk` against the Gofer. Drop may fire on any
+/// thread — a dispatch task, the reactor task, the main reaper thread —
+/// and cannot lock the async gofer mutex, so the queue decouples the two.
+async fn clunk_drainer(
+    mut clunk_rx: tokio::sync::mpsc::UnboundedReceiver<u32>,
+    kernel: Arc<Kernel>,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) {
+    let shutdown_signal = shutdown_notify.notified();
+    tokio::pin!(shutdown_signal);
+    shutdown_signal.as_mut().enable();
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        match crate::reactor::select2(shutdown_signal.as_mut(), clunk_rx.recv()).await {
+            crate::reactor::Either2::First(_) => break,
+            crate::reactor::Either2::Second(fid) => {
+                let Some(fid) = fid else { break };
+                let mut gofer = kernel.gofer.lock().await;
+                // Mirror the pre-tokio Drop's liveness check: once the
+                // connection is closed (shutdown), fids die with it.
+                if gofer.is_open() {
+                    let _ = gofer.clunk(fid).await;
                 }
             }
         }
     }
-    trace!("worker {id} stopped");
 }
 
 /// Send a response, tolerating the child having died in the meantime (see
