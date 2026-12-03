@@ -60,6 +60,25 @@ pub fn open_path(
 /// `newfstatat` on a synthetic path: a directory stat for directories, a
 /// regular-file stat for files, a char-device stat for /dev nodes.
 pub fn stat_path(k: &Kernel, t: &Task, kind: SynthKind, rel: &str, statbuf: u64) -> Response {
+    let st = match stat_of(k, t, kind, rel) {
+        Ok(st) => st,
+        Err(e) => return Response::ReturnErrno(e),
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(&st as *const libc::stat as *const u8, size_of::<libc::stat>())
+    };
+    match child_mem::write(t.mem_pid(), statbuf, bytes) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// The `struct stat` for a synthetic path (shared by `newfstatat` above and
+/// `statx` in `crate::fsops`).
+///
+/// # Errors
+/// `ENOENT` for paths that do not exist in the synthetic filesystem.
+pub(crate) fn stat_of(k: &Kernel, t: &Task, kind: SynthKind, rel: &str) -> Result<libc::stat, i32> {
     // SAFETY: zeroed stat is a valid value to fill fields of.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if is_dir(kind, rel) {
@@ -74,26 +93,17 @@ pub fn stat_path(k: &Kernel, t: &Task, kind: SynthKind, rel: &str, statbuf: u64)
     } else if kind == SynthKind::Dev {
         // /dev/null, /dev/zero, /dev/tty are character devices.
         if !matches!(rel, "null" | "zero" | "tty") {
-            return Response::ReturnErrno(errno::ENOENT);
+            return Err(errno::ENOENT);
         }
         st.st_mode = libc::S_IFCHR as libc::mode_t | 0o666;
         st.st_nlink = 1;
     } else {
-        let content = match generate(k, t, kind, rel) {
-            Ok(c) => c,
-            Err(e) => return Response::ReturnErrno(e),
-        };
+        let content = generate(k, t, kind, rel)?;
         st.st_mode = libc::S_IFREG as libc::mode_t | 0o444;
         st.st_size = content.len() as i64;
         st.st_nlink = 1;
     }
-    let bytes = unsafe {
-        std::slice::from_raw_parts(&st as *const libc::stat as *const u8, size_of::<libc::stat>())
-    };
-    match child_mem::write(t.mem_pid(), statbuf, bytes) {
-        Ok(()) => Response::ReturnValue(0),
-        Err(e) => Response::ReturnErrno(errno_of(&e)),
-    }
+    Ok(st)
 }
 
 /// `readlinkat` on a synthetic path (only `/proc/*/exe` is a link).
@@ -216,6 +226,15 @@ fn status(t: &Task) -> Vec<u8> {
     out.push_str(&format!("Name:\t{}\n", exe.rsplit('/').next().unwrap_or("?")));
     out.push_str(&format!("Pid:\t{}\n", t.real_tgid));
     out.push_str(&format!("PPid:\t{}\n", ppid_of(t.real_tgid).unwrap_or(0)));
+    // Stage 17: the virtual credentials, in the kernel's r/e/s/fs order —
+    // `ps -o user`, systemd, and friends read these.
+    {
+        let c = t.proc_.creds.lock().unwrap();
+        out.push_str(&format!("Uid:\t{}\t{}\t{}\t{}\n", c.ruid, c.euid, c.suid, c.fsuid));
+        out.push_str(&format!("Gid:\t{}\t{}\t{}\t{}\n", c.rgid, c.egid, c.sgid, c.fsgid));
+        let groups: Vec<String> = c.groups.iter().map(u32::to_string).collect();
+        out.push_str(&format!("Groups:\t{}\n", groups.join("\t")));
+    }
     // Single-threaded reporting (thread support is minimal in Stage 4).
     out.push_str("Threads:\t1\n");
     out.push_str(&format!("SigQ:\t0/{}\n", i32::MAX));

@@ -63,6 +63,13 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   POSIX. Dup'd stdio fds (virtual number ≠ host number) cannot CONTINUE;
   the supervisor services those (terminal ioctls included), which is also
   how a dup'd tty fd answers `TIOCGPGRP` correctly.
+- **Terminal structures use the kernel wire ABI.** On x86-64, `TCGETS` and
+  `TCSETS*` exchange a 36-byte structure with 19 control characters. Glibc's
+  public `struct termios` is 60 bytes with 32 control characters and explicit
+  speed fields. Supervisor-side terminal handling translates between these
+  layouts; copying the libc structure directly would overwrite a guest's
+  kernel-sized buffer. `TCSETS*` starts from the current host termios so
+  host-only control-character slots and speed fields remain unchanged.
 - **`getpgrp` (nr 111) is CONTINUE'd** — busybox compares `tcgetpgrp`
   against it during job-control init; the default `ENOSYS` arm sent it down
   the self-`SIGTTIN` path.

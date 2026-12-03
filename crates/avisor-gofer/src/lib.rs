@@ -160,47 +160,57 @@ fn log_line(msg: &str) {
 }
 
 /// The Gofer's real ids, captured before any namespace setup, and whether
-/// the namespace pivot is active. Inside the user namespace only uid 0 is
-/// mapped (to the real uid outside), so chown/stat uids are translated at
-/// the 9P boundary: the guest sees its own files as its own, host-root
-/// files as root — and chown to anything but the real ids is EPERM, exactly
-/// like an unprivileged native process.
+/// the namespace pivot is active. Stage 17 (rootless container): the guest
+/// is presented as ROOT, so file ownership is translated at the 9P boundary
+/// — files the real user owns appear as 0:0, and everything else (host-root
+/// files, other users) appears as the overflow id 65534. Inside the user
+/// namespace this is nearly free: the kernel already maps ns-0 ↔ real uid,
+/// so the ns ids pass through as-is; without the namespace the Gofer
+/// translates explicitly. chown accepts only virtual 0 (mapped back to what
+/// the kernel will accept) — anything else is EPERM, exactly like rootless
+/// podman chowning to an unmapped uid.
 static REAL_UID: AtomicU32 = AtomicU32::new(0);
 static REAL_GID: AtomicU32 = AtomicU32::new(0);
 static NAMESPACED: AtomicBool = AtomicBool::new(false);
 
-/// Translate a chown target uid/gid for the namespace: the real id becomes
-/// 0 (ns root, which IS the real id outside); anything else is EPERM.
+/// Translate a guest chown target uid/gid to what the host kernel accepts:
+/// virtual 0 (root) becomes the id that IS the real user (ns 0 inside the
+/// namespace, the real id outside it); -1 stays "unchanged"; any other
+/// virtual id is unmapped in a rootless container — EPERM.
 fn chown_target(id: u32, real: u32) -> io::Result<u32> {
-    if !NAMESPACED.load(Ordering::Relaxed) {
-        return Ok(id);
-    }
     if id == u32::MAX {
         return Ok(id); // -1: leave unchanged
     }
-    if id == real {
-        return Ok(0);
+    if id == 0 {
+        return Ok(if NAMESPACED.load(Ordering::Relaxed) { 0 } else { real });
     }
     Err(io::Error::from_raw_os_error(libc::EPERM))
 }
 
-/// Translate a stat uid/gid for the guest: ns root (0) is the real id,
-/// the overflow uid (65534, unmapped host ids) is root (0).
+/// Translate a stat uid/gid for the guest's rootless view: the id that IS
+/// the real user appears as 0 (the guest's root); every other id appears as
+/// the overflow id 65534 (nobody) — honest for host-root files and other
+/// users, which the guest cannot act as anyway.
 fn stat_id(id: u32, real: u32) -> u32 {
-    if !NAMESPACED.load(Ordering::Relaxed) {
-        return id;
-    }
-    match id {
-        0 => real,
-        65534 => 0,
-        other => other,
+    if NAMESPACED.load(Ordering::Relaxed) {
+        // The namespace already did the work: ns 0 IS the real user, and
+        // unmapped host ids already read as the overflow id.
+        match id {
+            0 => 0,
+            _ => 65534,
+        }
+    } else {
+        match id {
+            id if id == real => 0,
+            _ => 65534,
+        }
     }
 }
 
 /// Rewrite st_uid/st_gid in a raw 144-byte x86_64 `struct stat` for the
 /// guest's view (see [`stat_id`]).
 fn translate_stat(stat: &mut [u8]) {
-    if !NAMESPACED.load(Ordering::Relaxed) || stat.len() < 36 {
+    if stat.len() < 36 {
         return;
     }
     let uid = u32::from_le_bytes(stat[28..32].try_into().unwrap());

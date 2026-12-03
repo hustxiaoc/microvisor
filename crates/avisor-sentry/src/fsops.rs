@@ -555,7 +555,11 @@ pub fn sys_syncfs(k: &Kernel) -> Response {
 /// itself — for stdio that means CONTINUE, so the kernel fstats the real fd.
 pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: u64, out: u64) -> Response {
     const STATX_SYNC_TYPE: u64 = 0x6000; // ASYNC | FORCE_SYNC | DONT_SYNC
-    if flags & !(AT_SYMLINK_NOFOLLOW as u64 | AT_EMPTY_PATH as u64 | STATX_SYNC_TYPE) != 0 {
+    // AT_NO_AUTOMOUNT (0x800) is what glibc's lstat passes on modern
+    // systems; automounts do not exist in the virtual VFS, so it is a
+    // documented no-op (its absence here broke `ls -l` — Stage 17).
+    const AT_NO_AUTOMOUNT: u64 = 0x800;
+    if flags & !(AT_SYMLINK_NOFOLLOW as u64 | AT_EMPTY_PATH as u64 | STATX_SYNC_TYPE | AT_NO_AUTOMOUNT) != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
     if out == 0 {
@@ -583,6 +587,38 @@ pub fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: 
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
+        if let Some((kind, rel)) = k.synth_of(&resolved) {
+            // Synthetic mounts: the same stat rules newfstatat uses.
+            return match crate::procfs::stat_of(k, t, kind, &rel) {
+                Ok(st) => {
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            &st as *const libc::stat as *const u8,
+                            size_of::<libc::stat>(),
+                        )
+                    };
+                    let statx = statx_of_stat(bytes);
+                    match child_mem::write(t.mem_pid(), out, &statx) {
+                        Ok(()) => Response::ReturnValue(0),
+                        Err(e) => Response::ReturnErrno(errno_of(&e)),
+                    }
+                }
+                Err(e) => Response::ReturnErrno(e),
+            };
+        }
+        if let Some(special) = k.special_file_of(&resolved) {
+            // Stage 16 container files: bind file → ro regular file; mask →
+            // the /dev/null char device (mirrors newfstatat).
+            let bytes = match special {
+                Ok(content) => crate::handlers::fake_stat(libc::S_IFREG | 0o444, content.len() as u64),
+                Err(()) => crate::handlers::fake_stat(libc::S_IFCHR | 0o666, 0),
+            };
+            let statx = statx_of_stat(&bytes);
+            return match child_mem::write(t.mem_pid(), out, &statx) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            };
+        }
         if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
             return match fs.lookup(&rel) {
                 Ok(Some(node)) => {

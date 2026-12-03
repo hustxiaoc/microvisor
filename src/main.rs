@@ -52,6 +52,8 @@ fn print_usage() {
          \x20   --env K=V           set/override an environment variable (repeatable)\n\
          \x20   --env-clear         start from an empty env (a default PATH is seeded)\n\
          \x20   --workdir DIR       initial working directory (created when missing)\n\
+         \x20   --user UID[:GID]    initial virtual user (default 0:0 — rootless root;\n\
+         \x20                       the host side always stays unprivileged)\n\
          \x20   --read-only         read-only root: mutations fail with EROFS\n\
          \x20   --tmpfs PATH        mount an empty tmpfs at PATH (repeatable)\n\
          \x20   --mask PATH         mask a path: dir -> empty ro tmpfs, file -> /dev/null\n\
@@ -156,6 +158,10 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
             }
             Some("--workdir") => {
                 spec.cwd = value!(args).clone();
+                args = &args[2..];
+            }
+            Some("--user") => {
+                spec.user = Some(value!(args).clone());
                 args = &args[2..];
             }
             Some("--read-only") => {

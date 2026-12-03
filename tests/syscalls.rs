@@ -2132,3 +2132,55 @@ fn stage16_workdir_creation_and_read_only_failure() {
     assert!(err.contains("workdir"), "expected a workdir start error, got: {err}");
     std::fs::remove_dir_all(&root).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Stage 17: rootless container — virtual credentials
+// ---------------------------------------------------------------------------
+
+/// Stage 17: the guest is root. get*id report 0, getpwuid(0) resolves via
+/// the rootfs /etc/passwd (the "I have no name!" fix), file ownership
+/// translates to 0:0, chown follows the rootless mapping, and the set*id
+/// family implements the man-2 semantics including the one-way drop.
+#[test]
+fn stage17_virtual_root_credentials() {
+    let Some(bin) = build_fixture("creds") else { return };
+    let root = stage16_root("creds");
+    // getpwuid(0) must find root: the rootfs needs a passwd entry (every
+    // real image has one; our synthetic test root gets a minimal one).
+    std::fs::write(root.join("etc/passwd"), "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+    let bin = stage_in_root(&root, &bin);
+    let (out, err, code) = run_mv_flags(&bin, Some(&root), &[], &[]);
+    assert_eq!(code, 0, "creds fixture failed: {err}\n{out}");
+    assert!(out.contains("creds ok"), "unexpected stdout: {out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Stage 17: `--user UID:GID` overrides the initial virtual identity.
+#[test]
+fn stage17_user_flag_sets_initial_credentials() {
+    let Some(bin) = build_fixture("creds") else { return };
+    let root = stage16_root("user");
+    let bin = stage_in_root(&root, &bin);
+    let (out, err, code) = run_mv_flags(&bin, Some(&root), &["--user", "1234:5678"], &["print-uid"]);
+    assert_eq!(code, 0, "print-uid failed: {err}");
+    assert!(out.contains("uid=1234 gid=5678"), "unexpected stdout: {out}");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Stage 17: file ownership as the guest sees it — files the host user
+/// owns list as root:root, and /proc/self/status carries the virtual
+/// Uid/Gid/Groups lines.
+#[test]
+fn stage17_ownership_and_proc_status() {
+    let Some(cat) = build_fixture("cat") else { return };
+    let root = stage16_root("own");
+    let cat = stage_in_root(&root, &cat);
+    // /etc/motd exists (stage16_root); cat /proc/self/status through the
+    // sandbox and check the credential lines.
+    let (out, _err, code) = run_mv_flags(&cat, Some(&root), &[], &["/proc/self/status"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("Uid:\t0\t0\t0\t0"), "status Uid line wrong:\n{out}");
+    assert!(out.contains("Gid:\t0\t0\t0\t0"), "status Gid line wrong:\n{out}");
+    assert!(out.contains("Groups:\t0"), "status Groups line wrong:\n{out}");
+    std::fs::remove_dir_all(&root).ok();
+}

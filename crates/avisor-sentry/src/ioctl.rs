@@ -66,6 +66,14 @@ const FIONBIO: u64 = 0x5421;
 /// Async I/O notification — accepted as a no-op (we never send SIGIO).
 const FIOASYNC: u64 = 0x5452;
 
+/// Number of control characters in Linux's x86-64 `TCGETS` wire structure.
+///
+/// This is deliberately not `libc::NCCS`: glibc exposes 32 entries in its
+/// userspace `struct termios`, while the kernel ioctl ABI contains 19.
+const KERNEL_NCCS: usize = 19;
+/// Size of the x86-64 kernel `struct termios` consumed by `TCGETS`/`TCSETS`.
+const KERNEL_TERMIOS_SIZE: usize = 4 * 4 + 1 + KERNEL_NCCS;
+
 /// The terminal requests that stdio/real fds may CONTINUE to the host. The
 /// guest cannot execute any other ioctl against a host fd: everything
 /// outside this list is answered `ENOTTY` without touching the kernel.
@@ -310,6 +318,45 @@ fn read_i32(t: &Task, ptr: u64) -> Result<i32, i32> {
     Ok(i32::from_le_bytes(raw.try_into().unwrap()))
 }
 
+/// Encode glibc's host-side `struct termios` as Linux's 36-byte x86-64
+/// `TCGETS` structure.
+///
+/// The syscall ABI is four little-endian `tcflag_t` values, one line byte,
+/// and 19 control-character bytes. It does not contain glibc's additional
+/// 13 control-character slots or its input/output speed fields. Copying a
+/// Rust `libc::termios` directly would therefore overwrite 24 bytes beyond
+/// the guest-provided kernel buffer.
+fn encode_kernel_termios(term: &libc::termios) -> [u8; KERNEL_TERMIOS_SIZE] {
+    let mut raw = [0u8; KERNEL_TERMIOS_SIZE];
+    raw[0..4].copy_from_slice(&term.c_iflag.to_le_bytes());
+    raw[4..8].copy_from_slice(&term.c_oflag.to_le_bytes());
+    raw[8..12].copy_from_slice(&term.c_cflag.to_le_bytes());
+    raw[12..16].copy_from_slice(&term.c_lflag.to_le_bytes());
+    raw[16] = term.c_line;
+    raw[17..].copy_from_slice(&term.c_cc[..KERNEL_NCCS]);
+    raw
+}
+
+/// Merge one Linux x86-64 kernel `struct termios` into a host libc termios.
+///
+/// Starting from `tcgetattr(3)` preserves host-only control-character slots
+/// and the speed fields that the 36-byte `TCSETS` ABI does not carry.
+fn apply_kernel_termios(raw: &[u8], term: &mut libc::termios) {
+    let flag = |offset: usize| {
+        u32::from_le_bytes(
+            raw[offset..offset + 4]
+                .try_into()
+                .expect("kernel termios flag"),
+        )
+    };
+    term.c_iflag = flag(0);
+    term.c_oflag = flag(4);
+    term.c_cflag = flag(8);
+    term.c_lflag = flag(12);
+    term.c_line = raw[16];
+    term.c_cc[..KERNEL_NCCS].copy_from_slice(&raw[17..]);
+}
+
 /// Perform one terminal ioctl on the host `/dev/tty` fd on the guest's
 /// behalf (`FdEntry::Tty`). The data structures cross the boundary through
 /// child memory; the requests are exactly the [`TERMINAL_CONTINUE`] set —
@@ -329,25 +376,23 @@ fn tty_ioctl_via_host(t: &Task, host_fd: i32, request: u64, arg: u64) -> Respons
             if unsafe { libc::tcgetattr(host_fd, &mut term) } != 0 {
                 return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
             }
-            // SAFETY: reading the bytes of a valid termios.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    &term as *const libc::termios as *const u8,
-                    size_of::<libc::termios>(),
-                )
-            };
-            match child_mem::write(t.mem_pid(), arg, bytes) {
+            let wire = encode_kernel_termios(&term);
+            match child_mem::write(t.mem_pid(), arg, &wire) {
                 Ok(()) => Response::ReturnValue(0),
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
             }
         }
         TCSETS | TCSETSW | TCSETSF => {
-            let raw = match child_mem::read(t.mem_pid(), arg, size_of::<libc::termios>() as u64) {
+            let raw = match child_mem::read(t.mem_pid(), arg, KERNEL_TERMIOS_SIZE as u64) {
                 Ok(b) => b,
                 Err(e) => return Response::ReturnErrno(errno_of(&e)),
             };
-            // SAFETY: the buffer holds exactly one termios read from the child.
-            let term: libc::termios = unsafe { std::ptr::read(raw.as_ptr().cast()) };
+            // SAFETY: zeroed termios is a valid out-buffer; tcgetattr fills it.
+            let mut term: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(host_fd, &mut term) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            apply_kernel_termios(&raw, &mut term);
             let action = match request {
                 TCSETS => libc::TCSANOW,
                 TCSETSW => libc::TCSADRAIN,

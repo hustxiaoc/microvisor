@@ -77,16 +77,19 @@ int main(void) {
     sp.sched_priority = 0;
     if (sched_setparam(0, &sp) != 0) return 21;
 
-    // 6. capabilities: none held, none grantable. (glibc has no capget
-    // wrapper; go through the syscall directly.)
+    // 6. capabilities (Stage 17): the guest is root, so capget reports the
+    // full set effective+permitted (inheritable stays empty), and capset is
+    // accepted for root. (glibc has no capget wrapper; syscall directly.)
     struct __user_cap_header_struct hdr = {_LINUX_CAPABILITY_VERSION_3, 0};
     struct __user_cap_data_struct data[2];
     memset(data, 0xff, sizeof data);
     if (syscall(SYS_capget, &hdr, data) != 0) return 22;
-    if (data[0].effective || data[0].permitted || data[0].inheritable) return 23;
-    if (data[1].effective || data[1].permitted || data[1].inheritable) return 24;
+    if (data[0].effective != 0xffffffffu || data[0].permitted != 0xffffffffu) return 23;
+    if (data[0].inheritable) return 23;
+    if (data[1].effective != 0x1ffu || data[1].permitted != 0x1ffu) return 24;
+    if (data[1].inheritable) return 24;
     data[0].effective = 1;
-    if (syscall(SYS_capset, &hdr, data) != -1 || errno != EPERM) return 25;
+    if (syscall(SYS_capset, &hdr, data) != 0) return 25;
     memset(data, 0, sizeof data);
     if (syscall(SYS_capset, &hdr, data) != 0) return 26;
 
@@ -98,9 +101,12 @@ int main(void) {
     if (setpriority(PRIO_PROCESS, 0, 25) != -1 || errno != EINVAL) return 30;
     if (setpriority(PRIO_PROCESS, 0, 0) != 0) return 31;
 
-    // 8. credentials: only the real ids are settable.
-    if (setuid(getuid()) != 0) return 32;
-    if (setuid(0) != -1 || errno != EPERM) return 33;
+    // 8. credentials (Stage 17): the guest is root — its own ids are 0 and
+    // set*id to them succeeds. (The full set*id semantics live in the
+    // Stage 17 creds fixture.)
+    if (getuid() != 0 || getgid() != 0) return 32;
+    if (setuid(getuid()) != 0) return 33;
+    if (setuid(0) != 0) return 34;
     if (setgid(getgid()) != 0) return 34;
 
     // 9. select: readiness and timeout.

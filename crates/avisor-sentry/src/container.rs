@@ -117,6 +117,10 @@ pub struct ContainerSpec {
     /// Paths to mask, runc-style: a directory becomes an empty read-only
     /// tmpfs, a file reads as /dev/null.
     pub masked: Vec<String>,
+    /// The initial virtual user, `UID[:GID]` numeric form (Stage 17).
+    /// Default `0:0` — the rootless-container presentation: the guest is
+    /// root while the host side stays the unprivileged real user.
+    pub user: Option<String>,
     /// The program to run, as a container path.
     pub program: String,
     /// argv for the program.
@@ -144,6 +148,8 @@ pub struct Prepared {
     pub identity: Identity,
     /// Read-only root policy.
     pub read_only: bool,
+    /// The initial virtual credentials (Stage 17).
+    pub creds: crate::task::Creds,
     /// Mounts to install into the VFS at kernel construction, in order.
     /// `masked` paths appear here as [`MountPlan::MaskDir`] placeholders —
     /// `spawn` reclassifies file masks to [`MountPlan::NullMask`] once the
@@ -187,6 +193,21 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
             return Err(bad(format!("--env expects K=V, got {kv:?}")));
         }
     }
+    // Stage 17: the initial virtual user, numeric `UID[:GID]` (names would
+    // need the rootfs's /etc/passwd, which only the Gofer can read later).
+    let creds = match &spec.user {
+        None => crate::task::Creds::root(0, 0),
+        Some(s) => {
+            let (uid, gid) = match s.split_once(':') {
+                Some((u, g)) => (u, g),
+                None => (s.as_str(), s.as_str()),
+            };
+            let parse = |v: &str, what: &str| {
+                v.parse::<u32>().map_err(|_| bad(format!("--user {what} must be numeric, got {v:?}")))
+            };
+            crate::task::Creds::root(parse(uid, "uid")?, parse(gid, "gid")?)
+        }
+    };
 
     // The environment: inherited unless cleared, then overrides on top.
     // Docker seeds a default PATH for an empty environment; without one,
@@ -249,6 +270,7 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         cwd,
         identity,
         read_only: spec.read_only,
+        creds,
         mounts,
         net: spec.net.clone(),
     })

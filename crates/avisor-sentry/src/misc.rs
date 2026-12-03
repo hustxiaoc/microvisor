@@ -359,8 +359,10 @@ pub fn sys_sched_setscheduler() -> Response {
     Response::ReturnValue(0)
 }
 
-/// `capget(hdrp, datap)` — the sandbox holds no capabilities; report zeros
-/// in the caller's wire format (v1: one triplet, v2/v3: two).
+/// `capget(hdrp, datap)` — capabilities derive from the virtual euid
+/// (Stage 17): root reports the full set effective+permitted (what a fresh
+/// native root process holds), non-root reports none. Individual cap sets
+/// are not tracked (see capset).
 pub fn sys_capget(t: &Task, hdrp: u64, datap: u64) -> Response {
     let hdr = match child_mem::read(t.mem_pid(), hdrp, 8) {
         Ok(b) => b,
@@ -372,14 +374,29 @@ pub fn sys_capget(t: &Task, hdrp: u64, datap: u64) -> Response {
         0x2007_1026 | 0x2008_0522 => 6, // VERSION_2 / VERSION_3
         _ => return Response::ReturnErrno(errno::EINVAL),
     };
-    match child_mem::write(t.mem_pid(), datap, &vec![0u8; words * 4]) {
+    let root = t.proc_.creds.lock().unwrap().is_root();
+    let mut out = vec![0u8; words * 4];
+    if root {
+        // effective + permitted = CAP_FULL_SET (0..=40); inheritable stays 0.
+        // v1: words [eff, perm, inh]; v2/v3: [eff_lo, perm_lo, inh_lo,
+        // eff_hi, perm_hi, inh_hi] — caps 0..=40 span both halves.
+        out[0..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        out[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        if words == 6 {
+            out[12..16].copy_from_slice(&0x1ffu32.to_le_bytes());
+            out[16..20].copy_from_slice(&0x1ffu32.to_le_bytes());
+        }
+    }
+    match child_mem::write(t.mem_pid(), datap, &out) {
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
     }
 }
 
-/// `capset(hdrp, datap)` — only the all-zero set is accepted (granting
-/// capabilities would need CAP_SETPCAP; the sandbox has none).
+/// `capset(hdrp, datap)` — accepted but not tracked (documented): root may
+/// "set" anything (the set is derived from the euid at capget time), and a
+/// non-root caller may only set the empty set — the pre-Stage-17 rule,
+/// which is also what an unprivileged native process gets.
 pub fn sys_capset(t: &Task, hdrp: u64, datap: u64) -> Response {
     let hdr = match child_mem::read(t.mem_pid(), hdrp, 8) {
         Ok(b) => b,
@@ -395,7 +412,7 @@ pub fn sys_capset(t: &Task, hdrp: u64, datap: u64) -> Response {
         Ok(b) => b,
         Err(e) => return Response::ReturnErrno(errno_of(&e)),
     };
-    if data.iter().any(|&b| b != 0) {
+    if data.iter().any(|&b| b != 0) && !t.proc_.creds.lock().unwrap().is_root() {
         return Response::ReturnErrno(errno::EPERM);
     }
     Response::ReturnValue(0)
@@ -434,78 +451,257 @@ pub fn sys_setpriority(prio: u64) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// credentials
+// credentials (Stage 17: the virtual rootless-container model)
 // ---------------------------------------------------------------------------
+//
+// Every handler below operates on `Process.creds` — the virtual identity the
+// guest lives with (root by default). The host kernel never sees any of it:
+// host-side operations keep the Sentry's real unprivileged ids, and the
+// Gofer translates file ownership at the 9P boundary. The permission rules
+// mirror `man 2 setuid`/`setreuid`/`setresuid` exactly, keyed on the virtual
+// EFFECTIVE uid, so privilege-drop sequences (`setresuid(1000,1000,1000)`)
+// behave like native — including losing the right to go back.
 
-/// The sandbox's real ids, read once from the Sentry process (the sandbox
-/// tree shares them — there is no user namespace).
-fn real_ids() -> (u32, u32) {
-    // SAFETY: getuid/getgid cannot fail.
-    unsafe { (libc::getuid(), libc::getgid()) }
+/// A u32 id argument; `-1` (u32::MAX) means "keep" throughout the set*id
+/// family. (Native setuid treats (uid_t)-1 as an ordinary value for root;
+/// we keep the lenient reading — divergence documented in the Stage 17 doc.)
+fn id_arg(v: u64) -> Option<u32> {
+    if v == u64::MAX || v as u32 == u32::MAX { None } else { Some(v as u32) }
 }
 
-/// `setuid(uid)` — only the real uid is acceptable (Linux allows a process
-/// to set its uid to any of its real/effective/saved ids; all three are the
-/// same here).
-pub fn sys_setuid(uid: u64) -> Response {
-    let (ruid, _) = real_ids();
-    if uid as i64 == -1 || uid as u32 == ruid {
+/// Read one of the caller's credential snapshots, mutate under the lock.
+fn with_creds<R>(t: &Task, f: impl FnOnce(&mut crate::task::Creds) -> R) -> R {
+    f(&mut t.proc_.creds.lock().unwrap())
+}
+
+/// `getuid()`/`geteuid()`/`getgid()`/`getegid()` — the virtual ids.
+pub fn sys_getid(t: &Task, which: IdWhich) -> Response {
+    let c = t.proc_.creds.lock().unwrap();
+    let v = match which {
+        IdWhich::Ruid => c.ruid,
+        IdWhich::Euid => c.euid,
+        IdWhich::Rgid => c.rgid,
+        IdWhich::Egid => c.egid,
+    };
+    Response::ReturnValue(i64::from(v))
+}
+
+/// Which id `sys_getid` reports.
+pub enum IdWhich {
+    /// Real uid.
+    Ruid,
+    /// Effective uid.
+    Euid,
+    /// Real gid.
+    Rgid,
+    /// Effective gid.
+    Egid,
+}
+
+/// `getresuid(&r, &e, &s)` / `getresgid(&r, &e, &s)` — write the id triple.
+pub fn sys_getresid(t: &Task, rp: u64, ep: u64, sp: u64, group: bool) -> Response {
+    let c = t.proc_.creds.lock().unwrap();
+    let (r, e, s) = if group { (c.rgid, c.egid, c.sgid) } else { (c.ruid, c.euid, c.suid) };
+    for (ptr, val) in [(rp, r), (ep, e), (sp, s)] {
+        if let Err(e) = child_mem::write(t.mem_pid(), ptr, &val.to_le_bytes()) {
+            return Response::ReturnErrno(errno_of(&e));
+        }
+    }
+    Response::ReturnValue(0)
+}
+
+/// `setuid(uid)` — `man 2 setuid`: root sets the whole triple (and fsuid);
+/// a non-root caller may assume any of its ruid/euid/suid as euid.
+pub fn sys_setuid(t: &Task, uid: u64) -> Response {
+    let Some(uid) = id_arg(uid) else { return Response::ReturnValue(0) };
+    with_creds(t, |c| {
+        if c.is_root() {
+            c.ruid = uid;
+            c.euid = uid;
+            c.suid = uid;
+            c.fsuid = uid;
+            Response::ReturnValue(0)
+        } else if uid == c.ruid || uid == c.euid || uid == c.suid {
+            c.euid = uid;
+            c.fsuid = uid;
+            Response::ReturnValue(0)
+        } else {
+            Response::ReturnErrno(errno::EPERM)
+        }
+    })
+}
+
+/// `setgid(gid)` — the group half of `setuid`.
+pub fn sys_setgid(t: &Task, gid: u64) -> Response {
+    let Some(gid) = id_arg(gid) else { return Response::ReturnValue(0) };
+    with_creds(t, |c| {
+        if c.is_root() {
+            c.rgid = gid;
+            c.egid = gid;
+            c.sgid = gid;
+            c.fsgid = gid;
+            Response::ReturnValue(0)
+        } else if gid == c.rgid || gid == c.egid || gid == c.sgid {
+            c.egid = gid;
+            c.fsgid = gid;
+            Response::ReturnValue(0)
+        } else {
+            Response::ReturnErrno(errno::EPERM)
+        }
+    })
+}
+
+/// `setreuid(ruid, euid)` — `man 2 setreuid`: -1 keeps a field; non-root
+/// may pick ruid from {r,e,s} and euid from {r,e,s}; the saved uid tracks
+/// the effective uid when either field moved (the suid rule).
+pub fn sys_setreuid(t: &Task, ruid: u64, euid: u64) -> Response {
+    let (r, e) = (id_arg(ruid), id_arg(euid));
+    with_creds(t, |c| {
+        let old_ruid = c.ruid;
+        let new_r = r.unwrap_or(c.ruid);
+        let new_e = e.unwrap_or(c.euid);
+        let allowed = c.is_root()
+            || ([c.ruid, c.euid, c.suid].contains(&new_r) && [c.ruid, c.euid, c.suid].contains(&new_e));
+        if !allowed {
+            return Response::ReturnErrno(errno::EPERM);
+        }
+        c.ruid = new_r;
+        c.euid = new_e;
+        c.fsuid = new_e;
+        if r.is_some() || new_e != old_ruid {
+            c.suid = new_e;
+        }
         Response::ReturnValue(0)
-    } else {
-        Response::ReturnErrno(errno::EPERM)
+    })
+}
+
+/// `setregid(rgid, egid)` — the group half of `setreuid`.
+pub fn sys_setregid(t: &Task, rgid: u64, egid: u64) -> Response {
+    let (r, e) = (id_arg(rgid), id_arg(egid));
+    with_creds(t, |c| {
+        let old_rgid = c.rgid;
+        let new_r = r.unwrap_or(c.rgid);
+        let new_e = e.unwrap_or(c.egid);
+        let allowed = c.is_root()
+            || ([c.rgid, c.egid, c.sgid].contains(&new_r) && [c.rgid, c.egid, c.sgid].contains(&new_e));
+        if !allowed {
+            return Response::ReturnErrno(errno::EPERM);
+        }
+        c.rgid = new_r;
+        c.egid = new_e;
+        c.fsgid = new_e;
+        if r.is_some() || new_e != old_rgid {
+            c.sgid = new_e;
+        }
+        Response::ReturnValue(0)
+    })
+}
+
+/// `setresuid(r, e, s)` — `man 2 setresuid`: -1 keeps a field; root sets
+/// anything; a non-root caller may only shuffle values already in its
+/// triple. fsuid follows the new euid.
+pub fn sys_setresuid(t: &Task, r: u64, e: u64, s: u64) -> Response {
+    let (r, e, s) = (id_arg(r), id_arg(e), id_arg(s));
+    with_creds(t, |c| {
+        let ok = |v: u32| c.is_root() || [c.ruid, c.euid, c.suid].contains(&v);
+        if !ok(r.unwrap_or(c.ruid)) || !ok(e.unwrap_or(c.euid)) || !ok(s.unwrap_or(c.suid)) {
+            return Response::ReturnErrno(errno::EPERM);
+        }
+        c.ruid = r.unwrap_or(c.ruid);
+        c.euid = e.unwrap_or(c.euid);
+        c.suid = s.unwrap_or(c.suid);
+        c.fsuid = c.euid;
+        Response::ReturnValue(0)
+    })
+}
+
+/// `setresgid(r, e, s)` — the group half of `setresuid`.
+pub fn sys_setresgid(t: &Task, r: u64, e: u64, s: u64) -> Response {
+    let (r, e, s) = (id_arg(r), id_arg(e), id_arg(s));
+    with_creds(t, |c| {
+        let ok = |v: u32| c.is_root() || [c.rgid, c.egid, c.sgid].contains(&v);
+        if !ok(r.unwrap_or(c.rgid)) || !ok(e.unwrap_or(c.egid)) || !ok(s.unwrap_or(c.sgid)) {
+            return Response::ReturnErrno(errno::EPERM);
+        }
+        c.rgid = r.unwrap_or(c.rgid);
+        c.egid = e.unwrap_or(c.egid);
+        c.sgid = s.unwrap_or(c.sgid);
+        c.fsgid = c.egid;
+        Response::ReturnValue(0)
+    })
+}
+
+/// `setfsuid(fsuid)` — `man 2 setfsuid`: ALWAYS succeeds and returns the
+/// previous fsuid; a non-root caller may only switch among its r/e/s/fsuid.
+pub fn sys_setfsuid(t: &Task, fsuid: u64) -> Response {
+    let v = id_arg(fsuid);
+    with_creds(t, |c| {
+        let old = c.fsuid;
+        if let Some(v) = v
+            && (c.is_root() || [c.ruid, c.euid, c.suid, c.fsuid].contains(&v))
+        {
+            c.fsuid = v;
+        }
+        Response::ReturnValue(i64::from(old))
+    })
+}
+
+/// `setfsgid(fsgid)` — the group half of `setfsuid`.
+pub fn sys_setfsgid(t: &Task, fsgid: u64) -> Response {
+    let v = id_arg(fsgid);
+    with_creds(t, |c| {
+        let old = c.fsgid;
+        if let Some(v) = v
+            && (c.is_root() || [c.rgid, c.egid, c.sgid, c.fsgid].contains(&v))
+        {
+            c.fsgid = v;
+        }
+        Response::ReturnValue(i64::from(old))
+    })
+}
+
+/// `getgroups(size, list)` — `man 2 getgroups`: `size == 0` asks for the
+/// count; a too-small buffer is EINVAL; otherwise the list is written.
+pub fn sys_getgroups(t: &Task, size: u64, list: u64) -> Response {
+    let groups = t.proc_.creds.lock().unwrap().groups.clone();
+    let size = size as i64;
+    if size < 0 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    if size == 0 {
+        return Response::ReturnValue(groups.len() as i64);
+    }
+    if (size as usize) < groups.len() {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let mut out = Vec::with_capacity(groups.len() * 4);
+    for g in &groups {
+        out.extend_from_slice(&g.to_le_bytes());
+    }
+    match child_mem::write(t.mem_pid(), list, &out) {
+        Ok(()) => Response::ReturnValue(groups.len() as i64),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
     }
 }
 
-/// `setgid(gid)` — same rule with the real gid.
-pub fn sys_setgid(gid: u64) -> Response {
-    let (_, rgid) = real_ids();
-    if gid as i64 == -1 || gid as u32 == rgid {
-        Response::ReturnValue(0)
-    } else {
-        Response::ReturnErrno(errno::EPERM)
+/// `setgroups(n, list)` — root only (`CAP_SETGID` natively); the list
+/// replaces the supplementary groups verbatim.
+pub fn sys_setgroups(t: &Task, n: u64, list: u64) -> Response {
+    let n = n as i64;
+    if !(0..=65536).contains(&n) {
+        return Response::ReturnErrno(errno::EINVAL);
     }
-}
-
-/// `setreuid(ruid, euid)` — each field: -1 (keep) or the real uid.
-pub fn sys_setreuid(ruid: u64, euid: u64) -> Response {
-    let (real, _) = real_ids();
-    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
-    if ok(ruid) && ok(euid) {
-        Response::ReturnValue(0)
-    } else {
-        Response::ReturnErrno(errno::EPERM)
+    if !t.proc_.creds.lock().unwrap().is_root() {
+        return Response::ReturnErrno(errno::EPERM);
     }
-}
-
-/// `setregid(rgid, egid)` — same rule with the real gid.
-pub fn sys_setregid(rgid: u64, egid: u64) -> Response {
-    let (_, real) = real_ids();
-    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
-    if ok(rgid) && ok(egid) {
-        Response::ReturnValue(0)
-    } else {
-        Response::ReturnErrno(errno::EPERM)
-    }
-}
-
-/// `setresuid(r, e, s)` — every field: -1 (keep) or the real uid.
-pub fn sys_setresuid(r: u64, e: u64, s: u64) -> Response {
-    let (real, _) = real_ids();
-    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
-    if ok(r) && ok(e) && ok(s) {
-        Response::ReturnValue(0)
-    } else {
-        Response::ReturnErrno(errno::EPERM)
-    }
-}
-
-/// `setresgid(r, e, s)` — same rule with the real gid.
-pub fn sys_setresgid(r: u64, e: u64, s: u64) -> Response {
-    let (_, real) = real_ids();
-    let ok = |v: u64| v as i64 == -1 || v as u32 == real;
-    if ok(r) && ok(e) && ok(s) {
-        Response::ReturnValue(0)
-    } else {
-        Response::ReturnErrno(errno::EPERM)
-    }
+    let bytes = match child_mem::read(t.mem_pid(), list, n as u64 * 4) {
+        Ok(b) => b,
+        Err(e) => return Response::ReturnErrno(errno_of(&e)),
+    };
+    let groups: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    t.proc_.creds.lock().unwrap().groups = groups;
+    Response::ReturnValue(0)
 }

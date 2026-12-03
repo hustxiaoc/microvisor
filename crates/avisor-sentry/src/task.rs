@@ -38,6 +38,63 @@ use crate::fs::FdTable;
 use crate::loader::LoadPlan;
 use crate::mem::ToyMemory;
 
+/// The virtual credentials of one sandbox process (Stage 17, rootless
+/// container): what `getuid`/`getresuid`/`getgroups` report and what the
+/// `set*id` family mutates. The host never sees these — every host
+/// operation still runs with the Sentry's real (unprivileged) ids, and the
+/// Gofer translates file ownership at the 9P boundary (real uid ↔ virtual
+/// 0). Mirrors gVisor's `pkg/sentry/kernel/auth.Credentials`.
+///
+/// The id triples follow `man 2 credentials`: real, effective, saved-set —
+/// plus the filesystem id (`setfsuid`) that file permission checks would
+/// use natively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Creds {
+    /// Real user id.
+    pub ruid: u32,
+    /// Effective user id.
+    pub euid: u32,
+    /// Saved-set user id.
+    pub suid: u32,
+    /// Filesystem user id (`setfsuid`).
+    pub fsuid: u32,
+    /// Real group id.
+    pub rgid: u32,
+    /// Effective group id.
+    pub egid: u32,
+    /// Saved-set group id.
+    pub sgid: u32,
+    /// Filesystem group id (`setfsgid`).
+    pub fsgid: u32,
+    /// Supplementary groups (`getgroups`/`setgroups`).
+    pub groups: Vec<u32>,
+}
+
+impl Creds {
+    /// The default rootless-container identity: root in every field
+    /// (`--user UID[:GID]` overrides). The supplementary group list starts
+    /// as just the primary gid, like a fresh login.
+    pub fn root(uid: u32, gid: u32) -> Self {
+        Self {
+            ruid: uid,
+            euid: uid,
+            suid: uid,
+            fsuid: uid,
+            rgid: gid,
+            egid: gid,
+            sgid: gid,
+            fsgid: gid,
+            groups: vec![gid],
+        }
+    }
+
+    /// Does the process currently act with root privilege? The `set*id`
+    /// family's permission checks key on the EFFECTIVE uid (`man 2 setuid`).
+    pub fn is_root(&self) -> bool {
+        self.euid == 0
+    }
+}
+
 /// The unit of resource sharing: one Linux process as the Sentry models it.
 ///
 /// Each field mirrors a `CLONE_*` shareable part of `task_struct`:
@@ -69,11 +126,17 @@ pub struct Process {
     /// must not be fed arena addresses). Decrements to zero exactly when the
     /// trampoline finished; see `crate::exec`.
     pub exec_steps: AtomicI64,
+    /// The virtual credentials (Stage 17, rootless container): what the
+    /// `get*id` family reports and the `set*id` family mutates. Never
+    /// passed to the host.
+    pub creds: Mutex<Creds>,
 }
 
 impl Process {
-    /// Build the process state for a freshly loaded image.
-    pub fn from_plan(plan: &LoadPlan, files: FdTable, exe: String, argv: Vec<String>) -> Arc<Self> {
+    /// Build the process state for a freshly loaded image. `creds` is the
+    /// container's initial virtual identity (Stage 17: root by default,
+    /// `--user` otherwise).
+    pub fn from_plan(plan: &LoadPlan, files: FdTable, exe: String, argv: Vec<String>, creds: Creds) -> Arc<Self> {
         Arc::new(Self {
             mem: Mutex::new(ToyMemory::from_plan(plan)),
             files: Mutex::new(files),
@@ -84,6 +147,7 @@ impl Process {
             rlimits: Mutex::new(std::collections::BTreeMap::new()),
             shared_refs: Mutex::new(Vec::new()),
             exec_steps: AtomicI64::new(0),
+            creds: Mutex::new(creds),
         })
     }
 
@@ -111,6 +175,7 @@ impl Process {
             rlimits: Mutex::new(std::collections::BTreeMap::new()),
             shared_refs: Mutex::new(Vec::new()),
             exec_steps: AtomicI64::new(0),
+            creds: Mutex::new(Creds::root(0, 0)),
         })
     }
 
@@ -144,6 +209,7 @@ impl Process {
             rlimits: Mutex::new(self.rlimits.lock().unwrap().clone()),
             shared_refs: Mutex::new(self.shared_refs.lock().unwrap().clone()),
             exec_steps: AtomicI64::new(0),
+            creds: Mutex::new(self.creds.lock().unwrap().clone()),
         })
     }
 }

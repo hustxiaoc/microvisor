@@ -357,8 +357,9 @@ pub const SYS_LINK: i32 = 86;
 pub const SYS_UNLINK: i32 = 87;
 /// `linkat(olddirfd, old, newdirfd, new, flags)`.
 pub const SYS_LINKAT: i32 = 265;
-/// `setuid(uid)` / `setgid(gid)` — accepted only for the real uid/gid
-/// (the sandbox shares the Sentry's credentials); anything else is EPERM.
+/// `setuid(uid)` / `setgid(gid)` — Stage 17: virtual credentials (rootless
+/// container); the permission rules of `man 2 setuid` apply to the virtual
+/// id triple.
 pub const SYS_SETUID: i32 = 105;
 pub const SYS_SETGID: i32 = 106;
 /// `setreuid(ruid, euid)` / `setregid(rgid, egid)`.
@@ -367,10 +368,17 @@ pub const SYS_SETREGID: i32 = 114;
 /// `setresuid(r, e, s)` / `setresgid(r, e, s)`.
 pub const SYS_SETRESUID: i32 = 117;
 pub const SYS_SETRESGID: i32 = 119;
-/// `getgroups(size, list)` — CONTINUE (real supplementary groups).
+/// `getresuid(&r, &e, &s)` / `getresgid(&r, &e, &s)` — Stage 17: the virtual
+/// id triples.
+pub const SYS_GETRESUID: i32 = 118;
+pub const SYS_GETRESGID: i32 = 120;
+/// `setfsuid(fsuid)` / `setfsgid(fsgid)` — Stage 17: virtual fs ids; both
+/// always succeed and return the previous value (`man 2 setfsuid`).
+pub const SYS_SETFSUID: i32 = 122;
+pub const SYS_SETFSGID: i32 = 123;
+/// `getgroups(size, list)` — Stage 17: the virtual supplementary groups.
 pub const SYS_GETGROUPS: i32 = 115;
-/// `setgroups(size, list)` — CONTINUE (the unprivileged host answers EPERM,
-/// which is exactly right).
+/// `setgroups(size, list)` — Stage 17: root-only, replaces the virtual list.
 pub const SYS_SETGROUPS: i32 = 116;
 /// `sysinfo(info)` — Stage 5: virtual (sandbox uptime, host-derived memory).
 pub const SYS_SYSINFO: i32 = 99;

@@ -431,7 +431,7 @@ pub fn spawn(mut prepared: crate::container::Prepared) -> io::Result<Sandbox> {
     // Stage 16: the container's initial working directory (validated or
     // created by ensure_workdir before the fork).
     fs.set_cwd(prepared.cwd.clone());
-    let proc_ = Process::from_plan(&plan, fs, program.to_string(), prepared.argv.clone());
+    let proc_ = Process::from_plan(&plan, fs, program.to_string(), prepared.argv.clone(), prepared.creds.clone());
     let init_task = Arc::new(Task {
         real_tid: child,
         real_tgid: child,

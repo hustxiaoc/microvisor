@@ -14,6 +14,26 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 17 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `getuid`, `geteuid`, `getgid`, `getegid` | 102, 107, 104, 108 | ✅ | The virtual credentials (root by default, `--user UID[:GID]`); were CONTINUE. |
+| `getresuid`, `getresgid` | 118, 120 | ✅ | The virtual r/e/s triples. |
+| `setuid`, `setgid` | 105, 106 | ✅ | `man 2` rules on the virtual triple: root sets everything; a dropped process gets EPERM for ids outside its triple. |
+| `setreuid`, `setregid` | 113, 114 | ✅ | The swap/saved-id rules, including the suid-follows-euid rule. |
+| `setresuid`, `setresgid` | 117, 119 | ✅ | Root may set anything; non-root shuffles only its own triple; fsuid follows euid. |
+| `setfsuid`, `setfsgid` | 122, 123 | ✅ | Always succeed; return the previous fs id (`man 2 setfsuid`). |
+| `getgroups`, `setgroups` | 115, 116 | ✅ | Virtual supplementary groups (default `[0]`); setgroups is root-only with `man 2` size semantics. Were CONTINUE (leaking host groups). |
+| `capget`, `capset` | 125, 126 | 🟡 | Derived from the virtual euid: root reports/keeps the full effective+permitted set; individual cap sets are not tracked. |
+| Unix `SCM_CREDENTIALS` | (ancillary) | ✅ | Carries the virtual euid/egid, consistent with `getuid`. |
+| `statx` | 332 | 🟡 | Now accepts `AT_NO_AUTOMOUNT` (glibc's lstat) and answers for synthetic mounts and container files; mask stays advisory. |
+
+File-ownership presentation: the Gofer translates stat uid/gid for the
+rootless view — files the host user owns appear `0:0`, unmapped host ids
+appear as the overflow id 65534; `chown` accepts virtual 0 and returns
+EPERM for unmapped ids (rootless-podman semantics).
+
 ## Stage 16 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -116,7 +136,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `clock_gettime`, `clock_getres`, `time`, `gettimeofday` | 228, 229, 201, 96 | ✅ | Virtual clocks: separately rebased MONOTONIC/MONOTONIC_RAW/BOOTTIME, realtime passthrough, CPU clocks from `/proc/<pid>/stat`; 1ns reported resolution. |
 | `nanosleep`, `clock_nanosleep` | 230, 243 | ✅ | Superseded by Stage 12's pending-syscall reactor. Nr 230 uses the kernel's 4-arg ABI (glibc ≥ 2.36). |
 | `getrandom` | 318 | ✅ | Per-sandbox xoshiro256** seeded once at spawn; `GRND_RANDOM` same pool, `GRND_NONBLOCK` no-op (documented). |
-| `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set and `FIONBIO` CONTINUE on identity stdio; pipes/files/TCP answer `FIONREAD`, virtual pipes and sockets support `FIONBIO`, rest `ENOTTY`. |
+| `ioctl` | 16 | 🟡 | Per-fd-kind dispatch: vetted terminal set and `FIONBIO` CONTINUE on identity stdio; duplicated stdio and `/dev/tty` translate the 36-byte x86-64 kernel termios ABI instead of copying glibc's 60-byte structure; pipes/files/TCP answer `FIONREAD`, virtual pipes and sockets support `FIONBIO`, rest `ENOTTY`. |
 | `chmod`, `fchmod`, `fchmodat`, `fchmodat2` | 90, 91, 268, 452 | ✅ | Path form via confined parent + `fchmodat`; fid form via 9P `Tsetattr`. No umask (correct). |
 | `chown`, `lchown`, `fchown`, `fchownat` | 92–94, 260 | ✅ | Same two paths; `-1` fields unchanged. |
 | `truncate`, `ftruncate` | 76, 77 | ✅ | Path form opens writable in the Gofer; fid form via `Tsetattr`; memfd resizes in-Sentry. |
@@ -136,8 +156,8 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `sched_get/setparam`, `sched_get/setscheduler` | 143, 142, 145, 144 | 🟡 | `SCHED_OTHER` stubs; nonzero priority `EINVAL`. |
 | `capget`, `capset` | 125, 126 | 🟡 | All-zero capability set; nonzero `capset` → `EPERM`. |
 | `getcpu`, `getpriority`, `setpriority` | 309, 140, 141 | ✅ | CPU 0/node 0; priority 0 (wire-encoded +20); setter validated no-op. |
-| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid` | 105, 106, 113, 114, 117, 119 | 🟡 | Only the real ids accepted (no user namespace); anything else `EPERM`. |
-| `getgroups`, `setgroups` | 115, 116 | 🔁 | Real groups; `setgroups` EPERM from the unprivileged host is the honest answer. |
+| `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid` | 105, 106, 113, 114, 117, 119 | ✅ | Virtual credentials with `man 2` semantics since Stage 17 (was: only the real ids accepted). |
+| `getgroups`, `setgroups` | 115, 116 | ✅ | Virtual supplementary groups since Stage 17 (was CONTINUE). |
 | `flock`, `fadvise64`, `madvise`, `msync` | 73, 221, 28, 26 | 🟡 | Documented no-ops (advisory locking stays stubbed). |
 | `mount`, `umount2` | 165, 166 | ⛔ | `EPERM` — the native unprivileged answer; no tmpfs virtualization. |
 | `unshare`, `setns` | 272, 308 | ⛔ | `ENOSYS` by design (namespaces). |
@@ -221,7 +241,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `set_robust_list` | 273 | 🔁 | Same as above. |
 | `rseq` | 334 | 🔁 | Same as above. |
 | `getpid`, `gettid`, `getppid` | 39, 186, 110 | 🔁 | Real ids, including in Stage 4. |
-| `getuid`, `geteuid`, `getgid`, `getegid` | 102–108 | 🔁 | Transparent; user-namespace virtualization is future work. |
+| `getuid`, `geteuid`, `getgid`, `getegid` | 102–108 | ✅ | Virtual credentials since Stage 17 (rootless container; was CONTINUE). |
 | `uname` | 63 | 🔁 | Transparent; Stage 5 serves a virtual utsname. |
 | `getrandom` | 318 | 🔁 | Transparent; Stage 5 virtualizes randomness/time. |
 | `clock_gettime` | 228 | 🔁 | Reached only because the loader provides no vDSO (`AT_SYSINFO_EHDR`); Stage 5. |

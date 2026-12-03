@@ -18,6 +18,17 @@
 #include <termios.h>
 #include <unistd.h>
 
+// Linux x86-64's direct TCGETS ABI is smaller than glibc's public termios:
+// four flag words, one line byte, and 19 control characters (36 bytes).
+struct kernel_termios {
+    unsigned int c_iflag;
+    unsigned int c_oflag;
+    unsigned int c_cflag;
+    unsigned int c_lflag;
+    unsigned char c_line;
+    unsigned char c_cc[19];
+};
+
 int main(void) {
     struct winsize ws;
 
@@ -36,6 +47,28 @@ int main(void) {
     if (t2.c_lflag & (ICANON | ECHO)) return 7;
     t2.c_lflag = saved;
     if (tcsetattr(0, TCSANOW, &t2) != 0) return 8;
+
+    // Bash duplicates its terminal to fd 255 and issues raw terminal ioctls
+    // there. Guard a kernel-sized TCGETS buffer so an oversized Sentry copy
+    // is detected deterministically instead of corrupting a stack canary.
+    if (dup2(0, 255) != 255) return 23;
+    struct {
+        struct kernel_termios term;
+        unsigned char guard[24];
+    } guarded;
+    for (size_t i = 0; i < sizeof(guarded.guard); ++i) guarded.guard[i] = 0xa5;
+    if (ioctl(255, TCGETS, &guarded.term) != 0) return 24;
+    for (size_t i = 0; i < sizeof(guarded.guard); ++i) {
+        if (guarded.guard[i] != 0xa5) return 25;
+    }
+    unsigned int raw_saved_lflag = guarded.term.c_lflag;
+    guarded.term.c_lflag &= ~(ICANON | ECHO);
+    if (ioctl(255, TCSETS, &guarded.term) != 0) return 26;
+    if (ioctl(255, TCGETS, &guarded.term) != 0) return 27;
+    if (guarded.term.c_lflag & (ICANON | ECHO)) return 28;
+    guarded.term.c_lflag = raw_saved_lflag;
+    if (ioctl(255, TCSETS, &guarded.term) != 0) return 29;
+    close(255);
 
     int p[2];
     if (pipe(p) != 0) return 9;

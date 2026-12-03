@@ -747,6 +747,56 @@ Stage 16 tests.
 
 ---
 
+## Stage 17 — Rootless Container: Virtual Credentials
+
+> ✅ The guest is root while the host side stays unprivileged — learning
+> document:
+> [`docs/stages/stage-17-rootless-credentials.md`](stages/stage-17-rootless-credentials.md).
+> ([commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH))
+
+Virtualize process credentials the way gVisor's `auth.Credentials` and
+rootless podman do: the guest sees `uid=0(root)` and its files as
+`root:root`, while every host operation keeps the supervisor's real
+unprivileged ids. Fixes the `I have no name!` shell prompt (the host uid had
+no entry in the container's `/etc/passwd`).
+
+**Concepts to learn**
+- The Linux credential model: r/e/s/fs id triples, supplementary groups, and
+  the exact `man 2 setuid`/`setreuid`/`setresuid` permission rules.
+- Rootless id mapping: one-entry `uid_map` (real user ↔ 0), the overflow id
+  65534 for everything unmapped, and why chown to an unmapped id is EPERM.
+- Why the Sentry virtualizes credentials instead of wrapping the sandbox in
+  a real user namespace (the task table and signal delivery key on real
+  tids; the Gofer's Stage 10 userns already provides the file-ownership
+  mapping).
+- How `getpwuid` closes the loop through the rootfs `/etc/passwd`.
+
+**Tasks**
+- [x] `Creds` on `Process` (threads share, fork copies), `--user UID[:GID]`.
+- [x] The `get*id`/`set*id`/`getgroups`/`setgroups`/`setfsuid`/`setfsgid`
+      family virtualized with man-2 semantics; `capget`/`capset` derive from
+      the virtual euid.
+- [x] Gofer ownership translation for the rootless view (namespaced and
+      Landlock modes); `SCM_CREDENTIALS` carries virtual ids.
+- [x] `/proc/<pid>/status` Uid/Gid/Groups lines.
+- [x] `statx`: accept `AT_NO_AUTOMOUNT` (glibc's lstat), answer for
+      synthetic mounts and container files.
+
+**Milestone:** ✅ **PASSED** (2026-12-03) — a Debian rootfs shell starts as
+`root@avisor` with `id` reporting `uid=0(root) groups=0(root)`;
+`getpwuid(getuid())` resolves; created files stat as `root:root`; chown to
+an unmapped uid is EPERM; `setresuid(1000,1000,1000)` succeeds as root and
+the subsequent `setuid(0)` fails with EPERM. 60 integration tests green
+(3 new), including the updated Stage 5 credential sweep and the Stage 15
+ancillary-credential check against the virtual ids.
+
+**Study material**
+- `man 2 credentials`, `man 2 setuid`, `man 7 user_namespaces`
+- gVisor: `pkg/sentry/kernel/auth/`, `runsc` rootless gofer id mapping
+- rootless podman: `containers/common` pkg `rootless` idmap handling
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

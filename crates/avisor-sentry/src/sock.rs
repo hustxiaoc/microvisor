@@ -577,13 +577,16 @@ fn read_unix_ancillary(
     control: u64,
     control_length: u64,
 ) -> Result<UnixAncillary, i32> {
-    let credentials = UnixCredentials {
-        pid: task.real_tgid,
-        // SAFETY: these credential getters take no pointers. Avisor does
-        // not create a user namespace, so host and sandbox ids are identical.
-        uid: unsafe { libc::getuid() },
-        // SAFETY: same invariant as `getuid` above.
-        gid: unsafe { libc::getgid() },
+    let credentials = {
+        // Stage 17: credentials on the wire are the VIRTUAL ones — the same
+        // values getpid/getuid/getgid report to the guest, so a receiver
+        // comparing ucred against its own id space sees consistency.
+        let c = task.proc_.creds.lock().unwrap();
+        UnixCredentials {
+            pid: task.real_tgid,
+            uid: c.euid,
+            gid: c.egid,
+        }
     };
     if control_length == 0 {
         return Ok(UnixAncillary {

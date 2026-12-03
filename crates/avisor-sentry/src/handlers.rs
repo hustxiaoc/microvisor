@@ -861,12 +861,22 @@ impl Kernel {
             SYS_GETCPU => misc::sys_getcpu(&t, a[0], a[1]),
             SYS_GETPRIORITY => misc::sys_getpriority(),
             SYS_SETPRIORITY => misc::sys_setpriority(a[2]),
-            SYS_SETUID => misc::sys_setuid(a[0]),
-            SYS_SETGID => misc::sys_setgid(a[0]),
-            SYS_SETREUID => misc::sys_setreuid(a[0], a[1]),
-            SYS_SETREGID => misc::sys_setregid(a[0], a[1]),
-            SYS_SETRESUID => misc::sys_setresuid(a[0], a[1], a[2]),
-            SYS_SETRESGID => misc::sys_setresgid(a[0], a[1], a[2]),
+            SYS_SETUID => misc::sys_setuid(&t, a[0]),
+            SYS_SETGID => misc::sys_setgid(&t, a[0]),
+            SYS_SETREUID => misc::sys_setreuid(&t, a[0], a[1]),
+            SYS_SETREGID => misc::sys_setregid(&t, a[0], a[1]),
+            SYS_SETRESUID => misc::sys_setresuid(&t, a[0], a[1], a[2]),
+            SYS_SETRESGID => misc::sys_setresgid(&t, a[0], a[1], a[2]),
+            SYS_GETRESUID => misc::sys_getresid(&t, a[0], a[1], a[2], false),
+            SYS_GETRESGID => misc::sys_getresid(&t, a[0], a[1], a[2], true),
+            SYS_SETFSUID => misc::sys_setfsuid(&t, a[0]),
+            SYS_SETFSGID => misc::sys_setfsgid(&t, a[0]),
+            SYS_GETUID => misc::sys_getid(&t, misc::IdWhich::Ruid),
+            SYS_GETEUID => misc::sys_getid(&t, misc::IdWhich::Euid),
+            SYS_GETGID => misc::sys_getid(&t, misc::IdWhich::Rgid),
+            SYS_GETEGID => misc::sys_getid(&t, misc::IdWhich::Egid),
+            SYS_GETGROUPS => misc::sys_getgroups(&t, a[0], a[1]),
+            SYS_SETGROUPS => misc::sys_setgroups(&t, a[0], a[1]),
             // Legacy path forms busybox's static applets still use.
             SYS_MKDIR => self.sys_mkdirat(&t, avisor_abi::AT_FDCWD as u64, a[0], a[1]),
             SYS_RMDIR => self.sys_unlinkat(&t, avisor_abi::AT_FDCWD as u64, a[0], 0x200),
@@ -997,12 +1007,6 @@ impl Kernel {
             SYS_GETPID
             | SYS_GETTID
             | SYS_GETPPID
-            | SYS_GETUID
-            | SYS_GETEUID
-            | SYS_GETGID
-            | SYS_GETEGID
-            | SYS_GETGROUPS
-            | SYS_SETGROUPS
             | SYS_SCHED_YIELD
             | SYS_TIMES
             | SYS_GETRUSAGE => Response::Continue,
@@ -2580,6 +2584,10 @@ fn syscall_name(nr: i32) -> String {
         SYS_SETREGID => "setregid",
         SYS_SETRESUID => "setresuid",
         SYS_SETRESGID => "setresgid",
+        SYS_GETRESUID => "getresuid",
+        SYS_GETRESGID => "getresgid",
+        SYS_SETFSUID => "setfsuid",
+        SYS_SETFSGID => "setfsgid",
         SYS_GETGROUPS => "getgroups",
         SYS_SETGROUPS => "setgroups",
         SYS_SYSINFO => "sysinfo",

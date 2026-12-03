@@ -305,6 +305,12 @@ cargo run --release -p avisor-cli -- run \
     --root /path/to/rootfs --hostname agentbox --workdir /work \
     --read-only --tmpfs /tmp --env GREETING=hi /bin/sh
 
+# Stage 17: the guest is root (rootless container) — id says uid=0(root),
+# files it owns list as root:root, and nothing on the host gains privilege:
+cargo run --release -p avisor-cli -- run --root /path/to/rootfs /bin/bash
+# root@avisor:/# id
+# uid=0(root) gid=0(root) groups=0(root)
+
 # Stage 0 milestone demo (faked getpid)
 cargo run --release -p avisor-cli -- demo-getpid
 ```
