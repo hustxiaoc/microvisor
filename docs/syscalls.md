@@ -14,6 +14,26 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 15 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `socketpair` | 53 | 🟡 | Unnamed `AF_UNIX` `SOCK_STREAM` and `SOCK_DGRAM` pairs are Sentry-resident, full-duplex, and reactor-backed. `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, scalar/vectored I/O, connected `send`/`recv`, poll/epoll readiness, and dup/fork lifetime are preserved. Streams provide EOF and `SIGPIPE`/`EPIPE`; datagrams preserve atomic packets, truncation/discard, zero-length packets, and `ECONNREFUSED` after final peer close. `SOCK_SEQPACKET` remains unsupported. |
+| `socket`, `bind`, `listen`, `connect` | 41, 49, 50, 42 | 🟡 | Pathname and byte-exact abstract `AF_UNIX` `SOCK_STREAM` and `SOCK_DGRAM` names resolve through a Sentry registry; payloads never reach the Gofer or host socket stack. Pathname nodes stat as `S_IFSOCK` and persist until unlink; abstract names expire with the bound open description. A full stream listen queue returns `EAGAIN` instead of parking a blocking connect. |
+| `accept`, `accept4` | 43, 288 | ✅ | Unix listeners share the Stage 14 accept continuation. Pending connections report listener readability; accepted endpoints preserve peer names and requested `SOCK_NONBLOCK`/`SOCK_CLOEXEC`. |
+| Unix-stream `read`, `readv`, `write`, `writev` | 0, 19, 1, 20 | ✅ | Empty reads and completely full writes use Stage 14 continuations. Reads copy before consuming queued bytes; writes complete on positive partial progress; fd replacement and endpoint identity are revalidated. |
+| Unix-stream `send`, `recv` | 44, 45 | 🟡 | Connected calls with zero flags and no explicit address share the stream I/O path. Addressed stream operations and nonzero per-call flags remain unsupported; vectored message and ancillary operations use `sendmsg`/`recvmsg`. |
+| Unix-stream `getsockname`, `getpeername` | 51, 52 | ✅ | Unnamed, pathname, and abstract names preserve native family-plus-name lengths. Unconnected peer lookup returns `ENOTCONN`. |
+| Unix-stream `getsockopt` | 55 | 🟡 | `SOL_SOCKET/SO_TYPE` returns `SOCK_STREAM`; `SOL_SOCKET/SO_ERROR` returns zero. Other options return `ENOPROTOOPT`. |
+| Unix-stream `ioctl` | 16 | 🟡 | `FIONBIO`, `FIONREAD`, and no-op `FIOASYNC` are supported. Connected `FIONREAD` reports the incoming queue; listener `FIONREAD` reports zero. |
+| Unix-datagram `read`, `readv`, `write`, `writev` | 0, 19, 1, 20 | ✅ | Unnamed connected pairs preserve one atomic packet per write, zero-length packets, truncating receive with tail discard, copy-before-consume, and atomic queue-capacity waits. Blocking operations use typed Stage 14 continuations with fd identity revalidation. |
+| Unix-datagram `sendto`, `send` | 44 | 🟡 | Connected sends and explicit pathname/abstract destinations preserve atomic packets and reactor-backed capacity waits. Destination lookup is captured before waiting so unlink/rebind cannot redirect an in-flight send. Nonzero flags remain unsupported; message/ancillary forms use `sendmsg`. |
+| Unix-datagram `recvfrom`, `recv` | 45 | 🟡 | One packet is copied and consumed per call; truncation discards the tail. `recvfrom` reports a bound sender's exact pathname/abstract address and length zero for an unnamed sender. Payload and source-address copies complete before consumption. Nonzero flags remain unsupported; message/ancillary forms use `recvmsg`. |
+| Unix-datagram naming/options/ioctl | 51, 52, 55, 16 | 🟡 | Bound and connected names are reported; unnamed socket pairs report family-only names. `SO_TYPE` returns `SOCK_DGRAM`, `SO_ERROR` returns zero, and `FIONREAD` reports the first queued packet length. |
+| Unix `sendmsg`, `recvmsg` | 46, 47 | ✅ | Stream and datagram iovecs use the reactor-backed Unix transport paths. Datagrams preserve destination/source names and `MSG_TRUNC`; stream controls are anchored to the first associated byte. |
+| Unix `SCM_RIGHTS` | 46, 47 | ✅ | Sends clone virtual fd slots at send time; receives install lowest-free virtual fds transactionally. `MSG_CMSG_CLOEXEC`, partial control-buffer delivery, `MSG_CTRUNC`, descriptor sharing, and dropped excess rights are preserved without exposing host fds. |
+| Unix `SCM_CREDENTIALS` / `SO_PASSCRED` | 46, 47, 54, 55 | ✅ | Receivers enabling `SO_PASSCRED` obtain sender real pid/uid/gid, matching Microvisor's non-user-namespaced identity model. Explicit credentials must exactly match the sender; the option round-trips through `getsockopt`. |
+
 ## Stage 14 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |

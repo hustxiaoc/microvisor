@@ -24,7 +24,9 @@ use microvisor_netstack::NetStack;
 use crate::child_mem;
 use crate::fs::{
     EpollInterest, EpollState, EventFdState, Expiry, FdEntry, FdSlot, FdTable, MemFileState,
-    SignalFdState, TimerFdState, PIPE_CAPACITY,
+    SignalFdState, TimerFdState, UnixAncillary, UnixCredentials, UnixDatagramEndpoint,
+    UnixDatagramPacket, UnixDatagramQueue, UnixStreamEndpoint, PIPE_CAPACITY,
+    UNIX_DATAGRAM_CAPACITY, UNIX_STREAM_CAPACITY,
 };
 use crate::handlers::{errno_of, Kernel};
 use crate::reactor::PendingSyscall;
@@ -43,6 +45,29 @@ const PIPE_BUF: usize = 4096;
 /// untrusted iovec array from retaining unbounded supervisor memory while a
 /// full pipe keeps the syscall pending.
 const MAX_PIPE_WRITE_COPY: usize = 16 * 1024 * 1024;
+/// `MSG_CTRUNC` from `linux/socket.h`.
+const MSG_CTRUNC: u32 = 0x08;
+/// `MSG_TRUNC` from `linux/socket.h`.
+const MSG_TRUNC: u32 = 0x20;
+/// `SOL_SOCKET` ancillary level.
+const SOL_SOCKET: i32 = 1;
+/// `SCM_RIGHTS` ancillary type.
+const SCM_RIGHTS: i32 = 1;
+/// `SCM_CREDENTIALS` ancillary type.
+const SCM_CREDENTIALS: i32 = 2;
+
+/// Guest output metadata retained by a pending Unix `recvmsg(2)`.
+#[derive(Debug, Clone)]
+pub struct UnixMessageOutput {
+    /// Address of the guest `struct msghdr`.
+    pub msg: u64,
+    /// Guest ancillary-data buffer.
+    pub control: u64,
+    /// Caller-provided ancillary-data capacity.
+    pub control_capacity: usize,
+    /// Whether installed `SCM_RIGHTS` descriptors receive `FD_CLOEXEC`.
+    pub cloexec: bool,
+}
 
 /// Guest output layout retained by a pending pipe read.
 enum ReadOutput {
@@ -274,6 +299,184 @@ pub struct PendingEventFdWrite {
     fd: i32,
     state: Arc<Mutex<EventFdState>>,
     add: u64,
+}
+
+/// Deferred state for a blocking connected Unix stream read.
+///
+/// The continuation retains the exact endpoint and a copied scalar or
+/// vectored output plan. Every retry revalidates fd identity before reading
+/// bytes, observing EOF, or reporting invalidation.
+pub struct PendingUnixStreamRead {
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<UnixStreamEndpoint>,
+    output: ReadOutput,
+    message: Option<UnixMessageOutput>,
+}
+
+impl PendingUnixStreamRead {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one stream read without sleeping.
+    ///
+    /// Buffered bytes and peer EOF win over a simultaneously deliverable
+    /// signal. Empty live streams remain pending.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        match unix_stream_read_snapshot(
+            &self.task,
+            self.fd,
+            &self.endpoint,
+            &self.output,
+            self.message.as_ref(),
+        ) {
+            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            PipeSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Deferred state for a blocking connected Unix stream write.
+///
+/// Input bytes are copied before suspension. Positive partial progress ends a
+/// stream write immediately; only a completely full peer queue remains
+/// pending.
+pub struct PendingUnixStreamWrite {
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<UnixStreamEndpoint>,
+    data: Vec<u8>,
+    ancillary: Option<UnixAncillary>,
+}
+
+/// Deferred state for a blocking connected Unix datagram read.
+///
+/// The continuation retains a copied output plan and the exact endpoint.
+/// Completion copies at most one packet to guest memory and then discards
+/// that whole packet, including any truncated tail.
+pub struct PendingUnixDatagramRead {
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<UnixDatagramEndpoint>,
+    output: ReadOutput,
+    source_output: Option<(u64, u64)>,
+    message: Option<UnixMessageOutput>,
+}
+
+impl PendingUnixDatagramRead {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one packet receive without occupying a syscall worker.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        match unix_datagram_read_snapshot(
+            &self.task,
+            self.fd,
+            &self.endpoint,
+            &self.output,
+            self.source_output,
+            self.message.as_ref(),
+        ) {
+            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            PipeSnapshot::Pending => None,
+        }
+    }
+}
+
+/// Deferred state for a blocking connected Unix datagram write.
+///
+/// The copied packet is committed atomically only when the peer queue has
+/// capacity for the entire payload.
+pub struct PendingUnixDatagramWrite {
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<UnixDatagramEndpoint>,
+    target: Arc<Mutex<UnixDatagramQueue>>,
+    data: Vec<u8>,
+    ancillary: UnixAncillary,
+}
+
+impl PendingUnixDatagramWrite {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one atomic packet enqueue without occupying a worker.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        match unix_datagram_write_snapshot(
+            &self.task,
+            self.fd,
+            &self.endpoint,
+            &self.target,
+            &self.data,
+            &self.ancillary,
+        ) {
+            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            PipeSnapshot::Pending => None,
+        }
+    }
+}
+
+impl PendingUnixStreamWrite {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Attempt one stream write without sleeping.
+    pub fn poll(&self, _kernel: &Kernel) -> Option<Response> {
+        match unix_stream_write_snapshot(
+            &self.task,
+            self.fd,
+            &self.endpoint,
+            &self.data,
+            self.ancillary.as_ref(),
+        ) {
+            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
+                &self.task,
+                response,
+            )),
+            PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
+                crate::signal::deliver_on_answer(
+                    &self.task,
+                    Response::ReturnErrno(errno::EINTR),
+                ),
+            ),
+            PipeSnapshot::Pending => None,
+        }
+    }
 }
 
 impl PendingEventFdWrite {
@@ -527,6 +730,51 @@ pub fn fd_readiness(files: &FdTable, net: &mut Option<NetStack>, fd: i32, events
                         revents |= POLLOUT;
                     }
                 }
+            }
+        }
+        Some(FdEntry::UnixStream(endpoint)) => {
+            let incoming = endpoint.incoming.lock().unwrap();
+            if (!incoming.buf.is_empty() || !incoming.writer_open) && want_in {
+                revents |= POLLIN;
+            }
+            if !incoming.writer_open {
+                revents |= POLLHUP;
+            }
+            drop(incoming);
+            let outgoing = endpoint.outgoing.lock().unwrap();
+            if !outgoing.reader_open {
+                revents |= POLLERR;
+            } else if outgoing.buf.len() < UNIX_STREAM_CAPACITY && want_out {
+                revents |= POLLOUT;
+            }
+        }
+        Some(FdEntry::UnixDatagram(endpoint)) => {
+            let incoming = endpoint.incoming.lock().unwrap();
+            if !incoming.packets.is_empty() && want_in {
+                revents |= POLLIN;
+            }
+            drop(incoming);
+            let peer = endpoint
+                .peer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            let Some(outgoing) = peer else {
+                return revents | if want_out { POLLOUT } else { 0 };
+            };
+            let outgoing = outgoing.lock().unwrap();
+            // Native connected AF_UNIX datagrams remain poll-writable after
+            // peer close; the next send reports ECONNREFUSED. Readiness
+            // therefore reflects queue capacity, not peer lifetime.
+            if outgoing.bytes < UNIX_DATAGRAM_CAPACITY && want_out {
+                revents |= POLLOUT;
+            }
+        }
+        Some(FdEntry::UnixSocket(socket)) => {
+            let state = socket.lock().unwrap();
+            if state.listening && !state.pending.is_empty() && want_in {
+                revents |= POLLIN;
             }
         }
         Some(FdEntry::PipeRead { inner }) => {
@@ -1176,6 +1424,510 @@ pub fn pipe_writev(
     pipe_write(t, fd, data)
 }
 
+/// Start a scalar connected Unix stream `read(2)`.
+///
+/// Empty live queues become reactor continuations; peer closure returns EOF.
+pub fn unix_stream_read(
+    task: Arc<Task>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+) -> Result<Response, PendingSyscall> {
+    unix_stream_read_output(
+        task,
+        fd,
+        ReadOutput::Flat {
+            address: buf,
+            length: usize::try_from(count).unwrap_or(usize::MAX),
+        },
+    )
+}
+
+/// Start a connected Unix stream `readv(2)` with copied iovec metadata.
+pub fn unix_stream_readv(
+    task: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let mut capacity = 0usize;
+    for &(_, length) in &iovecs {
+        capacity = match capacity.checked_add(length) {
+            Some(capacity) if capacity <= isize::MAX as usize => capacity,
+            _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        };
+    }
+    unix_stream_read_output(task, fd, ReadOutput::Vector { iovecs, capacity })
+}
+
+/// Start a Unix stream `recvmsg(2)` with retained message/control outputs.
+pub fn unix_stream_recvmsg(
+    task: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+    message: UnixMessageOutput,
+    dontwait: bool,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let capacity = iovecs.iter().try_fold(0usize, |total, &(_, length)| {
+        total.checked_add(length).filter(|sum| *sum <= isize::MAX as usize)
+    });
+    let Some(capacity) = capacity else {
+        return Ok(Response::ReturnErrno(errno::EINVAL));
+    };
+    let output = ReadOutput::Vector { iovecs, capacity };
+    let (endpoint, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let endpoint = match files.get(fd) {
+            Some(FdEntry::UnixStream(endpoint)) => Arc::clone(endpoint),
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        (endpoint, nonblocking || dontwait)
+    };
+    match unix_stream_read_snapshot(&task, fd, &endpoint, &output, Some(&message)) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamRead(PendingUnixStreamRead {
+            task,
+            fd,
+            endpoint,
+            output,
+            message: Some(message),
+        })),
+    }
+}
+
+/// Shared immediate-or-pending path for Unix stream reads.
+fn unix_stream_read_output(
+    task: Arc<Task>,
+    fd: i32,
+    output: ReadOutput,
+) -> Result<Response, PendingSyscall> {
+    if output.capacity() == 0 {
+        return Ok(Response::ReturnValue(0));
+    }
+    let (endpoint, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let endpoint = match files.get(fd) {
+            Some(FdEntry::UnixStream(endpoint)) => Arc::clone(endpoint),
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        (endpoint, nonblocking)
+    };
+    match unix_stream_read_snapshot(&task, fd, &endpoint, &output, None) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamRead(PendingUnixStreamRead {
+            task,
+            fd,
+            endpoint,
+            output,
+            message: None,
+        })),
+    }
+}
+
+/// Start a scalar or gathered-vectored unnamed Unix stream write.
+pub fn unix_stream_write(
+    task: Arc<Task>,
+    fd: i32,
+    data: Vec<u8>,
+) -> Result<Response, PendingSyscall> {
+    if data.is_empty() {
+        return Ok(Response::ReturnValue(0));
+    }
+    let (endpoint, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let endpoint = match files.get(fd) {
+            Some(FdEntry::UnixStream(endpoint)) => Arc::clone(endpoint),
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        (endpoint, nonblocking)
+    };
+    match unix_stream_write_snapshot(&task, fd, &endpoint, &data, None) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(
+            PendingUnixStreamWrite {
+                task,
+                fd,
+                endpoint,
+                data,
+                ancillary: None,
+            },
+        )),
+    }
+}
+
+/// Start a Unix stream `sendmsg(2)` with copied payload and rights metadata.
+pub fn unix_stream_sendmsg(
+    task: Arc<Task>,
+    fd: i32,
+    data: Vec<u8>,
+    ancillary: UnixAncillary,
+    dontwait: bool,
+) -> Result<Response, PendingSyscall> {
+    if data.is_empty() && ancillary.rights.is_empty() {
+        return Ok(Response::ReturnValue(0));
+    }
+    if data.is_empty() {
+        // Linux stream ancillary data needs at least one ordinary byte to
+        // anchor the control record.
+        return Ok(Response::ReturnValue(0));
+    }
+    let (endpoint, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let endpoint = match files.get(fd) {
+            Some(FdEntry::UnixStream(endpoint)) => Arc::clone(endpoint),
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        (endpoint, nonblocking || dontwait)
+    };
+    match unix_stream_write_snapshot(&task, fd, &endpoint, &data, Some(&ancillary)) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(
+            PendingUnixStreamWrite {
+                task,
+                fd,
+                endpoint,
+                data,
+                ancillary: Some(ancillary),
+            },
+        )),
+    }
+}
+
+/// Start a connected Unix stream `writev(2)` after copying all input bytes.
+pub fn unix_stream_writev(
+    task: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let mut total = 0usize;
+    for &(_, length) in &iovecs {
+        total = match total.checked_add(length) {
+            Some(total) if total <= MAX_PIPE_WRITE_COPY => total,
+            _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        };
+    }
+    let mut data = Vec::with_capacity(total);
+    for (address, length) in iovecs {
+        if length == 0 {
+            continue;
+        }
+        match child_mem::read(task.mem_pid(), address, length as u64) {
+            Ok(segment) => data.extend_from_slice(&segment),
+            Err(error) => return Ok(Response::ReturnErrno(errno_of(&error))),
+        }
+    }
+    unix_stream_write(task, fd, data)
+}
+
+/// Start a scalar connected Unix datagram receive.
+pub fn unix_datagram_read(
+    task: Arc<Task>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+) -> Result<Response, PendingSyscall> {
+    unix_datagram_read_output(
+        task,
+        fd,
+        ReadOutput::Flat {
+            address: buf,
+            length: usize::try_from(count).unwrap_or(usize::MAX),
+        },
+        None,
+    )
+}
+
+/// Start a scalar Unix datagram receive with optional source-address output.
+///
+/// `source_output` contains the guest `sockaddr_un` and `socklen_t` pointers
+/// supplied to `recvfrom(2)`. Both address and payload copies complete before
+/// the packet is consumed, so `EFAULT` never loses a message.
+pub fn unix_datagram_recvfrom(
+    task: Arc<Task>,
+    fd: i32,
+    buf: u64,
+    count: u64,
+    source_output: Option<(u64, u64)>,
+) -> Result<Response, PendingSyscall> {
+    unix_datagram_read_output(
+        task,
+        fd,
+        ReadOutput::Flat {
+            address: buf,
+            length: usize::try_from(count).unwrap_or(usize::MAX),
+        },
+        source_output,
+    )
+}
+
+/// Start a vectored connected Unix datagram receive.
+pub fn unix_datagram_readv(
+    task: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let mut capacity = 0usize;
+    for &(_, length) in &iovecs {
+        capacity = match capacity.checked_add(length) {
+            Some(capacity) if capacity <= isize::MAX as usize => capacity,
+            _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        };
+    }
+    unix_datagram_read_output(task, fd, ReadOutput::Vector { iovecs, capacity }, None)
+}
+
+/// Start a Unix datagram `recvmsg(2)` with source and control outputs.
+pub fn unix_datagram_recvmsg(
+    task: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+    source_output: Option<(u64, u64)>,
+    message: UnixMessageOutput,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let capacity = iovecs.iter().try_fold(0usize, |total, &(_, length)| {
+        total.checked_add(length).filter(|sum| *sum <= isize::MAX as usize)
+    });
+    let Some(capacity) = capacity else {
+        return Ok(Response::ReturnErrno(errno::EINVAL));
+    };
+    let output = ReadOutput::Vector { iovecs, capacity };
+    let (endpoint, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let endpoint = match files.get(fd) {
+            Some(FdEntry::UnixDatagram(endpoint)) => Arc::clone(endpoint),
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        (endpoint, nonblocking)
+    };
+    match unix_datagram_read_snapshot(
+        &task,
+        fd,
+        &endpoint,
+        &output,
+        source_output,
+        Some(&message),
+    ) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramRead(
+            PendingUnixDatagramRead {
+                task,
+                fd,
+                endpoint,
+                output,
+                source_output,
+                message: Some(message),
+            },
+        )),
+    }
+}
+
+fn unix_datagram_read_output(
+    task: Arc<Task>,
+    fd: i32,
+    output: ReadOutput,
+    source_output: Option<(u64, u64)>,
+) -> Result<Response, PendingSyscall> {
+    let (endpoint, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let endpoint = match files.get(fd) {
+            Some(FdEntry::UnixDatagram(endpoint)) => Arc::clone(endpoint),
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        (endpoint, nonblocking)
+    };
+    match unix_datagram_read_snapshot(&task, fd, &endpoint, &output, source_output, None) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramRead(
+            PendingUnixDatagramRead {
+                task,
+                fd,
+                endpoint,
+                output,
+                source_output,
+                message: None,
+            },
+        )),
+    }
+}
+
+/// Start an atomic connected Unix datagram send.
+pub fn unix_datagram_write(
+    task: Arc<Task>,
+    fd: i32,
+    data: Vec<u8>,
+) -> Result<Response, PendingSyscall> {
+    if data.len() > UNIX_DATAGRAM_CAPACITY {
+        return Ok(Response::ReturnErrno(libc::EMSGSIZE));
+    }
+    let (endpoint, target, nonblocking) = {
+        let files = task.proc_.files.lock().unwrap();
+        let endpoint = match files.get(fd) {
+            Some(FdEntry::UnixDatagram(endpoint)) => Arc::clone(endpoint),
+            Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
+            None => return Ok(Response::ReturnErrno(errno::EBADF)),
+        };
+        let nonblocking = files
+            .slot(fd)
+            .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
+        let peer = endpoint.peer.lock().unwrap();
+        let Some(target) = peer.as_ref() else {
+            return Ok(Response::ReturnErrno(errno::ENOTCONN));
+        };
+        let Some(target) = target.upgrade() else {
+            return Ok(Response::ReturnErrno(errno::ECONNREFUSED));
+        };
+        drop(peer);
+        (endpoint, target, nonblocking)
+    };
+    unix_datagram_write_to(task, fd, endpoint, target, data, nonblocking)
+}
+
+/// Start an atomic Unix datagram send to one already-resolved destination.
+///
+/// The target queue is captured before suspension so unlink and rebinding
+/// cannot redirect an in-flight syscall to a different endpoint.
+pub fn unix_datagram_write_to(
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<UnixDatagramEndpoint>,
+    target: Arc<Mutex<UnixDatagramQueue>>,
+    data: Vec<u8>,
+    nonblocking: bool,
+) -> Result<Response, PendingSyscall> {
+    if data.len() > UNIX_DATAGRAM_CAPACITY {
+        return Ok(Response::ReturnErrno(libc::EMSGSIZE));
+    }
+    let ancillary = UnixAncillary {
+        rights: Vec::new(),
+        credentials: credentials_of(&task),
+    };
+    match unix_datagram_write_snapshot(&task, fd, &endpoint, &target, &data, &ancillary) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramWrite(
+            PendingUnixDatagramWrite {
+                task,
+                fd,
+                endpoint,
+                target,
+                data,
+                ancillary,
+            },
+        )),
+    }
+}
+
+/// Start an atomic Unix datagram message carrying virtual rights.
+pub fn unix_datagram_sendmsg_to(
+    task: Arc<Task>,
+    fd: i32,
+    endpoint: Arc<UnixDatagramEndpoint>,
+    target: Arc<Mutex<UnixDatagramQueue>>,
+    data: Vec<u8>,
+    ancillary: UnixAncillary,
+    nonblocking: bool,
+) -> Result<Response, PendingSyscall> {
+    if data.len() > UNIX_DATAGRAM_CAPACITY {
+        return Ok(Response::ReturnErrno(libc::EMSGSIZE));
+    }
+    match unix_datagram_write_snapshot(&task, fd, &endpoint, &target, &data, &ancillary) {
+        PipeSnapshot::Complete(response) => Ok(response),
+        PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramWrite(
+            PendingUnixDatagramWrite {
+                task,
+                fd,
+                endpoint,
+                target,
+                data,
+                ancillary,
+            },
+        )),
+    }
+}
+
+/// Start a gathered-vectored connected Unix datagram send.
+pub fn unix_datagram_writev(
+    task: Arc<Task>,
+    fd: i32,
+    iov_ptr: u64,
+    iovcnt: u64,
+) -> Result<Response, PendingSyscall> {
+    let iovecs = match read_guest_iovecs(&task, iov_ptr, iovcnt) {
+        Ok(iovecs) => iovecs,
+        Err(response) => return Ok(response),
+    };
+    let mut total = 0usize;
+    for &(_, length) in &iovecs {
+        total = match total.checked_add(length) {
+            Some(total) if total <= UNIX_DATAGRAM_CAPACITY => total,
+            _ => return Ok(Response::ReturnErrno(libc::EMSGSIZE)),
+        };
+    }
+    let mut data = Vec::with_capacity(total);
+    for (address, length) in iovecs {
+        match child_mem::read(task.mem_pid(), address, length as u64) {
+            Ok(segment) => data.extend_from_slice(&segment),
+            Err(error) => return Ok(Response::ReturnErrno(errno_of(&error))),
+        }
+    }
+    unix_datagram_write(task, fd, data)
+}
+
 /// Import and validate an x86_64 `struct iovec` array from guest memory.
 fn read_guest_iovecs(
     task: &Task,
@@ -1286,6 +2038,332 @@ fn pipe_write_snapshot(
     } else {
         PipeSnapshot::Pending
     }
+}
+
+/// Attempt one read from the exact connected Unix stream endpoint.
+fn unix_stream_read_snapshot(
+    task: &Task,
+    fd: i32,
+    expected: &Arc<UnixStreamEndpoint>,
+    output: &ReadOutput,
+    message: Option<&UnixMessageOutput>,
+) -> PipeSnapshot {
+    let files = task.proc_.files.lock().unwrap();
+    match files.get(fd) {
+        Some(FdEntry::UnixStream(actual)) if Arc::ptr_eq(actual, expected) => {}
+        Some(_) => return PipeSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK)),
+        None => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+    }
+    let mut incoming = expected.incoming.lock().unwrap();
+    drop(files);
+    if incoming.buf.is_empty() {
+        return if incoming.writer_open {
+            PipeSnapshot::Pending
+        } else {
+            PipeSnapshot::Complete(Response::ReturnValue(0))
+        };
+    }
+    let length = output.capacity().min(incoming.buf.len());
+    let data: Vec<u8> = incoming.buf.iter().take(length).copied().collect();
+    match output.write_data(task, &data) {
+        Ok(0) => PipeSnapshot::Complete(Response::ReturnErrno(errno::EFAULT)),
+        Ok(written) => {
+            let ancillary = incoming
+                .ancillary
+                .front()
+                .filter(|(offset, _)| *offset < written)
+                .map(|(_, ancillary)| ancillary.clone());
+            if let Some(message) = message
+                && let Err(error) = write_unix_control(
+                    task,
+                    message,
+                    ancillary.as_ref(),
+                    expected.passcred(),
+                    false,
+                )
+            {
+                return PipeSnapshot::Complete(Response::ReturnErrno(error));
+            }
+            incoming.buf.drain(..written);
+            while incoming
+                .ancillary
+                .front()
+                .is_some_and(|(offset, _)| *offset < written)
+            {
+                incoming.ancillary.pop_front();
+            }
+            for (offset, _) in &mut incoming.ancillary {
+                *offset -= written;
+            }
+            PipeSnapshot::Complete(Response::ReturnValue(written as i64))
+        }
+        Err(error) => PipeSnapshot::Complete(Response::ReturnErrno(error)),
+    }
+}
+
+/// Attempt one write to the exact connected Unix stream endpoint.
+fn unix_stream_write_snapshot(
+    task: &Task,
+    fd: i32,
+    expected: &Arc<UnixStreamEndpoint>,
+    data: &[u8],
+    ancillary: Option<&UnixAncillary>,
+) -> PipeSnapshot {
+    let files = task.proc_.files.lock().unwrap();
+    match files.get(fd) {
+        Some(FdEntry::UnixStream(actual)) if Arc::ptr_eq(actual, expected) => {}
+        Some(_) => return PipeSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK)),
+        None => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+    }
+    let mut outgoing = expected.outgoing.lock().unwrap();
+    drop(files);
+    if !outgoing.reader_open {
+        drop(outgoing);
+        raise_sigpipe_if_default(task);
+        return PipeSnapshot::Complete(Response::ReturnErrno(errno::EPIPE));
+    }
+    let space = UNIX_STREAM_CAPACITY - outgoing.buf.len();
+    if space == 0 {
+        return PipeSnapshot::Pending;
+    }
+    let written = space.min(data.len());
+    let offset = outgoing.buf.len();
+    outgoing.buf.extend(&data[..written]);
+    if written > 0
+        && let Some(ancillary) = ancillary
+    {
+        outgoing.ancillary.push_back((offset, ancillary.clone()));
+    }
+    PipeSnapshot::Complete(Response::ReturnValue(written as i64))
+}
+
+/// Attempt one receive from the exact connected Unix datagram endpoint.
+fn unix_datagram_read_snapshot(
+    task: &Task,
+    fd: i32,
+    expected: &Arc<UnixDatagramEndpoint>,
+    output: &ReadOutput,
+    source_output: Option<(u64, u64)>,
+    message: Option<&UnixMessageOutput>,
+) -> PipeSnapshot {
+    let files = task.proc_.files.lock().unwrap();
+    match files.get(fd) {
+        Some(FdEntry::UnixDatagram(actual)) if Arc::ptr_eq(actual, expected) => {}
+        Some(_) => return PipeSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK)),
+        None => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+    }
+    let mut incoming = expected.incoming.lock().unwrap();
+    drop(files);
+    let Some(packet) = incoming.packets.front() else {
+        return PipeSnapshot::Pending;
+    };
+    let copied = output.capacity().min(packet.data.len());
+    if let Some((address, length_pointer)) = source_output
+        && let Err(error) =
+            write_unix_datagram_source(task, address, length_pointer, packet.source.as_deref())
+    {
+        return PipeSnapshot::Complete(Response::ReturnErrno(error));
+    }
+    if copied > 0 {
+        match output.write_data(task, &packet.data[..copied]) {
+            Ok(written) if written == copied => {}
+            Ok(_) => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EFAULT)),
+            Err(error) => return PipeSnapshot::Complete(Response::ReturnErrno(error)),
+        }
+    }
+    if let Some(message) = message
+        && let Err(error) = write_unix_control(
+            task,
+            message,
+            Some(&packet.ancillary),
+            expected.passcred(),
+            copied < packet.data.len(),
+        )
+    {
+        return PipeSnapshot::Complete(Response::ReturnErrno(error));
+    }
+    let packet = incoming
+        .packets
+        .pop_front()
+        .expect("front packet remains while queue is locked");
+    incoming.bytes -= packet.data.len();
+    PipeSnapshot::Complete(Response::ReturnValue(copied as i64))
+}
+
+/// Install received rights and serialize Unix ancillary records.
+///
+/// Newly installed slots are removed if either control-data or `msghdr`
+/// output faults. Rights that do not fit are dropped and `MSG_CTRUNC` is set.
+fn write_unix_control(
+    task: &Task,
+    output: &UnixMessageOutput,
+    ancillary: Option<&UnixAncillary>,
+    passcred: bool,
+    payload_truncated: bool,
+) -> Result<(), i32> {
+    let empty = UnixAncillary {
+        rights: Vec::new(),
+        credentials: credentials_of(task),
+    };
+    let ancillary = ancillary.unwrap_or(&empty);
+    let mut control = Vec::new();
+    let mut installed = Vec::new();
+    let mut flags = if payload_truncated { MSG_TRUNC } else { 0 };
+
+    if !ancillary.rights.is_empty() && output.control_capacity >= 20 {
+        let available = output.control_capacity.saturating_sub(16) / 4;
+        let count = available.min(ancillary.rights.len());
+        let mut files = task.proc_.files.lock().unwrap();
+        for slot in ancillary.rights.iter().take(count) {
+            let mut slot = slot.clone();
+            slot.cloexec = output.cloexec;
+            installed.push(files.install_slot(slot));
+        }
+        drop(files);
+        append_cmsg(
+            &mut control,
+            SCM_RIGHTS,
+            &installed
+                .iter()
+                .flat_map(|fd| fd.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        if count < ancillary.rights.len() {
+            flags |= MSG_CTRUNC;
+        }
+    } else if !ancillary.rights.is_empty() {
+        flags |= MSG_CTRUNC;
+    }
+
+    if passcred {
+        let mut credentials = Vec::with_capacity(12);
+        credentials.extend_from_slice(&ancillary.credentials.pid.to_le_bytes());
+        credentials.extend_from_slice(&ancillary.credentials.uid.to_le_bytes());
+        credentials.extend_from_slice(&ancillary.credentials.gid.to_le_bytes());
+        let padded = align_cmsg(control.len());
+        let needed = padded + 16 + credentials.len();
+        if needed <= output.control_capacity {
+            control.resize(padded, 0);
+            append_cmsg(&mut control, SCM_CREDENTIALS, &credentials);
+        } else {
+            flags |= MSG_CTRUNC;
+        }
+    }
+    control.truncate(output.control_capacity);
+
+    let result = (|| {
+        if !control.is_empty() {
+            child_mem::write(task.mem_pid(), output.control, &control)
+                .map_err(|error| errno_of(&error))?;
+        }
+        child_mem::write(
+            task.mem_pid(),
+            output.msg + 40,
+            &(control.len() as u64).to_le_bytes(),
+        )
+        .map_err(|error| errno_of(&error))?;
+        child_mem::write(task.mem_pid(), output.msg + 48, &flags.to_le_bytes())
+            .map_err(|error| errno_of(&error))
+    })();
+    if result.is_err() {
+        let mut files = task.proc_.files.lock().unwrap();
+        for fd in installed {
+            files.remove_slot(fd);
+        }
+    }
+    result
+}
+
+/// Append one naturally aligned x86-64 `cmsghdr`.
+fn append_cmsg(control: &mut Vec<u8>, kind: i32, data: &[u8]) {
+    control.resize(align_cmsg(control.len()), 0);
+    control.extend_from_slice(&(16 + data.len() as u64).to_le_bytes());
+    control.extend_from_slice(&SOL_SOCKET.to_le_bytes());
+    control.extend_from_slice(&kind.to_le_bytes());
+    control.extend_from_slice(data);
+    control.resize(align_cmsg(control.len()), 0);
+}
+
+/// Align one ancillary offset to `sizeof(size_t)` on x86-64.
+fn align_cmsg(length: usize) -> usize {
+    (length + 7) & !7
+}
+
+/// Attempt one atomic send to the exact connected Unix datagram endpoint.
+fn unix_datagram_write_snapshot(
+    task: &Task,
+    fd: i32,
+    expected: &Arc<UnixDatagramEndpoint>,
+    target: &Arc<Mutex<UnixDatagramQueue>>,
+    data: &[u8],
+    ancillary: &UnixAncillary,
+) -> PipeSnapshot {
+    let files = task.proc_.files.lock().unwrap();
+    match files.get(fd) {
+        Some(FdEntry::UnixDatagram(actual)) if Arc::ptr_eq(actual, expected) => {}
+        Some(_) => return PipeSnapshot::Complete(Response::ReturnErrno(errno::ENOTSOCK)),
+        None => return PipeSnapshot::Complete(Response::ReturnErrno(errno::EBADF)),
+    }
+    drop(files);
+    let mut outgoing = target.lock().unwrap();
+    if !outgoing.reader_open {
+        return PipeSnapshot::Complete(Response::ReturnErrno(errno::ECONNREFUSED));
+    }
+    if outgoing.bytes + data.len() > UNIX_DATAGRAM_CAPACITY {
+        return PipeSnapshot::Pending;
+    }
+    outgoing.bytes += data.len();
+    outgoing.packets.push_back(UnixDatagramPacket {
+        data: data.to_vec(),
+        source: expected.local_name.lock().unwrap().clone(),
+        ancillary: ancillary.clone(),
+    });
+    PipeSnapshot::Complete(Response::ReturnValue(data.len() as i64))
+}
+
+/// Snapshot the sender identity attached to Unix ancillary metadata.
+fn credentials_of(task: &Task) -> UnixCredentials {
+    // SAFETY: credential getters take no pointers and cannot violate memory
+    // safety. Microvisor intentionally shares the host uid/gid namespace.
+    UnixCredentials {
+        pid: task.real_tgid,
+        uid: unsafe { libc::getuid() },
+        gid: unsafe { libc::getgid() },
+    }
+}
+
+/// Copy one datagram sender address to `recvfrom(2)` output arguments.
+///
+/// Linux reports length zero for an unnamed sender. Named senders use the
+/// normal family-plus-`sun_path` length and may be truncated to the caller's
+/// supplied address capacity.
+fn write_unix_datagram_source(
+    task: &Task,
+    address: u64,
+    length_pointer: u64,
+    source: Option<&[u8]>,
+) -> Result<(), i32> {
+    let capacity = child_mem::read(task.mem_pid(), length_pointer, 4)
+        .map_err(|error| errno_of(&error))
+        .map(|bytes| u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize)?;
+    let Some(source) = source else {
+        child_mem::write(task.mem_pid(), length_pointer, &0u32.to_le_bytes())
+            .map_err(|error| errno_of(&error))?;
+        return Ok(());
+    };
+    let mut bytes = Vec::with_capacity(2 + source.len());
+    bytes.extend_from_slice(&microvisor_abi::socket::AF_UNIX.to_le_bytes());
+    bytes.extend_from_slice(source);
+    if address != 0 {
+        child_mem::write(task.mem_pid(), address, &bytes[..capacity.min(bytes.len())])
+            .map_err(|error| errno_of(&error))?;
+    }
+    child_mem::write(
+        task.mem_pid(),
+        length_pointer,
+        &(bytes.len() as u32).to_le_bytes(),
+    )
+    .map_err(|error| errno_of(&error))
 }
 
 /// Deliver Linux's default `SIGPIPE` action before returning `EPIPE`.
@@ -1511,8 +2589,8 @@ pub fn sys_fcntl(k: &Kernel, t: &Task, fd: u64, cmd: i32, arg: u64) -> Response 
                     return Response::ReturnValue(i64::from(flags));
                 }
                 let mut fl = s.status as i64;
-                // Sockets keep nonblocking in the entry; fold it into the
-                // reported flags so F_GETFL looks native.
+                // INET sockets predate slot-authoritative status flags and
+                // retain a mirrored nonblocking bit in their socket entry.
                 if let FdEntry::Socket(sock) = &s.entry
                     && sock.nonblocking
                 {

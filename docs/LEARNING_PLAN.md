@@ -608,6 +608,89 @@ their old masks after signal delivery.
 
 ---
 
+## Post-Stage-14 Roadmap
+
+The next compatibility work is ordered by application value and dependency:
+
+1. **AF_UNIX and `socketpair(2)` virtualization.** Start with unnamed
+   full-duplex stream socket pairs, then add pathname and abstract namespace
+   sockets, datagrams, and ancillary `SCM_RIGHTS`/`SCM_CREDENTIALS`.
+2. **Per-thread signal state and temporary wait masks.** Move masks to tasks
+   and implement `ppoll`, `pselect6`, and `epoll_pwait` mask swapping.
+3. **Exact epoll semantics.** Strengthen edge, one-shot, descriptor reuse,
+   close races, and high-cardinality behavior.
+4. **Event-driven reactor wakeups.** Replace bounded two-millisecond scans
+   with explicit descriptor-state wake commands while retaining one blocking
+   OS reactor thread and no async runtime.
+5. **Coherent file-backed shared mappings.** Unify `read`/`write`, `mmap`,
+   `msync`, fork, and multiple mappings without `userfaultfd`.
+6. **Process and thread correctness.** Add multithreaded `execve` de-threading,
+   stronger targeted-signal lifecycle rules, and useful non-namespace
+   `clone3` forms.
+7. **Network compatibility.** Add meaningful socket options, listen backlog,
+   read shutdown, IPv6, and selected ancillary-message support.
+
+---
+
+## Stage 15 — AF_UNIX Streams and Datagram Pairs
+
+> ✅ Unnamed stream/datagram pairs plus pathname and abstract stream and
+> datagram sockets are implemented and verified — learning document:
+> [`docs/stages/stage-15-unix-sockets.md`](stages/stage-15-unix-sockets.md).
+> The commit link will be added after Stage 15 is committed.
+
+Virtualize local inter-process byte streams and packet-preserving unnamed
+datagram pairs without proxying them through the host network stack or the
+Gofer.
+
+**Concepts to learn**
+- Linux Unix-domain socket namespaces versus unnamed socket pairs.
+- Full-duplex stream shutdown, EOF, `EPIPE`, and readiness semantics.
+- Datagram atomicity, truncating receive semantics, and queue backpressure.
+- gVisor's Sentry-resident Unix endpoint and connection model.
+- Why pathname socket lookup belongs to the virtual VFS while payload queues
+  remain Sentry resources.
+
+**Implementation tasks**
+- [x] Add an in-Sentry full-duplex Unix stream endpoint type.
+- [x] Implement `socketpair(AF_UNIX, SOCK_STREAM, 0, sv)`.
+- [x] Integrate scalar/vectored I/O, `poll`, `select`, and `epoll`.
+- [x] Preserve `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, EOF, `EPIPE`, and fd
+      duplication/fork lifetime semantics.
+- [x] Add native-comparison and worker-starvation integration tests.
+- [x] Design pathname and abstract namespace binding before implementing
+      `socket`/`bind`/`listen`/`connect`/`accept`.
+- [x] Implement pathname and abstract `SOCK_STREAM` binding, listening,
+      connecting, accepting, naming, stat, and unlink semantics.
+- [x] Keep blocking Unix accepts in the pending-syscall reactor.
+- [x] Add unnamed `socketpair(AF_UNIX, SOCK_DGRAM, 0, sv)` with atomic
+      packet queues, scalar/vectored I/O, readiness, ioctls, and
+      reactor-backed blocking.
+- [x] Add pathname and abstract datagram bind/connect/sendto/recvfrom,
+      source-address metadata, namespace lifetime, and reactor-backed waits.
+- [x] Add Unix `sendmsg`/`recvmsg`, virtual `SCM_RIGHTS`,
+      `SCM_CREDENTIALS`, `SO_PASSCRED`, control truncation, and
+      `MSG_CMSG_CLOEXEC`.
+
+**Milestone:** ✅ **PASSED** (2026-12-03) — twelve blocking Unix stream reads
+or accepts, and twelve blocking Unix datagram receives, remain pending beyond
+the eight-worker pool while an unrelated trapped clock syscall completes.
+Native Linux and Microvisor results match for unnamed stream/datagram pairs,
+pathname and abstract stream/datagram sockets, bidirectional scalar/vectored
+I/O, nonblocking operation, stream EOF and `EPIPE`, datagram packet boundaries,
+truncation and source addresses, poll/epoll readiness, socket identity,
+stat/unlink, dup, and fork.
+Rights-bearing and credential-bearing stream/datagram messages also match
+native descriptor sharing, close-on-exec, control truncation, and sender
+identity while blocking `recvmsg` calls remain reactor-owned.
+
+**Study material**
+- `man 2 socketpair`, `man 7 unix`
+- Linux `net/unix/af_unix.c`
+- gVisor: `pkg/sentry/socket/unix/`, `pkg/sentry/socket/unix/transport/`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

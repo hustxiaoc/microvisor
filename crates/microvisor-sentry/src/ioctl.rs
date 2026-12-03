@@ -97,6 +97,53 @@ pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Respo
     let Some(slot) = files.slot(fd) else {
         return Response::ReturnErrno(errno::EBADF);
     };
+    if matches!(
+        slot.entry,
+        FdEntry::UnixStream(_) | FdEntry::UnixDatagram(_) | FdEntry::UnixSocket(_)
+    ) {
+        if request == FIONBIO {
+            let nonblocking = match read_i32(t, arg) {
+                Ok(value) => value != 0,
+                Err(error) => return Response::ReturnErrno(error),
+            };
+            drop(files);
+            let mut files = t.proc_.files.lock().unwrap();
+            let Some(slot) = files.slot_mut(fd) else {
+                return Response::ReturnErrno(errno::EBADF);
+            };
+            const O_NONBLOCK: u32 = 0o4000;
+            if nonblocking {
+                slot.status |= O_NONBLOCK;
+            } else {
+                slot.status &= !O_NONBLOCK;
+            }
+            trace!("ioctl FIONBIO Unix socket fd={fd} nonblock={nonblocking}");
+            return Response::ReturnValue(0);
+        }
+        if request == FIOASYNC {
+            return Response::ReturnValue(0);
+        }
+        if request == FIONREAD {
+            let pending = match &slot.entry {
+                FdEntry::UnixStream(endpoint) => {
+                    endpoint.incoming.lock().unwrap().buf.len() as i32
+                }
+                FdEntry::UnixDatagram(endpoint) => endpoint
+                    .incoming
+                    .lock()
+                    .unwrap()
+                    .packets
+                    .front()
+                    .map_or(0, |packet| packet.data.len() as i32),
+                // A listener has no connected receive queue. Linux returns
+                // zero until accept creates a connected open description.
+                FdEntry::UnixSocket(_) => 0,
+                _ => unreachable!("Unix socket kind checked above"),
+            };
+            return write_i32(t, arg, pending);
+        }
+        return Response::ReturnErrno(errno::ENOTTY);
+    }
     match &slot.entry {
         // Pre-jump real fds are identically numbered by definition: the
         // vetted terminal set and generic nonblocking toggle execute for

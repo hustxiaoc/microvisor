@@ -29,7 +29,8 @@ use crate::seccomp;
 use crate::handlers::Kernel;
 use crate::pollables::{
     PendingEpollWait, PendingEventFdWrite, PendingPipeRead, PendingPipeWrite,
-    PendingPoll, PendingPollableRead,
+    PendingPoll, PendingPollableRead, PendingUnixDatagramRead, PendingUnixDatagramWrite,
+    PendingUnixStreamRead, PendingUnixStreamWrite,
 };
 use crate::signal::PendingSignalSuspend;
 use crate::sock::{PendingAccept, PendingConnect, PendingRecv, PendingSelect, PendingSend};
@@ -74,6 +75,14 @@ pub enum PendingSyscall {
     PollableRead(PendingPollableRead),
     /// A blocking eventfd `write(2)`.
     EventFdWrite(PendingEventFdWrite),
+    /// A blocking connected Unix stream read.
+    UnixStreamRead(PendingUnixStreamRead),
+    /// A blocking connected Unix stream write.
+    UnixStreamWrite(PendingUnixStreamWrite),
+    /// A blocking connected Unix datagram receive.
+    UnixDatagramRead(PendingUnixDatagramRead),
+    /// A blocking connected Unix datagram send.
+    UnixDatagramWrite(PendingUnixDatagramWrite),
     /// An `rt_sigsuspend(2)` wait under a temporary signal mask.
     SignalSuspend(PendingSignalSuspend),
 }
@@ -94,6 +103,10 @@ impl PendingSyscall {
             Self::PipeWrite(write) => write.tid(),
             Self::PollableRead(read) => read.tid(),
             Self::EventFdWrite(write) => write.tid(),
+            Self::UnixStreamRead(read) => read.tid(),
+            Self::UnixStreamWrite(write) => write.tid(),
+            Self::UnixDatagramRead(read) => read.tid(),
+            Self::UnixDatagramWrite(write) => write.tid(),
             Self::SignalSuspend(suspend) => suspend.tid(),
         }
     }
@@ -114,6 +127,10 @@ impl PendingSyscall {
             Self::PipeWrite(write) => write.poll(kernel),
             Self::PollableRead(read) => read.poll(kernel),
             Self::EventFdWrite(write) => write.poll(kernel),
+            Self::UnixStreamRead(read) => read.poll(kernel),
+            Self::UnixStreamWrite(write) => write.poll(kernel),
+            Self::UnixDatagramRead(read) => read.poll(kernel),
+            Self::UnixDatagramWrite(write) => write.poll(kernel),
             Self::SignalSuspend(suspend) => suspend.poll(kernel),
         }
     }

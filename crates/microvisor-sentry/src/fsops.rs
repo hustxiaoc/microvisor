@@ -649,7 +649,12 @@ fn stat_fd(k: &Kernel, t: &Task, fd: i32) -> Result<Vec<u8>, FdErr> {
         // /dev/tty stats like the terminal it is (a character device).
         Some(FdEntry::Tty { .. }) => Ok(crate::handlers::fake_stat(libc::S_IFCHR, 0)),
         // Synthesized kinds: build the same fake stat fstat would produce.
-        Some(FdEntry::Socket(_)) => Ok(crate::handlers::fake_stat(libc::S_IFSOCK, 0)),
+        Some(FdEntry::Socket(_))
+        | Some(FdEntry::UnixStream(_))
+        | Some(FdEntry::UnixDatagram(_))
+        | Some(FdEntry::UnixSocket(_)) => {
+            Ok(crate::handlers::fake_stat(libc::S_IFSOCK, 0))
+        }
         Some(FdEntry::PipeRead { .. }) | Some(FdEntry::PipeWrite { .. }) => {
             Ok(crate::handlers::fake_stat(libc::S_IFIFO, 0))
         }

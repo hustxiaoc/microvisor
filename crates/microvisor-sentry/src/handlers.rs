@@ -93,6 +93,8 @@ pub struct Kernel {
     pub(crate) dentry: crate::dentry::DentryCache,
     /// The shared arena allocator and page cache (Stage 11).
     pub(crate) shared: Mutex<crate::shared::SharedState>,
+    /// Pathname and abstract Unix-domain socket bindings (Stage 15).
+    pub(crate) unix_sockets: Mutex<crate::sock::UnixSocketNamespace>,
 }
 
 impl Kernel {
@@ -110,6 +112,7 @@ impl Kernel {
             vfs: std::sync::RwLock::new(crate::vfs::Vfs::new()),
             dentry: crate::dentry::DentryCache::default(),
             shared: Mutex::new(crate::shared::SharedState::new()),
+            unix_sockets: Mutex::new(crate::sock::UnixSocketNamespace::default()),
         }
     }
 
@@ -252,6 +255,52 @@ impl Kernel {
             };
         }
         if nr == SYS_RECVFROM {
+            if matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixDatagram(_))
+            ) {
+                if a[3] != 0 || (a[4] != 0 && a[5] == 0) {
+                    return DispatchResult::Immediate(signal::deliver_on_answer(
+                        &t,
+                        Response::ReturnErrno(errno::EOPNOTSUPP),
+                    ));
+                }
+                let source_output = (a[4] != 0).then_some((a[4], a[5]));
+                return match pollables::unix_datagram_recvfrom(
+                    std::sync::Arc::clone(&t),
+                    a[0] as u32 as i32,
+                    a[1],
+                    a[2],
+                    source_output,
+                ) {
+                    Ok(response) => {
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                    }
+                    Err(pending) => DispatchResult::Pending(pending),
+                };
+            }
+            if matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixStream(_))
+            ) {
+                if a[3] != 0 {
+                    return DispatchResult::Immediate(signal::deliver_on_answer(
+                        &t,
+                        Response::ReturnErrno(errno::EOPNOTSUPP),
+                    ));
+                }
+                return match pollables::unix_stream_read(
+                    std::sync::Arc::clone(&t),
+                    a[0] as u32 as i32,
+                    a[1],
+                    a[2],
+                ) {
+                    Ok(response) => {
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                    }
+                    Err(pending) => DispatchResult::Pending(pending),
+                };
+            }
             return match self.sys_recvfrom(
                 std::sync::Arc::clone(&t),
                 a[0],
@@ -293,10 +342,42 @@ impl Kernel {
         if nr == SYS_READ
             && matches!(
                 t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixDatagram(_))
+            )
+        {
+            return match pollables::unix_datagram_read(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READ
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
                 Some(FdEntry::PipeRead { .. })
             )
         {
             return match pollables::pipe_read(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READ
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixStream(_))
+            )
+        {
+            return match pollables::unix_stream_read(
                 std::sync::Arc::clone(&t),
                 a[0] as u32 as i32,
                 a[1],
@@ -325,6 +406,63 @@ impl Kernel {
             };
         }
         if nr == SYS_SENDTO {
+            if matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixDatagram(_))
+            ) {
+                let data = match child_mem::read(t.mem_pid(), a[1], a[2]) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        return DispatchResult::Immediate(signal::deliver_on_answer(
+                            &t,
+                            Response::ReturnErrno(errno_of(&error)),
+                        ));
+                    }
+                };
+                return match self.unix_datagram_sendto(
+                    std::sync::Arc::clone(&t),
+                    a[0] as u32 as i32,
+                    data,
+                    a[3],
+                    a[4],
+                    a[5],
+                ) {
+                    Ok(response) => {
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                    }
+                    Err(pending) => DispatchResult::Pending(pending),
+                };
+            }
+            if matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixStream(_))
+            ) {
+                if a[3] != 0 || a[4] != 0 || a[5] != 0 {
+                    return DispatchResult::Immediate(signal::deliver_on_answer(
+                        &t,
+                        Response::ReturnErrno(errno::EOPNOTSUPP),
+                    ));
+                }
+                let data = match child_mem::read(t.mem_pid(), a[1], a[2]) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        return DispatchResult::Immediate(signal::deliver_on_answer(
+                            &t,
+                            Response::ReturnErrno(errno_of(&error)),
+                        ));
+                    }
+                };
+                return match pollables::unix_stream_write(
+                    std::sync::Arc::clone(&t),
+                    a[0] as u32 as i32,
+                    data,
+                ) {
+                    Ok(response) => {
+                        DispatchResult::Immediate(signal::deliver_on_answer(&t, response))
+                    }
+                    Err(pending) => DispatchResult::Pending(pending),
+                };
+            }
             return match self.sys_sendto(
                 std::sync::Arc::clone(&t),
                 a[0],
@@ -366,6 +504,30 @@ impl Kernel {
         if nr == SYS_WRITE
             && matches!(
                 t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixDatagram(_))
+            )
+        {
+            let data = match child_mem::read(t.mem_pid(), a[1], a[2]) {
+                Ok(data) => data,
+                Err(error) => {
+                    return DispatchResult::Immediate(signal::deliver_on_answer(
+                        &t,
+                        Response::ReturnErrno(errno_of(&error)),
+                    ));
+                }
+            };
+            return match pollables::unix_datagram_write(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                data,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITE
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
                 Some(FdEntry::PipeWrite { .. })
             )
         {
@@ -379,6 +541,30 @@ impl Kernel {
                 }
             };
             return match pollables::pipe_write(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                data,
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITE
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixStream(_))
+            )
+        {
+            let data = match child_mem::read(t.mem_pid(), a[1], a[2]) {
+                Ok(data) => data,
+                Err(error) => {
+                    return DispatchResult::Immediate(signal::deliver_on_answer(
+                        &t,
+                        Response::ReturnErrno(errno_of(&error)),
+                    ));
+                }
+            };
+            return match pollables::unix_stream_write(
                 std::sync::Arc::clone(&t),
                 a[0] as u32 as i32,
                 data,
@@ -430,6 +616,38 @@ impl Kernel {
         if nr == SYS_READV
             && matches!(
                 t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixDatagram(_))
+            )
+        {
+            return match pollables::unix_datagram_readv(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixStream(_))
+            )
+        {
+            return match pollables::unix_stream_readv(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_READV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
                 Some(FdEntry::EventFd(_))
                     | Some(FdEntry::TimerFd(_))
                     | Some(FdEntry::SignalFd(_))
@@ -452,6 +670,38 @@ impl Kernel {
             )
         {
             return match pollables::pipe_writev(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITEV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixDatagram(_))
+            )
+        {
+            return match pollables::unix_datagram_writev(
+                std::sync::Arc::clone(&t),
+                a[0] as u32 as i32,
+                a[1],
+                a[2],
+            ) {
+                Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response)),
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
+        if nr == SYS_WRITEV
+            && matches!(
+                t.proc_.files.lock().unwrap().get(a[0] as u32 as i32),
+                Some(FdEntry::UnixStream(_))
+            )
+        {
+            return match pollables::unix_stream_writev(
                 std::sync::Arc::clone(&t),
                 a[0] as u32 as i32,
                 a[1],
@@ -598,6 +848,7 @@ impl Kernel {
 
             // -- Virtualized: sockets (Stage 3, implemented in crate::sock) --
             SYS_SOCKET => self.sys_socket(&t, a[0], a[1], a[2]),
+            SYS_SOCKETPAIR => self.sys_socketpair(&t, a[0], a[1], a[2], a[3]),
             SYS_BIND => self.sys_bind(&t, a[0], a[1], a[2]),
             SYS_LISTEN => self.sys_listen(&t, a[0], a[1]),
             SYS_SHUTDOWN => self.sys_shutdown(&t, a[0], a[1]),
@@ -898,6 +1149,9 @@ impl Kernel {
                 // reaching this ordinary synchronous dispatcher.
                 unreachable!("socket read dispatched before sys_read")
             }
+            Some(FdEntry::UnixStream(_)) => {
+                unreachable!("Unix stream read dispatched before sys_read")
+            }
             // Stage 4 pollables and the Stage 5 virtual devices.
             Some(FdEntry::PipeRead { .. })
             | Some(FdEntry::EventFd(_))
@@ -958,6 +1212,9 @@ impl Kernel {
                 // Socket writes take the immediate-or-pending path before
                 // reaching this ordinary synchronous dispatcher.
                 unreachable!("socket write dispatched before sys_write")
+            }
+            Some(FdEntry::UnixStream(_)) => {
+                unreachable!("Unix stream write dispatched before sys_write")
             }
             Some(FdEntry::PipeWrite { .. })
             | Some(FdEntry::EventFd(_))
@@ -1318,7 +1575,9 @@ impl Kernel {
             | Some(FdEntry::TimerFd(_))
             | Some(FdEntry::SignalFd(_))
             | Some(FdEntry::EpollFd(_))
-            | Some(FdEntry::Socket(_)) => Response::ReturnErrno(errno::ESPIPE),
+            | Some(FdEntry::Socket(_))
+            | Some(FdEntry::UnixStream(_))
+            | Some(FdEntry::UnixDatagram(_)) => Response::ReturnErrno(errno::ESPIPE),
             _ => Response::ReturnErrno(errno::EBADF),
         }
     }
@@ -1353,7 +1612,10 @@ impl Kernel {
                         Err(e) => return Response::ReturnErrno(errno_of(&e)),
                     }
                 }
-                Some(FdEntry::Socket(_)) => {
+                Some(FdEntry::Socket(_))
+                | Some(FdEntry::UnixStream(_))
+                | Some(FdEntry::UnixDatagram(_))
+                | Some(FdEntry::UnixSocket(_)) => {
                     // Sockets have no Gofer stat; synthesize a minimal
                     // S_IFSOCK struct stat (glibc only checks the type).
                     drop(fs);
@@ -1415,6 +1677,16 @@ impl Kernel {
         };
         if let Some((kind, rel)) = self.synth_of(&resolved) {
             return procfs::stat_path(t, kind, &rel, statbuf);
+        }
+        if self.unix_sockets.lock().unwrap().contains_path(&resolved) {
+            return match child_mem::write(
+                t.mem_pid(),
+                statbuf,
+                &fake_stat(libc::S_IFSOCK, 0),
+            ) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(error) => Response::ReturnErrno(errno_of(&error)),
+            };
         }
         if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
             return match fs.lookup(&rel) {
@@ -1733,6 +2005,10 @@ impl Kernel {
             Ok(r) => r,
             Err(e) => return Response::ReturnErrno(e),
         };
+        if flags & 0x200 == 0 && self.unix_sockets.lock().unwrap().unlink_path(&resolved) {
+            self.dentry.invalidate(&resolved);
+            return Response::ReturnValue(0);
+        }
         if let Some((fs, rel)) = self.tmpfs_of(&resolved) {
             return match fs.unlink(&rel, flags & 0x200 != 0) {
                 Ok(()) => Response::ReturnValue(0),
@@ -2034,6 +2310,7 @@ fn syscall_name(nr: i32) -> String {
         SYS_ACCESS => "access",
         SYS_GETPID => "getpid",
         SYS_SOCKET => "socket",
+        SYS_SOCKETPAIR => "socketpair",
         SYS_CONNECT => "connect",
         SYS_ACCEPT => "accept",
         SYS_SENDTO => "sendto",

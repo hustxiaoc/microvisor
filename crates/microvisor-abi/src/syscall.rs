@@ -50,6 +50,8 @@ pub const SYS_ACCESS: i32 = 21;
 pub const SYS_GETPID: i32 = 39;
 /// `socket(domain, type, protocol)` — Stage 3: AF_INET only, via the netstack.
 pub const SYS_SOCKET: i32 = 41;
+/// `socketpair(2)` on Linux x86_64.
+pub const SYS_SOCKETPAIR: i32 = 53;
 /// `connect(sockfd, addr, len)`
 pub const SYS_CONNECT: i32 = 42;
 /// `accept(sockfd, addr, len)`

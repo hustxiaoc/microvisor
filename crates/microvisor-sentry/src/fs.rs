@@ -31,6 +31,7 @@
 //!   instead of sharing it.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,18 @@ use microvisor_netstack::SocketHandle;
 
 /// Pipe buffer capacity (Linux default is 64 KiB).
 pub const PIPE_CAPACITY: usize = 64 * 1024;
+/// Capacity of one direction of an unnamed Unix stream pair.
+///
+/// Linux autotunes Unix socket buffers and normally exposes more capacity.
+/// The teaching implementation uses one bounded 64 KiB queue per direction
+/// so readiness and backpressure remain explicit and deterministic.
+pub const UNIX_STREAM_CAPACITY: usize = 64 * 1024;
+/// Aggregate payload capacity of one Unix datagram receive queue.
+///
+/// Linux accounts socket memory rather than only payload bytes. Microvisor
+/// uses a deterministic 64 KiB payload budget so full-queue backpressure is
+/// easy to teach and test while each datagram remains atomic.
+pub const UNIX_DATAGRAM_CAPACITY: usize = 64 * 1024;
 
 /// What kind of transport a socket fd carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +141,309 @@ impl Drop for PipeEnd {
         } else {
             queue.write_open = false;
         }
+    }
+}
+
+/// One directional byte queue in an unnamed Unix stream connection.
+///
+/// Linux implements Unix sockets in `net/unix/af_unix.c`; gVisor mirrors the
+/// endpoint and queue model in
+/// [`pkg/sentry/socket/unix/transport`](https://github.com/google/gvisor/tree/master/pkg/sentry/socket/unix/transport).
+/// Microvisor keeps both directions entirely in the Sentry and never asks the
+/// host network stack or Gofer to move payload bytes.
+#[derive(Debug)]
+pub struct UnixStreamQueue {
+    /// Bytes written by one endpoint and not yet read by its peer.
+    pub buf: VecDeque<u8>,
+    /// Ancillary records keyed by their byte offset from the queue front.
+    pub ancillary: VecDeque<(usize, UnixAncillary)>,
+    /// Whether the receiving endpoint still exists.
+    pub reader_open: bool,
+    /// Whether the sending endpoint still exists.
+    pub writer_open: bool,
+}
+
+/// One open description of a connected unnamed `AF_UNIX` stream endpoint.
+///
+/// Each endpoint receives from `incoming` and sends to `outgoing`. Dup and
+/// fork share this object through `Arc`; closing the final reference shuts
+/// both local directions, producing EOF and `EPIPE` at the peer as specified
+/// by `socketpair(2)` and `unix(7)`.
+#[derive(Debug)]
+pub struct UnixStreamEndpoint {
+    /// Queue carrying peer-to-local bytes.
+    pub incoming: Arc<Mutex<UnixStreamQueue>>,
+    /// Queue carrying local-to-peer bytes.
+    pub outgoing: Arc<Mutex<UnixStreamQueue>>,
+    /// Local Unix address in raw `sun_path` form; empty means unnamed.
+    pub local_name: Vec<u8>,
+    /// Peer Unix address in raw `sun_path` form; empty means unnamed.
+    pub peer_name: Vec<u8>,
+    /// The local pre-connect socket state, retained so abstract and pathname
+    /// bindings remain owned until the connected endpoint finally closes.
+    pub binding_lease: Option<Arc<Mutex<UnixSocketState>>>,
+    /// Whether received messages should include sender credentials.
+    pub passcred: AtomicBool,
+}
+
+impl UnixStreamEndpoint {
+    /// Create two connected full-duplex stream endpoints.
+    ///
+    /// The returned endpoints have independent incoming queues and cross-link
+    /// their outgoing queues. No operation can fail because all state is
+    /// allocated in Sentry memory.
+    pub fn pair() -> (Arc<Self>, Arc<Self>) {
+        Self::pair_named(Vec::new(), Vec::new(), None, None)
+    }
+
+    /// Create two connected endpoints with explicit local names.
+    ///
+    /// `left_name` and `right_name` use Linux `sockaddr_un.sun_path` bytes:
+    /// pathname names include their terminating NUL and abstract names begin
+    /// with NUL. The names are immutable after connection establishment.
+    pub fn pair_named(
+        left_name: Vec<u8>,
+        right_name: Vec<u8>,
+        left_lease: Option<Arc<Mutex<UnixSocketState>>>,
+        right_lease: Option<Arc<Mutex<UnixSocketState>>>,
+    ) -> (Arc<Self>, Arc<Self>) {
+        let left_to_right = Arc::new(Mutex::new(UnixStreamQueue {
+            buf: VecDeque::new(),
+            ancillary: VecDeque::new(),
+            reader_open: true,
+            writer_open: true,
+        }));
+        let right_to_left = Arc::new(Mutex::new(UnixStreamQueue {
+            buf: VecDeque::new(),
+            ancillary: VecDeque::new(),
+            reader_open: true,
+            writer_open: true,
+        }));
+        (
+            Arc::new(Self {
+                incoming: Arc::clone(&right_to_left),
+                outgoing: Arc::clone(&left_to_right),
+                local_name: left_name.clone(),
+                peer_name: right_name.clone(),
+                binding_lease: left_lease,
+                passcred: AtomicBool::new(false),
+            }),
+            Arc::new(Self {
+                incoming: left_to_right,
+                outgoing: right_to_left,
+                local_name: right_name,
+                peer_name: left_name,
+                binding_lease: right_lease,
+                passcred: AtomicBool::new(false),
+            }),
+        )
+    }
+}
+
+impl Drop for UnixStreamEndpoint {
+    fn drop(&mut self) {
+        // Each direction has a distinct mutex, so taking the locks
+        // sequentially cannot self-deadlock. Marking incoming's reader and
+        // outgoing's writer closed models closing both halves of one socket.
+        self.incoming.lock().unwrap().reader_open = false;
+        self.outgoing.lock().unwrap().writer_open = false;
+    }
+}
+
+/// Sender identity attached to one Unix-domain message.
+#[derive(Debug, Clone, Copy)]
+pub struct UnixCredentials {
+    /// Real thread-group id exposed by Microvisor as the process id.
+    pub pid: i32,
+    /// Real user id shared by the sandbox and Sentry.
+    pub uid: u32,
+    /// Real group id shared by the sandbox and Sentry.
+    pub gid: u32,
+}
+
+/// Ancillary metadata transferred with one Unix-domain message.
+#[derive(Debug, Clone)]
+pub struct UnixAncillary {
+    /// Virtual open-description slots carried by `SCM_RIGHTS`.
+    pub rights: Vec<FdSlot>,
+    /// Sender credentials, emitted when the receiver enabled `SO_PASSCRED`.
+    pub credentials: UnixCredentials,
+}
+
+/// One atomic Unix datagram and its optional sender address.
+#[derive(Debug)]
+pub struct UnixDatagramPacket {
+    /// Complete payload supplied by one send operation.
+    pub data: Vec<u8>,
+    /// Sender `sun_path` bytes, or `None` for an unnamed sender.
+    pub source: Option<Vec<u8>>,
+    /// Descriptor and credential metadata attached to this packet.
+    pub ancillary: UnixAncillary,
+}
+
+/// One receive queue owned by a Unix datagram endpoint.
+///
+/// Unlike [`UnixStreamQueue`], each entry is one indivisible datagram.
+/// Reads may truncate a packet but always remove that complete packet, as
+/// required by `unix(7)`.
+#[derive(Debug)]
+pub struct UnixDatagramQueue {
+    /// Complete datagrams waiting for the receiving endpoint.
+    pub packets: VecDeque<UnixDatagramPacket>,
+    /// Aggregate payload bytes currently queued.
+    pub bytes: usize,
+    /// Whether the receiving endpoint still exists.
+    pub reader_open: bool,
+}
+
+/// One `AF_UNIX` datagram open description.
+///
+/// Every endpoint owns one receive queue. A connected peer is represented by
+/// a weak reference to another endpoint's queue, so closing the destination
+/// makes subsequent sends fail without keeping that destination alive.
+#[derive(Debug)]
+pub struct UnixDatagramEndpoint {
+    /// Queue carrying datagrams addressed to this endpoint.
+    pub incoming: Arc<Mutex<UnixDatagramQueue>>,
+    /// Default connected destination, if `connect(2)` or `socketpair(2)` set one.
+    pub peer: Mutex<Option<std::sync::Weak<Mutex<UnixDatagramQueue>>>>,
+    /// Local `sun_path` bytes, or `None` while unnamed.
+    pub local_name: Mutex<Option<Vec<u8>>>,
+    /// Connected peer `sun_path` bytes, or `None` while unconnected/unnamed.
+    pub peer_name: Mutex<Option<Vec<u8>>>,
+    /// Whether `recvmsg(2)` should synthesize `SCM_CREDENTIALS`.
+    pub passcred: AtomicBool,
+}
+
+impl UnixDatagramEndpoint {
+    /// Create one unbound and unconnected datagram endpoint.
+    pub fn fresh() -> Arc<Self> {
+        Arc::new(Self {
+            incoming: Arc::new(Mutex::new(UnixDatagramQueue {
+                packets: VecDeque::new(),
+                bytes: 0,
+                reader_open: true,
+            })),
+            peer: Mutex::new(None),
+            local_name: Mutex::new(None),
+            peer_name: Mutex::new(None),
+            passcred: AtomicBool::new(false),
+        })
+    }
+
+    /// Create two connected full-duplex datagram endpoints.
+    pub fn pair() -> (Arc<Self>, Arc<Self>) {
+        let left = Self::fresh();
+        let right = Self::fresh();
+        *left.peer.lock().unwrap() = Some(Arc::downgrade(&right.incoming));
+        *right.peer.lock().unwrap() = Some(Arc::downgrade(&left.incoming));
+        (left, right)
+    }
+}
+
+impl UnixStreamEndpoint {
+    /// Enable or disable `SO_PASSCRED` on this receive endpoint.
+    pub fn set_passcred(&self, enabled: bool) {
+        self.passcred.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Return whether this endpoint requests sender credentials.
+    pub fn passcred(&self) -> bool {
+        self.passcred.load(Ordering::Relaxed)
+    }
+}
+
+impl UnixDatagramEndpoint {
+    /// Enable or disable `SO_PASSCRED` on this receive endpoint.
+    pub fn set_passcred(&self, enabled: bool) {
+        self.passcred.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Return whether this endpoint requests sender credentials.
+    pub fn passcred(&self) -> bool {
+        self.passcred.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for UnixDatagramEndpoint {
+    fn drop(&mut self) {
+        self.incoming.lock().unwrap().reader_open = false;
+    }
+}
+
+/// A pathname, abstract, or unnamed Unix-domain socket address.
+///
+/// Pathnames are stored in normalized root-relative form. Abstract names
+/// preserve every byte following the leading NUL because Linux treats that
+/// byte sequence as an exact namespace key rather than a C string.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnixAddress {
+    /// A VFS pathname, normalized relative to the sandbox root.
+    Path(String),
+    /// An abstract namespace byte string without the leading NUL.
+    Abstract(Vec<u8>),
+}
+
+impl UnixAddress {
+    /// Return the bytes placed in `sockaddr_un.sun_path`.
+    ///
+    /// Pathname output includes a terminating NUL. Abstract output includes
+    /// the namespace's leading NUL. The result excludes `sa_family_t`.
+    pub fn sun_path_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Path(path) => {
+                let mut bytes = Vec::with_capacity(path.len() + 2);
+                bytes.push(b'/');
+                bytes.extend_from_slice(path.as_bytes());
+                bytes.push(0);
+                bytes
+            }
+            Self::Abstract(name) => {
+                let mut bytes = Vec::with_capacity(name.len() + 1);
+                bytes.push(0);
+                bytes.extend_from_slice(name);
+                bytes
+            }
+        }
+    }
+}
+
+/// One server-side connection waiting in a Unix stream listen queue.
+#[derive(Debug)]
+pub struct PendingUnixConnection {
+    /// The endpoint to install when the listener accepts this connection.
+    pub endpoint: Arc<UnixStreamEndpoint>,
+}
+
+/// One unconnected, bound, or listening Unix stream open description.
+///
+/// Dup and fork share this state through `Arc<Mutex<_>>`, matching Linux's
+/// open-file-description lifetime. Connected sockets transition to
+/// [`FdEntry::UnixStream`] because their data path is the endpoint itself.
+#[derive(Debug)]
+pub struct UnixSocketState {
+    /// Bound pathname or abstract address, if any.
+    pub address: Option<UnixAddress>,
+    /// Whether `listen(2)` has enabled connection queueing.
+    pub listening: bool,
+    /// Maximum pending connection count derived from `listen(backlog)`.
+    pub backlog: usize,
+    /// Connections created by `connect(2)` and awaiting `accept(2)`.
+    pub pending: VecDeque<PendingUnixConnection>,
+    /// Whether accepted/connected endpoints should emit sender credentials.
+    pub passcred: bool,
+}
+
+impl UnixSocketState {
+    /// Create a fresh unbound Unix stream socket.
+    pub fn fresh() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            address: None,
+            listening: false,
+            backlog: 0,
+            pending: VecDeque::new(),
+            passcred: false,
+        }))
     }
 }
 
@@ -271,6 +587,12 @@ pub enum FdEntry {
     },
     /// A socket living in the netstack (Stage 3).
     Socket(SocketEntry),
+    /// A connected unnamed Unix-domain stream endpoint (Stage 15).
+    UnixStream(Arc<UnixStreamEndpoint>),
+    /// A connected unnamed Unix-domain datagram endpoint (Stage 15).
+    UnixDatagram(Arc<UnixDatagramEndpoint>),
+    /// An unconnected, bound, or listening Unix-domain stream socket.
+    UnixSocket(Arc<Mutex<UnixSocketState>>),
     /// One of the child's few *real* fds from before the jump. It must
     /// really close in the child, so `close` on it answers CONTINUE.
     RealFd {

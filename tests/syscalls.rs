@@ -1415,6 +1415,84 @@ fn stage14_sigsuspend_pending_reactor_prevents_worker_starvation() {
     assert_eq!(run_in_sandbox(&binary), native);
 }
 
+/// Stage 15: unnamed AF_UNIX stream pairs preserve native full-duplex,
+/// readiness, flags, dup/fork lifetime, EOF/EPIPE, and reactor behavior.
+#[test]
+fn stage15_unix_socketpair_stream_semantics() {
+    let Some(binary) = build_fixture("unix_socketpair") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        ("unix socketpair ready\nunix socketpair ok\n".into(), 0)
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 15: pathname and abstract Unix stream listeners preserve native
+/// names, virtual socket nodes, accept flags, unlink, and reactor behavior.
+#[test]
+fn stage15_named_unix_stream_semantics() {
+    let Some(binary) = build_fixture("unix_named_stream") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        ("named unix accepts ready\nnamed unix streams ok\n".into(), 0)
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 15: unnamed AF_UNIX datagram pairs preserve packet boundaries,
+/// truncation, readiness, descriptor lifetime, and reactor behavior.
+#[test]
+fn stage15_unix_datagram_pair_semantics() {
+    let Some(binary) = build_fixture("unix_datagram_pair") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        ("unix datagram ready\nunix datagram ok\n".into(), 0)
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 15: pathname and abstract Unix datagrams preserve native source
+/// addressing, namespace lifetime, packet semantics, and reactor behavior.
+#[test]
+fn stage15_named_unix_datagram_semantics() {
+    let Some(binary) = build_fixture("unix_named_datagram") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        (
+            "named unix datagrams ready\nnamed unix datagrams ok\n".into(),
+            0
+        )
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 15: Unix sendmsg/recvmsg transfer virtual descriptors and sender
+/// credentials while ancillary-capable waits remain in the reactor.
+#[test]
+fn stage15_unix_ancillary_semantics() {
+    let Some(binary) = build_fixture("unix_ancillary") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        ("unix ancillary ready\nunix ancillary ok\n".into(), 0)
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
 /// Stage 5: ioctl per-fd dispatch — the vetted terminal group continues to
 /// a real pty (isatty, TIOCGWINSZ, termios), pipes answer FIONREAD, regular
 /// files answer FIONREAD = size − position, and unknown requests get ENOTTY.

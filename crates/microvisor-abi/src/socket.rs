@@ -1,6 +1,7 @@
 //! Socket ABI: address families, socket types, `sockaddr_in` wire format,
 //! and the `pollfd` structure — the pieces the socket syscalls exchange with
-//! the sandbox.
+//! the sandbox. Stage 15 adds `AF_UNIX` for Sentry-resident local socket
+//! pairs; pathname addresses arrive in a later increment.
 //!
 //! `struct sockaddr_in` (`uapi/linux/in.h`) is 16 bytes:
 //! `[family u16 LE][port u16 BE][addr u32 BE][zero u64]`. Ports and
@@ -8,6 +9,8 @@
 //! debugging, so the parse/serialize helpers below do the conversion in
 //! exactly one place.
 
+/// `AF_UNIX` / `AF_LOCAL` (`uapi/linux/socket.h`).
+pub const AF_UNIX: u16 = 1;
 /// `AF_INET` (`uapi/linux/socket.h`).
 pub const AF_INET: u16 = 2;
 /// `AF_INET6` — recognized so we can refuse it precisely (`EAFNOSUPPORT`).
