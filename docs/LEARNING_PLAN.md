@@ -696,7 +696,7 @@ identity while blocking `recvmsg` calls remain reactor-owned.
 > ✅ Spec-driven container environments are implemented and verified —
 > learning document:
 > [`docs/stages/stage-16-container-module.md`](stages/stage-16-container-module.md).
-> ([commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH))
+> ([commit `c4aeefa`](https://github.com/provon/avisor/commit/c4aeefa))
 
 Turn the container fragments (`--root`, hard-coded hostname, scattered
 mount defaults) into one declarative `ContainerSpec` + `prepare()` pipeline,

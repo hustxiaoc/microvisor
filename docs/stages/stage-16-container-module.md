@@ -1,6 +1,6 @@
 # Stage 16 — The Systematic Container Module
 
-> Implementation: [commit `COMMIT_HASH`](https://github.com/provon/avisor/commit/COMMIT_HASH)
+> Implementation: [commit `c4aeefa`](https://github.com/provon/avisor/commit/c4aeefa)
 
 Stage 16 turns Avisor's scattered container fragments into one declarative,
 systematically applied environment, modeled on the setup discipline of
