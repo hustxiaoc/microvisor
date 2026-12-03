@@ -9,7 +9,7 @@ path resolution matches native Linux for symlinks and `..`.
 [Stage 2 file confinement](stage-2-file-system.md) and the
 [Stage 4 /proc stubs](stage-4-processes-signals-compatibility.md). This
 stage's commit:
-[`28ff051`](https://github.com/hustxiaoc/microvisor/commit/28ff051).
+[`28ff051`](https://github.com/hustxiaoc/avisor/commit/28ff051).
 See the [learning plan](../LEARNING_PLAN.md#stage-8--a-real-vfs-layer) and
 the [design boundaries](../design/stage-8-vfs.md).
 
@@ -67,12 +67,12 @@ Gofer — the VFS dispatch routes by mount, not by path prefix.
 
 ```sh
 cargo build --workspace && cargo test --workspace
-MICROVISOR_BUSYBOX=/tmp/bb/bin/busybox cargo test --test syscalls stage8 -- --nocapture
+AVISOR_BUSYBOX=/tmp/bb/bin/busybox cargo test --test syscalls stage8 -- --nocapture
 
 # manual (musl or static rootfs):
-./target/debug/microvisor run --root /path/to/rootfs /bin/sh -c \
+./target/debug/avisor run --root /path/to/rootfs /bin/sh -c \
   'mkdir -p /mnt && mount -t tmpfs none /mnt && echo hi > /mnt/f && cat /mnt/f && umount /mnt'
-./target/debug/microvisor run --root /path/to/rootfs /bin/ls /proc
+./target/debug/avisor run --root /path/to/rootfs /bin/ls /proc
 ```
 
 ## Known limitations and divergences

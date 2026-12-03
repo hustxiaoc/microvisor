@@ -3,7 +3,7 @@
 //
 // Four empty eventfd reads, four full-counter eventfd writes, four disarmed
 // timerfd reads, and four signalfd reads wait concurrently. The sixteen waits
-// exceed Microvisor's maximum eight syscall workers. The main thread proves
+// exceed Avisor's maximum eight syscall workers. The main thread proves
 // an unrelated trapped clock_gettime(2) can run, then releases each wait
 // through the descriptor's native readiness mechanism.
 

@@ -2,7 +2,7 @@
 //
 // Sixteen connected TCP sockets are distributed across read(2), recvfrom(2),
 // and recvmsg(2). Every receiver blocks before the main thread performs a
-// trapped clock_gettime(2), exceeding Microvisor's maximum eight syscall
+// trapped clock_gettime(2), exceeding Avisor's maximum eight syscall
 // workers. The harness waits for the progress marker, then writes one byte to
 // every connection and verifies that all pending receive forms resume.
 

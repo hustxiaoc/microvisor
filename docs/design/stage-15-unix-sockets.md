@@ -1,6 +1,6 @@
 # Stage 15 Unix Socket Design
 
-This note defines Microvisor's Unix-domain model: connected unnamed stream and
+This note defines Avisor's Unix-domain model: connected unnamed stream and
 datagram pairs created by `socketpair(2)`, pathname and abstract stream
 listeners, and named datagram endpoints created through `socket(2)`,
 `bind(2)`, `listen(2)`, `connect(2)`, and `accept(2)`.
@@ -33,7 +33,7 @@ receive buffer is shorter than that packet, Linux copies the prefix and
 discards the unread tail. A zero-length packet is still a real queued message,
 so it must remain distinguishable from an empty receive queue.
 
-## Microvisor Endpoint Model
+## Avisor Endpoint Model
 
 `UnixStreamEndpoint::pair` creates two bounded byte queues, one for each
 direction. Each endpoint holds:
@@ -101,7 +101,7 @@ table lock. The queued message therefore owns the same open-description
 references that `dup(2)` or `fork(2)` would share. Sender close after
 `sendmsg(2)` does not invalidate the queued rights.
 
-On `recvmsg(2)`, Microvisor installs only the rights that fit in the control
+On `recvmsg(2)`, Avisor installs only the rights that fit in the control
 buffer, choosing the lowest free virtual fd numbers. `MSG_CMSG_CLOEXEC` sets
 the descriptor flag on those new slots. Excess rights are dropped and
 `MSG_CTRUNC` is reported. Installation is transactional with guest-memory
@@ -110,7 +110,7 @@ installed slots are removed and the message remains queued.
 
 Every queued Unix message snapshots the sender's real thread-group id, uid,
 and gid. A receiver with `SO_PASSCRED` gets that identity as
-`SCM_CREDENTIALS`. This is intentionally the host identity because Microvisor
+`SCM_CREDENTIALS`. This is intentionally the host identity because Avisor
 does not create pid or user namespaces. Explicit credentials on send are
 accepted only when all three values match the sender, which is the
 unprivileged Linux rule.
@@ -196,7 +196,7 @@ accept parks empty Unix listeners without consuming a syscall worker.
 The registry is intentionally a small overlay rather than a new general VFS
 inode implementation. Consequently pathname socket nodes participate in
 lookup, stat, and unlink, but rename, hard-link, chmod/chown, directory
-enumeration, and persistence across a Microvisor restart remain unsupported.
+enumeration, and persistence across a Avisor restart remain unsupported.
 
 ## Deliberate Scope
 

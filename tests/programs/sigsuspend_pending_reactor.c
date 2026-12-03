@@ -1,7 +1,7 @@
 // Stage 14 fixture: rt_sigsuspend waits do not exhaust syscall workers.
 //
 // Twelve child processes atomically replace their blocked SIGUSR1 mask with
-// an empty mask and suspend. This exceeds Microvisor's maximum eight syscall
+// an empty mask and suspend. This exceeds Avisor's maximum eight syscall
 // workers. The parent proves an unrelated trapped clock_gettime(2) can run,
 // then wakes every child and verifies old-mask restoration through its exit
 // status.

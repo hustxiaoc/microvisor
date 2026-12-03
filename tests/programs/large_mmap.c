@@ -1,6 +1,6 @@
 // Large sparse mmap and executable-protection fixture.
 //
-// V8 reserves address-space subspaces larger than Microvisor's original
+// V8 reserves address-space subspaces larger than Avisor's original
 // 256 MiB private arena and later adds PROT_EXEC to anonymous code pages.
 // This fixture verifies both Linux-visible contracts without executing
 // generated machine code.

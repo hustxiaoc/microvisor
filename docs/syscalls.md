@@ -1,6 +1,6 @@
 # Syscall Compatibility Matrix
 
-Per-syscall coverage of Microvisor's virtualization, updated as stages land
+Per-syscall coverage of Avisor's virtualization, updated as stages land
 (see [`LEARNING_PLAN.md`](LEARNING_PLAN.md)). Each syscall handler lands
 together with an integration test and an entry in this table.
 
@@ -32,7 +32,7 @@ Legend:
 | Unix-datagram naming/options/ioctl | 51, 52, 55, 16 | 🟡 | Bound and connected names are reported; unnamed socket pairs report family-only names. `SO_TYPE` returns `SOCK_DGRAM`, `SO_ERROR` returns zero, and `FIONREAD` reports the first queued packet length. |
 | Unix `sendmsg`, `recvmsg` | 46, 47 | ✅ | Stream and datagram iovecs use the reactor-backed Unix transport paths. Datagrams preserve destination/source names and `MSG_TRUNC`; stream controls are anchored to the first associated byte. |
 | Unix `SCM_RIGHTS` | 46, 47 | ✅ | Sends clone virtual fd slots at send time; receives install lowest-free virtual fds transactionally. `MSG_CMSG_CLOEXEC`, partial control-buffer delivery, `MSG_CTRUNC`, descriptor sharing, and dropped excess rights are preserved without exposing host fds. |
-| Unix `SCM_CREDENTIALS` / `SO_PASSCRED` | 46, 47, 54, 55 | ✅ | Receivers enabling `SO_PASSCRED` obtain sender real pid/uid/gid, matching Microvisor's non-user-namespaced identity model. Explicit credentials must exactly match the sender; the option round-trips through `getsockopt`. |
+| Unix `SCM_CREDENTIALS` / `SO_PASSCRED` | 46, 47, 54, 55 | ✅ | Receivers enabling `SO_PASSCRED` obtain sender real pid/uid/gid, matching Avisor's non-user-namespaced identity model. Explicit credentials must exactly match the sender; the option round-trips through `getsockopt`. |
 
 ## Stage 14 coverage (additions)
 
@@ -113,7 +113,7 @@ Legend:
 | `select`, `pselect6` | 23, 270 | 🟡 | Shares the pollfd readiness core; except-set never reported; sigmask ignored. |
 | `mremap` | 25 | 🟡 | Arena only: shrink in place, grow into adjacent free range, `MREMAP_MAYMOVE` relocates; no `MREMAP_FIXED`. |
 | `memfd_create` | 319 | 🟡 | Anonymous writable MemFile; no hugetlb, no seals. |
-| `uname` | 63 | ✅ | Virtual utsname (`microvisor`/`sandbox`/`5.15.microvisor`). |
+| `uname` | 63 | ✅ | Virtual utsname (`avisor`/`sandbox`/`5.15.avisor`). |
 | `sysinfo` | 99 | ✅ | Sandbox uptime, host-derived memory, live task count. |
 | `prlimit64`, `getrlimit`, `setrlimit` | 302, 97, 160 | 🟡 | Per-process stored table with sane defaults; **not enforced** (documented). |
 | `prctl` | 157 | 🟡 | Name get/set, dumpable, seccomp-mode=2, no_new_privs, capbset; rest `EINVAL`. |
@@ -222,7 +222,7 @@ Legend:
   the VFS walks components and expands symlinks before `..` applies
   (`open("link/..")` now matches Linux).
 - **The Gofer process is not itself sandboxed** (no chroot/namespaces —
-  unprivileged Microvisor can't). Its attack surface is one file; gVisor
+  unprivileged Avisor can't). Its attack surface is one file; gVisor
   strips its gofer's mount namespace via the privileged `runsc`. See
   [`design/security-boundary.md`](design/security-boundary.md).
 - **x32 ABI leak** (from Stage 0, still open): x32 syscalls fall through to

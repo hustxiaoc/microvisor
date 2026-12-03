@@ -7,7 +7,7 @@ common syscalls green.
 
 **History:** built on the
 [Stage 4 process/signal baseline](stage-4-processes-signals-compatibility.md).
-This stage's commit: [`9e9b085`](https://github.com/hustxiaoc/microvisor/commit/9e9b085).
+This stage's commit: [`9e9b085`](https://github.com/hustxiaoc/avisor/commit/9e9b085).
 See the [learning plan](../LEARNING_PLAN.md#stage-5--consolidation-most-of-gvisors-common-functionality),
 the [design boundaries](../design/stage-5-boundaries.md), and the
 [security boundary analysis](../design/security-boundary.md).
@@ -116,17 +116,17 @@ cargo test --workspace                       # busybox legs skip without the env
 
 # busybox smoke (static busybox required):
 apt-get download busybox-static && dpkg -x busybox-static_*.deb /tmp/bb
-MICROVISOR_BUSYBOX=/tmp/bb/bin/busybox cargo test --test syscalls stage5 -- --nocapture
+AVISOR_BUSYBOX=/tmp/bb/bin/busybox cargo test --test syscalls stage5 -- --nocapture
 
 # manual: a busybox root with applet symlinks
 mkdir -p /tmp/bbroot/bin && cp /tmp/bb/bin/busybox /tmp/bbroot/bin/
 for a in sh cat echo ls mkdir rm ln mv chmod; do ln -s busybox /tmp/bbroot/bin/$a; done
-PATH=/bin ./target/debug/microvisor run --root /tmp/bbroot /tmp/bbroot/bin/busybox \
+PATH=/bin ./target/debug/avisor run --root /tmp/bbroot /tmp/bbroot/bin/busybox \
     sh -c 'mkdir -p /t && echo hi > /t/f && cat /t/f'
 ```
 
 The net leg needs passwordless `sudo` (veth pair); the smoke suite's other
-legs run unprivileged. `RUST_LOG=microvisor=trace` shows every answered
+legs run unprivileged. `RUST_LOG=avisor=trace` shows every answered
 syscall; compare with `strace -f` on the native binary.
 
 ## Known limitations and divergences from gVisor
@@ -146,7 +146,7 @@ syscall; compare with `strace -f` on the native binary.
 
 ## Follow-up: real TTY support
 
-Commit [`57ec03e`](https://github.com/hustxiaoc/microvisor/commit/57ec03e)
+Commit [`57ec03e`](https://github.com/hustxiaoc/avisor/commit/57ec03e)
 closed the gap that made interactive shells print "can't access tty; job
 control turned off". Three ideas did the work, each a direct consequence of
 the architecture:

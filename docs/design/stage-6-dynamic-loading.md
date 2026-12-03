@@ -24,7 +24,7 @@ Subsequent `MAP_FIXED` mappings replace parts of that reservation with the
 executable, read-only, and writable segments. An anonymous `MAP_FIXED` mapping
 then supplies zero-filled BSS pages.
 
-## Microvisor
+## Avisor
 
 The launcher or virtual `execve(2)` reads the main ELF, parses `PT_INTERP`,
 reads the interpreter relative to the sandbox root, and combines both images
@@ -123,5 +123,5 @@ The sandbox never receives:
 File bytes cross the existing 9P boundary and are copied into anonymous child
 pages. The trusted trampoline can issue real memory syscalls only while the
 Sentry's bounded transaction counter is active. This is not equivalent to
-gVisor's hardened address-space implementation, but it preserves Microvisor's
+gVisor's hardened address-space implementation, but it preserves Avisor's
 learning-oriented Sentry/Gofer architecture.

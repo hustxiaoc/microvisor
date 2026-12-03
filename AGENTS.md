@@ -1,4 +1,4 @@
-# AGENTS.md — Working Constraints for Microvisor
+# AGENTS.md — Working Constraints for Avisor
 
 This file defines the rules every agent (human or AI) must follow when working in this
 repository. Read it before making any change. If you change anything this file documents,
@@ -6,11 +6,15 @@ update this file to match.
 
 ## Project Mission
 
-Microvisor is a **learning-oriented, from-scratch reimplementation of gVisor's core ideas
+Avisor is a **learning-oriented, from-scratch reimplementation of gVisor's core ideas
 in Rust**: a user-space kernel that intercepts Linux syscalls, virtualizes the resources
 they touch, and exposes only a narrow surface to the host kernel. The end goal is to run
 most of gVisor's common functionality (unmodified x86_64 Linux binaries: shell scripts,
 file I/O, network clients, multi-process programs).
+
+The name reads both ways: **a**pp **visor** (a user-space kernel supervising
+applications) and **agent** **visor** (a sandbox that agent workloads can run under).
+The project was formerly named *microvisor*.
 
 The project is a **vehicle for learning**. Every implementation step doubles as a study
 exercise, so clarity and explanation outrank cleverness and performance.
@@ -92,8 +96,8 @@ preference:
   considered done.
 - Add tests only under the existing `tests/` structure; do not create scaffolding,
   report, or summary files unless asked.
-- Match the existing crate layout from the README (`microvisor-abi`, `microvisor-sentry`,
-  `microvisor-gofer`, `microvisor-netstack`, `microvisor-cli`); keep each subsystem
+- Match the existing crate layout from the README (`avisor-abi`, `avisor-sentry`,
+  `avisor-gofer`, `avisor-netstack`, `avisor-cli`); keep each subsystem
   independently testable.
 - Rust edition 2024, stable toolchain. No nightly features without documenting the reason
   in `AGENTS.md`.

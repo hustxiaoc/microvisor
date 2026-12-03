@@ -1,6 +1,6 @@
 # Stage 14 I/O Pending-Syscall Reactor Design
 
-This note defines how Microvisor parks readiness waits without occupying a
+This note defines how Avisor parks readiness waits without occupying a
 syscall worker. The migrated operations are `poll(2)`, `ppoll(2)`,
 `epoll_wait(2)`, `epoll_pwait(2)`, `select(2)`, `pselect6(2)`, `accept(2)`,
 `accept4(2)`, blocking TCP `connect(2)`, and socket receive through `read(2)`,
@@ -21,10 +21,10 @@ gVisor follows the same model through
 Files expose readiness and event registration, while the task-blocking layer
 waits for notifications and then retries the syscall operation.
 
-## Microvisor Model
+## Avisor Model
 
 Seccomp user notification already blocks the guest thread until the Sentry
-answers its notification. Microvisor therefore uses the notification ID as a
+answers its notification. Avisor therefore uses the notification ID as a
 continuation token:
 
 1. A syscall worker validates arguments and computes one nonblocking readiness

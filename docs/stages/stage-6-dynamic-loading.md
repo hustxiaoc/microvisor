@@ -8,7 +8,7 @@ real `/bin/echo` and `/usr/bin/python3.11 -c ...` smoke tests pass.
 **History:** built on the
 [Stage 5 consolidation baseline](stage-5-consolidation.md). The stage changes
 landed in
-[`18a6cad`](https://github.com/hustxiaoc/microvisor/commit/18a6cad). See the
+[`18a6cad`](https://github.com/hustxiaoc/avisor/commit/18a6cad). See the
 [learning plan](../LEARNING_PLAN.md#stage-6--dynamic-loading-and-file-backed-memory-maps)
 and [design note](../design/stage-6-dynamic-loading.md).
 
@@ -74,7 +74,7 @@ allocation now rematerializes fresh zero pages with the requested protection.
 
 ## End to end
 
-For `microvisor run /bin/echo hello`:
+For `avisor run /bin/echo hello`:
 
 1. The launcher parses `/bin/echo` and reads its `PT_INTERP`,
    `/lib64/ld-linux-x86-64.so.2`, relative to the sandbox root.
@@ -100,12 +100,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Real dynamically linked distro programs:
-./target/debug/microvisor run /bin/echo dynamic-ok
-./target/debug/microvisor run /usr/bin/python3.11 -c \
+./target/debug/avisor run /bin/echo dynamic-ok
+./target/debug/avisor run /usr/bin/python3.11 -c \
     'print("python dynamic ok")'
 
 # Trace the mapping sequence:
-RUST_LOG=trace ./target/debug/microvisor run /bin/echo traced
+RUST_LOG=trace ./target/debug/avisor run /bin/echo traced
 
 # Native comparison:
 strace -f -e trace=openat,mmap,mprotect,munmap /bin/echo traced

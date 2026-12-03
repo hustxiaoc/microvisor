@@ -1,7 +1,7 @@
 //! Per-syscall integration tests (Stage 1).
 //!
 //! Each test builds a static fixture from `tests/programs/`, runs it under
-//! `microvisor run`, and asserts on output and exit status — the same binary
+//! `avisor run`, and asserts on output and exit status — the same binary
 //! is also run natively where useful, so we compare against real Linux
 //! behavior rather than against our own assumptions (`AGENTS.md` rule 4).
 //!
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 /// Where fixture binaries are built: a per-test-process temp directory.
 fn fixture_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("microvisor-tests-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("avisor-tests-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create fixture dir");
     dir
 }
@@ -86,11 +86,11 @@ fn build_dynamic_fixture(name: &str) -> Option<PathBuf> {
     Some(output)
 }
 
-/// Run `microvisor run [--root DIR] <binary> [args…]` with a timeout;
+/// Run `avisor run [--root DIR] <binary> [args…]` with a timeout;
 /// returns (stdout, stderr, exit code).
 fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String, i32) {
-    let microvisor = env!("CARGO_BIN_EXE_microvisor");
-    let mut cmd = Command::new(microvisor);
+    let avisor = env!("CARGO_BIN_EXE_avisor");
+    let mut cmd = Command::new(avisor);
     cmd.arg("run");
     if let Some(root) = root {
         cmd.arg("--root").arg(root);
@@ -101,7 +101,7 @@ fn run_mv(binary: &Path, root: Option<&Path>, args: &[&str]) -> (String, String,
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn microvisor");
+        .expect("spawn avisor");
 
     collect_sandbox(child, Duration::from_secs(15))
 }
@@ -134,7 +134,7 @@ fn collect_sandbox(mut child: std::process::Child, timeout: Duration) -> (String
     }
 }
 
-/// Run `microvisor run <binary>` with a timeout; returns (stdout, exit code).
+/// Run `avisor run <binary>` with a timeout; returns (stdout, exit code).
 fn run_in_sandbox(binary: &Path) -> (String, i32) {
     let (stdout, stderr, code) = run_mv(binary, None, &[]);
     if code != 0 {
@@ -202,8 +202,8 @@ fn exit_code_propagates() {
 fn loader_rejects_garbage() -> io::Result<()> {
     let bogus = fixture_dir().join("not-an-elf");
     std::fs::write(&bogus, b"definitely not an elf")?;
-    let microvisor = env!("CARGO_BIN_EXE_microvisor");
-    let out = Command::new(microvisor).arg("run").arg(&bogus).output()?;
+    let avisor = env!("CARGO_BIN_EXE_avisor");
+    let out = Command::new(avisor).arg("run").arg(&bogus).output()?;
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("error"), "expected an error, got: {stderr}");
@@ -233,7 +233,7 @@ fn dynamic_hello_loads_interpreter_and_libc() {
 
 /// Build (once) a rootfs fixture directory with a few known files, returning
 /// its path. Shared across tests (usage is read-only). Layout:
-///   etc/hostname      "microvisor-host\n"
+///   etc/hostname      "avisor-host\n"
 ///   etc/motd          "welcome\n"
 ///   bin/              (empty dir)
 ///   evil -> /etc      (absolute symlink: the confinement trap)
@@ -243,7 +243,7 @@ fn build_rootfs() -> &'static Path {
         let root = fixture_dir().join("rootfs");
         std::fs::create_dir_all(root.join("etc")).expect("mkdir etc");
         std::fs::create_dir_all(root.join("bin")).expect("mkdir bin");
-        std::fs::write(root.join("etc/hostname"), "microvisor-host\n").unwrap();
+        std::fs::write(root.join("etc/hostname"), "avisor-host\n").unwrap();
         std::fs::write(root.join("etc/motd"), "welcome\n").unwrap();
         // The escape attempt: an absolute symlink pointing at the HOST's /etc.
         let _ = std::fs::remove_file(root.join("evil"));
@@ -273,7 +273,7 @@ fn cat_reads_file_through_gofer() {
 
     let (out, _err, code) = run_mv(&cat, Some(root), &["/etc/hostname"]);
     assert_eq!(code, 0);
-    assert_eq!(out, "microvisor-host\n");
+    assert_eq!(out, "avisor-host\n");
 
     // Ground truth: native cat on the same file.
     let native = Command::new("cat")
@@ -430,7 +430,7 @@ fn wait_for_port(ip: &str, port: u16) -> bool {
     false
 }
 
-/// Run microvisor with networking. `use_sudo` is required for the
+/// Run avisor with networking. `use_sudo` is required for the
 /// AF_PACKET backend (CAP_NET_RAW); the tap backend runs WITHOUT it.
 fn run_mv_net_opts(
     binary: &Path,
@@ -449,13 +449,13 @@ fn run_mv_net_root(
     use_sudo: bool,
     root: Option<&Path>,
 ) -> (String, String, i32) {
-    let microvisor = env!("CARGO_BIN_EXE_microvisor");
+    let avisor = env!("CARGO_BIN_EXE_avisor");
     let mut cmd = if use_sudo {
         let mut c = Command::new("sudo");
-        c.arg("-n").arg(microvisor);
+        c.arg("-n").arg(avisor);
         c
     } else {
-        Command::new(microvisor)
+        Command::new(avisor)
     };
     cmd.arg("run");
     if let Some(root) = root {
@@ -468,7 +468,7 @@ fn run_mv_net_root(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn microvisor");
+        .expect("spawn avisor");
 
     collect_sandbox(child, Duration::from_secs(30))
 }
@@ -490,7 +490,7 @@ fn stage4_fork_and_wait_match_linux() {
 #[test]
 fn stage4_shutdown_reaps_forked_tasks() {
     let Some(bin) = build_fixture("fork_wait") else { return };
-    let mut child = Command::new(env!("CARGO_BIN_EXE_microvisor"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_avisor"))
         .arg("run")
         .arg(bin)
         .arg("park")
@@ -604,7 +604,7 @@ fn stage4_epoll_echo_concurrent_connections() {
     let Some(echo) = build_fixture("epoll_echo") else { return };
     let Some(tap) = TapGuard::setup("e", "10.204.0") else { return };
     let spec = format!("tap:{}=10.204.0.2/30", tap.name);
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_avisor"));
     cmd.args(["run", "--net", &spec])
         .arg(echo)
         .args(["10.204.0.2", "28082"])
@@ -641,7 +641,7 @@ fn stage4_epoll_echo_concurrent_connections() {
     assert_eq!(out, "epoll_echo: served 2 connections\n");
 }
 
-/// Run microvisor under sudo (the AF_PACKET bridge needs CAP_NET_RAW).
+/// Run avisor under sudo (the AF_PACKET bridge needs CAP_NET_RAW).
 fn run_mv_net(binary: &Path, net_spec: &str, args: &[&str]) -> (String, String, i32) {
     run_mv_net_opts(binary, net_spec, args, true)
 }
@@ -746,7 +746,7 @@ impl Drop for IptablesGuard {
 }
 
 /// The sudo-less milestone: HTTP GET through a persistent tap, with the
-/// microvisor process running entirely unprivileged.
+/// avisor process running entirely unprivileged.
 #[test]
 fn http_get_through_tap_without_sudo() {
     let Some(http) = build_fixture("http") else { return };
@@ -754,7 +754,7 @@ fn http_get_through_tap_without_sudo() {
 
     let www = fixture_dir().join("www-tap");
     std::fs::create_dir_all(&www).unwrap();
-    std::fs::write(www.join("index.html"), "microvisor-tap-ok\n").unwrap();
+    std::fs::write(www.join("index.html"), "avisor-tap-ok\n").unwrap();
     let server = Command::new("python3")
         .args(["-m", "http.server", "28081", "--bind", "10.203.0.1", "--directory"])
         .arg(&www)
@@ -770,7 +770,7 @@ fn http_get_through_tap_without_sudo() {
     let (out, err, code) = run_mv_net_opts(&http, &spec, &["10.203.0.1", "28081", "/index.html"], false);
     eprintln!("--- sandbox stderr ---\n{err}");
     assert_eq!(code, 0, "tap http fixture failed; stderr:\n{err}");
-    assert!(out.contains("microvisor-tap-ok"), "unexpected body: {out}");
+    assert!(out.contains("avisor-tap-ok"), "unexpected body: {out}");
 }
 
 /// The Stage 3 milestone: an HTTP GET from inside the sandbox, over a TCP
@@ -783,7 +783,7 @@ fn http_get_through_netstack() {
     // Host-side HTTP server on the veth host address.
     let www = fixture_dir().join("www");
     std::fs::create_dir_all(&www).unwrap();
-    std::fs::write(www.join("index.html"), "microvisor-net-ok\n").unwrap();
+    std::fs::write(www.join("index.html"), "avisor-net-ok\n").unwrap();
     let server = Command::new("python3")
         .args(["-m", "http.server", "18080", "--bind", "10.200.0.1", "--directory"])
         .arg(&www)
@@ -801,7 +801,7 @@ fn http_get_through_netstack() {
     );
     eprintln!("--- sandbox stderr ---\n{err}");
     assert_eq!(code, 0, "http fixture failed; stderr:\n{err}");
-    assert!(out.contains("microvisor-net-ok"), "unexpected body: {out}");
+    assert!(out.contains("avisor-net-ok"), "unexpected body: {out}");
 }
 
 /// UDP echo through the netstack: sendto/recvfrom with source reporting.
@@ -960,7 +960,7 @@ fn stage14_accept_pending_reactor_prevents_worker_starvation() {
         return;
     };
     let spec = format!("tap:{}=10.214.0.2/30", tap.name);
-    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_avisor"));
     sandbox_command
         .args(["run", "--net", &spec])
         .arg(binary)
@@ -1094,7 +1094,7 @@ fn stage14_connect_pending_reactor_prevents_worker_starvation() {
         return;
     };
     let spec = format!("tap:{}=10.215.0.2/30", tap.name);
-    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_avisor"));
     sandbox_command
         .args(["run", "--net", &spec])
         .arg(binary)
@@ -1217,7 +1217,7 @@ fn stage14_recv_pending_reactor_prevents_worker_starvation() {
         return;
     };
     let spec = format!("tap:{}=10.216.0.2/30", tap.name);
-    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_avisor"));
     sandbox_command
         .args(["run", "--net", &spec])
         .arg(binary)
@@ -1354,7 +1354,7 @@ fn stage14_send_pending_reactor_prevents_worker_starvation() {
         return;
     };
     let spec = format!("tap:{}=10.217.0.2/30", tap.name);
-    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_microvisor"));
+    let mut sandbox_command = Command::new(env!("CARGO_BIN_EXE_avisor"));
     sandbox_command
         .args(["run", "--net", &spec])
         .arg(binary)
@@ -1510,17 +1510,17 @@ fn stage5_ioctl_per_fd_dispatch() {
     };
     assert!(rc == 0, "openpty: {}", std::io::Error::last_os_error());
 
-    let microvisor = env!("CARGO_BIN_EXE_microvisor");
+    let avisor = env!("CARGO_BIN_EXE_avisor");
     // Stdio takes an owned fd; wrap the raw slave so it is closed on drop.
     let slave = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(slave) };
-    let mut cmd = Command::new(microvisor);
+    let mut cmd = Command::new(avisor);
     cmd.arg("run")
         .arg(&bin)
         .stdin(Stdio::from(slave))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let child = cmd.spawn().expect("spawn microvisor");
+    let child = cmd.spawn().expect("spawn avisor");
     let (out, err, code) = collect_sandbox(child, Duration::from_secs(15));
     // SAFETY: master is a live fd we own; close exactly once.
     unsafe { libc::close(master) };
@@ -1575,12 +1575,12 @@ fn stage5_misc_sweep() {
 }
 
 /// Locate a statically linked busybox for the smoke suite:
-/// `$MICROVISOR_BUSYBOX` must point at one (e.g. extracted from the
+/// `$AVISOR_BUSYBOX` must point at one (e.g. extracted from the
 /// `busybox-static` Debian package: `apt-get download busybox-static &&
 /// dpkg -x busybox-static_*.deb /tmp/bb && cp /tmp/bb/bin/busybox /tmp/`).
 /// Returns None (test skips) when unset or missing.
 fn busybox() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var("MICROVISOR_BUSYBOX").ok()?);
+    let path = PathBuf::from(std::env::var("AVISOR_BUSYBOX").ok()?);
     path.exists().then_some(path)
 }
 
@@ -1608,8 +1608,8 @@ fn busybox_root(bb: &Path) -> PathBuf {
 /// Run the sandbox with PATH pointing at the in-root /bin (busybox sh finds
 /// its applets there); returns (stdout, stderr, exit code).
 fn run_mv_path(binary: &Path, root: &Path, args: &[&str]) -> (String, String, i32) {
-    let microvisor = env!("CARGO_BIN_EXE_microvisor");
-    let mut cmd = Command::new(microvisor);
+    let avisor = env!("CARGO_BIN_EXE_avisor");
+    let mut cmd = Command::new(avisor);
     cmd.arg("run")
         .arg("--root")
         .arg(root)
@@ -1619,7 +1619,7 @@ fn run_mv_path(binary: &Path, root: &Path, args: &[&str]) -> (String, String, i3
         .process_group(0)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let child = cmd.spawn().expect("spawn microvisor");
+    let child = cmd.spawn().expect("spawn avisor");
     collect_sandbox(child, Duration::from_secs(20))
 }
 
@@ -1628,7 +1628,7 @@ fn run_mv_path(binary: &Path, root: &Path, args: &[&str]) -> (String, String, i3
 #[test]
 fn stage5_busybox_smoke() {
     let Some(bb) = busybox() else {
-        eprintln!("MICROVISOR_BUSYBOX not set; skipping busybox smoke");
+        eprintln!("AVISOR_BUSYBOX not set; skipping busybox smoke");
         return;
     };
     let root = busybox_root(&bb);
@@ -1644,7 +1644,7 @@ mv /t/d/f /t/d/g
 chmod 600 /t/d/g
 [ "$(ls -l /t/d/g | cut -c1-10)" = "-rw-------" ]
 [ "$(echo hello world | tr a-z A-Z | wc -c)" = "12" ]
-uname -s | grep -q microvisor
+uname -s | grep -q avisor
 sleep 0.1
 sleep 5 & kill -TERM $!; wait $! || [ $? = 143 ]
 sleep 0.2 & jobs | grep -q Running; wait
@@ -1663,7 +1663,7 @@ echo SMOKE-OK
 #[test]
 fn stage5_busybox_net_client() {
     let Some(bb) = busybox() else {
-        eprintln!("MICROVISOR_BUSYBOX not set; skipping busybox net client");
+        eprintln!("AVISOR_BUSYBOX not set; skipping busybox net client");
         return;
     };
     let Some(pair) = VethPair::setup("b", "10.200.9") else { return };
@@ -1765,7 +1765,7 @@ fn stage11_shared_mmap_coherence() {
 #[test]
 fn stage8_busybox_tmpfs_and_enumerable_synth() {
     let Some(bb) = busybox() else {
-        eprintln!("MICROVISOR_BUSYBOX not set; skipping stage8 busybox test");
+        eprintln!("AVISOR_BUSYBOX not set; skipping stage8 busybox test");
         return;
     };
     let root = busybox_root(&bb);
@@ -1823,9 +1823,9 @@ fn stage7_python_threading() {    let python = ["/usr/bin/python3.11", "/usr/bin
 /// address subspaces and JIT code range under full supervision.
 #[test]
 fn stage13_node_v8_initializes() {
-    let node = std::env::var_os("MICROVISOR_NODE").map(PathBuf::from);
+    let node = std::env::var_os("AVISOR_NODE").map(PathBuf::from);
     let Some(node) = node else {
-        eprintln!("MICROVISOR_NODE is not set; skipping optional Node.js test");
+        eprintln!("AVISOR_NODE is not set; skipping optional Node.js test");
         return;
     };
     let (out, err, code) = run_mv(&node, None, &["-e", "console.log('node-v8-ok')"]);
@@ -1853,7 +1853,7 @@ fn stage13_epoll_reports_pipe_backed_stdout_writable() {
 #[test]
 fn stage5_busybox_interactive_job_control() {
     let Some(bb) = busybox() else {
-        eprintln!("MICROVISOR_BUSYBOX not set; skipping interactive tty test");
+        eprintln!("AVISOR_BUSYBOX not set; skipping interactive tty test");
         return;
     };
     let root = busybox_root(&bb);
@@ -1870,8 +1870,8 @@ fn stage5_busybox_interactive_job_control() {
     let slave_out = slave.try_clone().expect("dup pty slave");
     let slave_err = slave.try_clone().expect("dup pty slave");
 
-    let microvisor = env!("CARGO_BIN_EXE_microvisor");
-    let mut cmd = Command::new(microvisor);
+    let avisor = env!("CARGO_BIN_EXE_avisor");
+    let mut cmd = Command::new(avisor);
     cmd.arg("run")
         .arg("--root")
         .arg(&root)
@@ -1896,7 +1896,7 @@ fn stage5_busybox_interactive_job_control() {
             Ok(())
         })
     };
-    let mut child = cmd.spawn().expect("spawn microvisor");
+    let mut child = cmd.spawn().expect("spawn avisor");
 
     // Pump the pty: collect output, answer ESC[6n cursor queries.
     let pump = |master: libc::c_int, secs: f64| -> String {

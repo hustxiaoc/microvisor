@@ -1,4 +1,4 @@
-# Microvisor
+# Avisor
 
 > A gVisor-inspired user-space kernel written in Rust.
 > Intercept. Virtualize. Isolate. — without leaving user space.
@@ -7,13 +7,17 @@
 [![rust](https://img.shields.io/badge/rust-1.75%2B-blue)]()
 [![license](https://img.shields.io/badge/license-MIT%2FApache--2.0-green)]()
 
-**Microvisor** is a learning-oriented, from-scratch reimplementation of the core ideas behind
+**Avisor** is a learning-oriented, from-scratch reimplementation of the core ideas behind
 [gVisor](https://gvisor.dev): run unmodified Linux binaries behind a user-space kernel that
 intercepts every system call, virtualizes the resources they touch, and exposes only a narrow,
 auditable surface to the host kernel.
 
 It is **not** a drop-in replacement for gVisor and **not** a hardened security boundary.
 It is a vehicle for deeply understanding how a user-space kernel works — by building one.
+
+The name reads both ways: **a**pp **visor** — a user-space kernel supervising
+applications — and **agent** **visor** — a sandbox for running agent workloads.
+Avisor was formerly known as *microvisor*.
 
 ---
 
@@ -38,7 +42,7 @@ gVisor demonstrates that the Linux syscall interface can be re-implemented in us
 shrinking the host kernel attack surface from "every syscall a container makes" to
 "a handful of mediated operations". Most of us read about it; very few build one.
 
-Microvisor exists to answer the question *"what does it actually take?"* for every subsystem:
+Avisor exists to answer the question *"what does it actually take?"* for every subsystem:
 
 - How do you **intercept** syscalls without the cost of `ptrace`?
 - How do you present a **virtual file system** without the Sentry ever touching host files directly?
@@ -53,7 +57,7 @@ from each one.
 
 ## Architecture
 
-Microvisor follows gVisor's split-process model: a **Sentry** that acts as the user-space
+Avisor follows gVisor's split-process model: a **Sentry** that acts as the user-space
 kernel, and a **Gofer** that proxies file I/O on its behalf.
 
 ```
@@ -67,7 +71,7 @@ kernel, and a **Gofer** that proxies file I/O on its behalf.
                    └────────┬─────────┘
                             │  notifications
 ┌───────────────────────────▼──────────────────────────────────┐
-│                       Sentry (microvisor-sentry)             │
+│                       Sentry (avisor-sentry)             │
 │                                                              │
 │   ┌───────────┐  ┌────────────┐  ┌───────────┐  ┌─────────┐  │
 │   │  syscall  │  │  virtual   │  │  virtual  │  │ signal  │  │
@@ -98,7 +102,7 @@ kernel, and a **Gofer** that proxies file I/O on its behalf.
 ### 1. `seccomp-notify` instead of `ptrace`
 
 `ptrace`-based sandboxes pay a full context switch per syscall and serialize multi-threaded
-workloads. Microvisor uses `SECCOMP_RET_USER_NOTIF`:
+workloads. Avisor uses `SECCOMP_RET_USER_NOTIF`:
 
 - The kernel delivers intercepted syscalls as **notifications** to a listener.
 - A pool of worker threads (sized to CPU count) handles them in parallel.
@@ -132,7 +136,7 @@ syscall work, and the reactor owns only typed wait state and final notification 
 
 ### 4. `smoltcp` as the network engine
 
-Rather than writing a TCP/IP stack from scratch, Microvisor embeds
+Rather than writing a TCP/IP stack from scratch, Avisor embeds
 [`smoltcp`](https://github.com/smoltcp-rs/smoltcp) and bridges it to the host through
 `AF_PACKET` sockets. Socket syscalls (`socket`, `bind`, `listen`, `connect`, `sendto`,
 `recvfrom`) are mapped onto `smoltcp` socket operations. Network traffic never passes
@@ -150,13 +154,13 @@ corresponding gVisor source.
 ## Project Layout
 
 ```
-microvisor/
+avisor/
 ├── crates/
-│   ├── microvisor-abi/       # syscall numbers, structs, errno, ioctl constants
-│   ├── microvisor-sentry/    # user-space kernel: dispatch, VFS, fd table, signals
-│   ├── microvisor-gofer/     # 9P2000.L file server over Unix socket
-│   ├── microvisor-netstack/  # smoltcp bridge + AF_PACKET host access
-│   └── microvisor-cli/       # `microvisor run <binary> [args...]`
+│   ├── avisor-abi/       # syscall numbers, structs, errno, ioctl constants
+│   ├── avisor-sentry/    # user-space kernel: dispatch, VFS, fd table, signals
+│   ├── avisor-gofer/     # 9P2000.L file server over Unix socket
+│   ├── avisor-netstack/  # smoltcp bridge + AF_PACKET host access
+│   └── avisor-cli/       # `avisor run <binary> [args...]`
 ├── tests/
 │   ├── syscalls/             # per-syscall integration tests
 │   └── programs/             # real binaries: sh, cat, curl, ...
@@ -263,8 +267,8 @@ See [`docs/syscalls.md`](docs/syscalls.md) for per-syscall coverage.
 ### Build
 
 ```bash
-git clone https://github.com/hustxiaoc/microvisor
-cd microvisor
+git clone https://github.com/hustxiaoc/avisor
+cd avisor
 cargo build --release
 ```
 
@@ -273,14 +277,14 @@ cargo build --release
 ```bash
 # Stage 1+: run a *statically linked* x86_64 binary
 # (build one: cc -static -O2 -o hello tests/programs/hello.c)
-cargo run --release -p microvisor-cli -- run ./hello
+cargo run --release -p avisor-cli -- run ./hello
 
 # With a container root, the binary path resolves INSIDE --root (like runsc):
 # absolute symlinks stay confined, and PT_INTERP is loaded from the rootfs.
-cargo run --release -p microvisor-cli -- run --root /path/to/rootfs /bin/sh
+cargo run --release -p avisor-cli -- run --root /path/to/rootfs /bin/sh
 
 # Stage 0 milestone demo (faked getpid)
-cargo run --release -p microvisor-cli -- demo-getpid
+cargo run --release -p avisor-cli -- demo-getpid
 ```
 
 Dynamic binaries are supported: the loader reads `PT_INTERP` from the
@@ -295,8 +299,8 @@ The netstack bridges to the host through one of two backends
   grant the capability to the binary once per build:
 
   ```bash
-  sudo setcap cap_net_raw+ep target/debug/microvisor
-  ./target/debug/microvisor run --net mv1=10.0.0.2/30 ./http ...
+  sudo setcap cap_net_raw+ep target/debug/avisor
+  ./target/debug/avisor run --net mv1=10.0.0.2/30 ./http ...
   ```
 
   (Rebuilding replaces the file and drops the capability — re-run `setcap`.)
@@ -311,7 +315,7 @@ The netstack bridges to the host through one of two backends
   sudo ip link set mv-tap up
 
   # forever after, no sudo:
-  ./target/debug/microvisor run --net tap:mv-tap=10.0.0.2/30 ./http 10.0.0.1 8080 /
+  ./target/debug/avisor run --net tap:mv-tap=10.0.0.2/30 ./http 10.0.0.1 8080 /
   ```
 
   The tap persists across runs (`sudo ip link del mv-tap` removes it). For
@@ -324,21 +328,21 @@ The netstack bridges to the host through one of two backends
 The Sentry logs every intercepted syscall at `TRACE` level:
 
 ```bash
-RUST_LOG=microvisor=trace cargo run -p microvisor-cli -- run /bin/echo hi
+RUST_LOG=avisor=trace cargo run -p avisor-cli -- run /bin/echo hi
 ```
 
 To keep the terminal clean and persist the log, send the trace lines (Sentry
 and Gofer alike) to a file instead — no `RUST_LOG` needed:
 
 ```bash
-cargo run -p microvisor-cli -- run --trace-log /tmp/mv.trace /bin/echo hi
+cargo run -p avisor-cli -- run --trace-log /tmp/mv.trace /bin/echo hi
 ```
 
 Compare against native execution to see exactly which calls are virtualized:
 
 ```bash
 strace -f /bin/echo hi > native.log 2>&1
-# vs. Microvisor's trace output
+# vs. Avisor's trace output
 ```
 
 ---
@@ -349,7 +353,7 @@ strace -f /bin/echo hi > native.log 2>&1
 
 Known limitations by design:
 
-- **Not a security boundary.** Microvisor is a learning project. Do not use it to run
+- **Not a security boundary.** Avisor is a learning project. Do not use it to run
   untrusted code. gVisor's production hardening took years; this does not attempt it.
 - **x86_64 only** at present.
 - **No GPU / device passthrough**, no `io_uring`, no `userfaultfd`, no nested virtualization.
@@ -363,7 +367,7 @@ Known limitations by design:
 - **[gVisor](https://github.com/google/gvisor)** — the reference implementation. Read the
   `pkg/sentry/` tree alongside this code.
 - **[Syd](https://github.com/sydbox/sydbox)** — a Rust `seccomp-notify` sandbox; the closest
-  architectural sibling to Microvisor's interception model.
+  architectural sibling to Avisor's interception model.
 - **[DragonOS](https://github.com/DragonOS-Community/DragonOS)** — a Rust OS kernel with
   Linux ABI compatibility; useful reference for individual subsystems.
 - **[Firecracker](https://github.com/firecracker-microvm/firecracker)** — a different
@@ -373,7 +377,7 @@ Known limitations by design:
   [9P2000.L protocol](https://github.com/chaos/diod/blob/master/protocol.md).
 
 Reading order that worked for this project: pick **one** gVisor subsystem (VFS or netstack),
-follow a single syscall end-to-end, then read Microvisor's equivalent crate and note every
+follow a single syscall end-to-end, then read Avisor's equivalent crate and note every
 place the design diverges and why.
 
 ---

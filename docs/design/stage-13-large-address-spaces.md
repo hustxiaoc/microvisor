@@ -16,10 +16,10 @@ gVisor models a complete application address space in `pkg/sentry/mm`; it is
 not limited to one small pre-mapped host range. Permission changes are applied
 to virtual memory areas and then reflected by the platform implementation.
 
-## Microvisor Approach
+## Avisor Approach
 
 Seccomp user notification still cannot create a mapping in another process,
-so Microvisor keeps the pre-mapped private arena introduced in Stage 1. Stage
+so Avisor keeps the pre-mapped private arena introduced in Stage 1. Stage
 13 increases that arena from 256 MiB to 4 GiB and maps it with
 `MAP_NORESERVE`. The size represents address capacity, not committed memory.
 Both initial load and virtual `execve(2)` use the sparse mapping flags.
@@ -62,7 +62,7 @@ virtual `O_NONBLOCK` status. Returning `ENOTTY` here made Node report
 `Error: open ENOTTY` only when its output was captured by a pipe.
 
 libuv also calls `fcntl(F_GETFL)` and uses the access mode to classify the
-descriptor. Microvisor previously returned only its synthetic
+descriptor. Avisor previously returned only its synthetic
 `O_APPEND|O_NONBLOCK` bits, which made writable stdout look like
 `O_RDONLY == 0`; Node then exited successfully without writing buffered
 console output. Inherited stdio, tty, and real descriptors now obtain

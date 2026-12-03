@@ -1,7 +1,7 @@
 // Stage 14 fixture: blocking accept waits do not exhaust syscall workers.
 //
 // Sixteen threads block in accept(2) on distinct TCP listeners. This exceeds
-// Microvisor's maximum eight syscall workers. Once every thread is entering
+// Avisor's maximum eight syscall workers. Once every thread is entering
 // accept, the main thread performs a trapped clock_gettime(2) and prints a
 // readiness marker. The integration harness waits for that marker before it
 // connects one host client to every listener, proving the clock syscall did

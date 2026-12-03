@@ -1,16 +1,16 @@
 # Stage 15 — Unix Streams and Datagram Pairs
 
 **Milestone:** twelve concurrent blocking reads on unnamed Unix stream pairs
-remain parked while Microvisor has at most eight syscall workers. An unrelated
+remain parked while Avisor has at most eight syscall workers. An unrelated
 trapped `clock_gettime(2)` completes before any reader is released. Native
-Linux and Microvisor then produce identical results for flags, socket
+Linux and Avisor then produce identical results for flags, socket
 identity, full-duplex scalar and vectored I/O, readiness, descriptor sharing,
 fork inheritance, EOF, and `EPIPE`. The same worker-availability invariant
 holds for twelve concurrent accepts on an abstract Unix listener, while
 pathname nodes, abstract names, accept flags, stat, and unlink match native
 behavior. Twelve concurrent blocking receives on unnamed Unix datagram pairs
 also remain parked without exhausting the worker pool, while native and
-Microvisor agree on packet atomicity, zero-length messages, truncation,
+Avisor agree on packet atomicity, zero-length messages, truncation,
 readiness, queue inspection, descriptor lifetime, and peer-close errors.
 Pathname and abstract datagram sockets additionally preserve bound source
 addresses, explicit and connected destinations, unlink behavior, abstract
@@ -230,7 +230,7 @@ cargo test --workspace -- --test-threads=1
 - Datagram disconnect through `connect(AF_UNSPEC)` and all sequenced-packet
   Unix sockets remain unavailable.
 - Ancillary types other than `SCM_RIGHTS` and `SCM_CREDENTIALS` are refused.
-- Credentials expose real pid/uid/gid because Microvisor has no pid or user
+- Credentials expose real pid/uid/gid because Avisor has no pid or user
   namespace virtualization.
 - `shutdown(2)` cannot half-close a Unix stream endpoint yet.
 - A full listen queue returns `EAGAIN`; native blocking connect would wait for
@@ -245,4 +245,4 @@ cargo test --workspace -- --test-threads=1
 - Connected `send` and `recv` currently require zero flags; unsupported flag
   forms return `EOPNOTSUPP`.
 
-**History:** [stage completion](https://github.com/hustxiaoc/microvisor/commit/b3c5df7).
+**History:** [stage completion](https://github.com/hustxiaoc/avisor/commit/b3c5df7).

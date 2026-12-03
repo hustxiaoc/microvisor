@@ -1,7 +1,7 @@
 // Stage 14 fixture: poll-family I/O waits do not exhaust syscall workers.
 //
 // Sixteen threads wait on distinct virtual pipes, distributed across poll(2),
-// epoll_wait(2), select(2), and pselect6(2). This exceeds Microvisor's maximum
+// epoll_wait(2), select(2), and pselect6(2). This exceeds Avisor's maximum
 // eight syscall workers. Once every thread is entering its wait, the main
 // thread performs a trapped clock_gettime(2); it must complete well before
 // the one-second I/O deadlines. The main thread then writes one byte to every
@@ -82,7 +82,7 @@ static int wait_with_select(int fd) {
         .tv_usec = (WAIT_TIMEOUT_MS % 1000) * 1000,
     };
     // Use the raw syscall because modern glibc may implement select through
-    // pselect6, which would leave Microvisor's SYS_select dispatch untested.
+    // pselect6, which would leave Avisor's SYS_select dispatch untested.
     int result = (int)syscall(SYS_select, fd + 1, &readfds, NULL, NULL, &timeout);
     return result == 1 && FD_ISSET(fd, &readfds) ? 0 : 1;
 }

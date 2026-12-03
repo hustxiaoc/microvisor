@@ -11,7 +11,7 @@ stalls.
 clone + virtual snapshots) and
 [Stage 6 dynamic loading](stage-6-dynamic-loading.md) (which landed the
 `futex` CONTINUE). This stage's commit:
-[`102039f`](https://github.com/hustxiaoc/microvisor/commit/102039f).
+[`102039f`](https://github.com/hustxiaoc/avisor/commit/102039f).
 See the [learning plan](../LEARNING_PLAN.md#stage-7--threads-and-futexes).
 
 ## Concepts learned
@@ -19,7 +19,7 @@ See the [learning plan](../LEARNING_PLAN.md#stage-7--threads-and-futexes).
 **A thread is a task that shares, not a process that copies.** Linux
 `CLONE_THREAD` creates a task in the same thread group (one tgid, one pid
 as far as `getpid` is concerned) with shared VM, fd table, and signal
-dispositions. Microvisor's Task/Process model already had the right shape:
+dispositions. Avisor's Task/Process model already had the right shape:
 the Stage 4 `snapshot_for_clone` shares everything when `CLONE_VM` is set,
 and `getpid`/`gettid` CONTINUE to real ids. What was missing was the
 *claiming* of that shared snapshot.
@@ -75,8 +75,8 @@ cargo test --test syscalls stage7 -- --nocapture
 
 # manual:
 cc -static -O2 -pthread -o /tmp/threads tests/programs/threads.c
-./target/debug/microvisor run /tmp/threads
-python3 -c 'import threading; ...'   # under `microvisor run`
+./target/debug/avisor run /tmp/threads
+python3 -c 'import threading; ...'   # under `avisor run`
 ```
 
 ## Known limitations and divergences

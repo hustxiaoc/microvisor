@@ -1,6 +1,6 @@
 // Stage 12 fixture: pending sleeps do not exhaust the syscall worker pool.
 //
-// Native Linux parks each sleeper on an hrtimer. Microvisor's old Stage 5
+// Native Linux parks each sleeper on an hrtimer. Avisor's old Stage 5
 // implementation instead kept one Sentry worker occupied per sleep, so eight
 // concurrent sleepers could prevent every unrelated trapped syscall from
 // being dispatched. This fixture starts more sleepers than the Sentry's
@@ -37,7 +37,7 @@ static long long elapsed_ms(struct timespec start_time, struct timespec end_time
 
 static int trapped_clock_gettime(struct timespec *value) {
     // Use the syscall instruction instead of the native vDSO so strace can
-    // show the same kernel boundary that Microvisor intercepts.
+    // show the same kernel boundary that Avisor intercepts.
     return (int)syscall(SYS_clock_gettime, CLOCK_MONOTONIC, value);
 }
 

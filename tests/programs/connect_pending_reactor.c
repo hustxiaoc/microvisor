@@ -1,10 +1,10 @@
 // Stage 14 fixture: blocking TCP connects do not exhaust syscall workers.
 //
-// Sixteen threads enter connect(2), exceeding Microvisor's maximum eight
+// Sixteen threads enter connect(2), exceeding Avisor's maximum eight
 // syscall workers. The main thread then performs a trapped clock_gettime(2)
 // and prints a marker while the harness firewall keeps every handshake
 // pending. Returning from main terminates the blocked connector threads.
-// Native Linux and Microvisor must produce the same output.
+// Native Linux and Avisor must produce the same output.
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>

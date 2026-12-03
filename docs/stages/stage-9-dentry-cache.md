@@ -6,7 +6,7 @@ full suite green.
 
 **History:** builds on the [Stage 8 VFS resolver](stage-8-vfs.md). This
 stage's commit:
-[`16dbb2a`](https://github.com/hustxiaoc/microvisor/commit/16dbb2a).
+[`16dbb2a`](https://github.com/hustxiaoc/avisor/commit/16dbb2a).
 
 ## Concepts learned
 
@@ -37,7 +37,7 @@ content; the worst case is a stale symlink bit for up to the TTL.
 
 ```sh
 cargo test --workspace
-RUST_LOG=microvisor=trace ./target/debug/microvisor run --root ROOT /bin/sh \
+RUST_LOG=avisor=trace ./target/debug/avisor run --root ROOT /bin/sh \
   -c 'cat /etc/os-release >/dev/null; cat /etc/os-release >/dev/null' 2>&1 | grep -c "dentry hit"
 ```
 

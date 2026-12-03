@@ -1,7 +1,7 @@
 # Stage 2 — File System Virtualization
 
 > **Status:** ✅ complete (milestone passed 2026-12-01)
-> **Commit:** [`32b3421` — Stage 2: file-system virtualization — Gofer + 9P2000.L + virtual fd table](https://github.com/hustxiaoc/microvisor/commit/32b342162369288b333c60b7ab24964a11c49ab0)
+> **Commit:** [`32b3421` — Stage 2: file-system virtualization — Gofer + 9P2000.L + virtual fd table](https://github.com/hustxiaoc/avisor/commit/32b342162369288b333c60b7ab24964a11c49ab0)
 > **Plan reference:** [`docs/LEARNING_PLAN.md` → Stage 2](../LEARNING_PLAN.md)
 > **Prerequisite reading:** [`stage-1-minimal-kernel.md`](stage-1-minimal-kernel.md)
 
@@ -41,7 +41,7 @@ framed as `[u32 size][u8 type][u16 tag][payload]`, with `Rlerror{errno}` as the
 universal failure. Files are named by **fids** (integers bound to open files via
 operations) and identified by **qids**. Reads and writes are *positioned*
 (`pread`/`pwrite`-style), which is why `lseek` needs no protocol support — the
-Sentry just tracks each fd's offset. Our subset (see `microvisor-abi::p9`):
+Sentry just tracks each fd's offset. Our subset (see `avisor-abi::p9`):
 `version`, `attach`, `lopen`, `read`, `write`, `clunk`, `getattr`, `readdir`,
 `readlink`, `access`, `mkdir`, `unlinkat`. Documented simplifications: `Twalk` is
 folded into path-carrying operations (the Sentry resolves virtual paths; the Gofer
@@ -122,7 +122,7 @@ strace -f -e trace=openat2,openat cargo run -- run --root /tmp/rootfs /tmp/cat /
 
 - Virtual `..` normalization happens before symlink expansion (`link/..`
   semantics differ from stock Linux; confinement unaffected).
-- The Gofer process itself is not further sandboxed (unprivileged Microvisor
+- The Gofer process itself is not further sandboxed (unprivileged Avisor
   cannot chroot; gVisor uses a privileged mount-namespace setup).
 - File `mmap` is still `ENODEV`; `chdir`/`getcwd`/`dup`/`pipe` are `ENOSYS`
   until a fixture needs them.

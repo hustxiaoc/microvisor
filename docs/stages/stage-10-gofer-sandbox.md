@@ -8,7 +8,7 @@ uid, not root.
 **History:** closes the gap documented in
 [`security-boundary.md`](../design/security-boundary.md) since Stage 5. This
 stage's commit:
-[`dbe3d8d`](https://github.com/hustxiaoc/microvisor/commit/dbe3d8d).
+[`dbe3d8d`](https://github.com/hustxiaoc/avisor/commit/dbe3d8d).
 
 ## Concepts learned
 
@@ -52,8 +52,8 @@ file as root-owned (translate 0 → real id, overflow → 0).
 ## Run and verify
 
 ```sh
-cargo test -p microvisor-gofer          # the two confinement unit tests
-RUST_LOG=microvisor=trace ./target/debug/microvisor run --root ROOT /bin/true 2>&1 | grep gofer:
+cargo test -p avisor-gofer          # the two confinement unit tests
+RUST_LOG=avisor=trace ./target/debug/avisor run --root ROOT /bin/true 2>&1 | grep gofer:
 # → "namespace-confined (user+mount ns, pivot_root)" on this host
 ```
 

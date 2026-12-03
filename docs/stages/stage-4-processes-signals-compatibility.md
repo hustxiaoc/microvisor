@@ -4,8 +4,8 @@
 bytes as native `sh`, and the sandbox epoll server echoes data to two
 simultaneously open TCP connections.
 
-**History:** The [Stage 4 implementation and tests](https://github.com/hustxiaoc/microvisor/commit/8328e2b0b6b7cd8bc7927b92ab6ab5de01d3d58e)
-build on the [Stage 3 TAP and netstack baseline](https://github.com/hustxiaoc/microvisor/commit/c05546ae356d9b6ae50b13ec6a9509eac9d50927).
+**History:** The [Stage 4 implementation and tests](https://github.com/hustxiaoc/avisor/commit/8328e2b0b6b7cd8bc7927b92ab6ab5de01d3d58e)
+build on the [Stage 3 TAP and netstack baseline](https://github.com/hustxiaoc/avisor/commit/c05546ae356d9b6ae50b13ec6a9509eac9d50927).
 See the
 [learning plan](../LEARNING_PLAN.md#stage-4--processes-signals-and-compatibility-readme-phase-4)
 and [design boundaries](../design/stage-4-boundaries.md).
@@ -76,7 +76,7 @@ trace `clone,wait4,exit_group` for `fork_wait`, `rt_sigaction,rt_sigprocmask,rt_
 for `sig_hand`, and `pipe2,dup2,execve,wait4` for the native shell pipeline.
 Native traces confirm three distinct wait statuses and `ECHILD`, successful
 self-`kill` and mask changes, and the same pipeline operations as the fixture.
-Use `RUST_LOG=trace` to inspect Microvisor's notification path instead.
+Use `RUST_LOG=trace` to inspect Avisor's notification path instead.
 
 ### Run the demos manually with the CLI
 
@@ -87,7 +87,7 @@ until a later stage adds an interpreter:
 
 ```sh
 cargo build
-BIN=./target/debug/microvisor
+BIN=./target/debug/avisor
 
 cc -static -O2 -o /tmp/fork_wait  tests/programs/fork_wait.c
 cc -static -O2 -o /tmp/sig_hand   tests/programs/sig_hand.c
@@ -112,17 +112,17 @@ cc -static -O2 -o /tmp/tr     tests/programs/tr.c
 
 mkdir -p /tmp/mvroot/bin && echo hello > /tmp/mvroot/file
 cp /tmp/minish /tmp/cat /tmp/tr /tmp/mvroot/bin/
-./target/debug/microvisor run --root /tmp/mvroot /bin/minish -c 'cat file | tr a-z A-Z > out'
+./target/debug/avisor run --root /tmp/mvroot /bin/minish -c 'cat file | tr a-z A-Z > out'
 cat /tmp/mvroot/out    # expect: HELLO
 ```
 
 ### Inspect a run
 
-`RUST_LOG=microvisor=trace` logs every intercepted syscall with its virtual
+`RUST_LOG=avisor=trace` logs every intercepted syscall with its virtual
 result, which is the fastest way to see the notification path in action:
 
 ```sh
-RUST_LOG=microvisor=trace ./target/debug/microvisor run /tmp/fork_wait
+RUST_LOG=avisor=trace ./target/debug/avisor run /tmp/fork_wait
 ```
 
 Compare against `strace -f /tmp/fork_wait` on the native binary to spot

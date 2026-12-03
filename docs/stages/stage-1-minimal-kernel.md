@@ -1,7 +1,7 @@
 # Stage 1 — Minimal Viable Kernel
 
 > **Status:** ✅ complete (milestone passed 2026-12-01)
-> **Commit:** [`bdddb46` — Stage 1: minimal viable kernel — static binaries run under full supervision](https://github.com/hustxiaoc/microvisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0)
+> **Commit:** [`bdddb46` — Stage 1: minimal viable kernel — static binaries run under full supervision](https://github.com/hustxiaoc/avisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0)
 > **Plan reference:** [`docs/LEARNING_PLAN.md` → Stage 1](../LEARNING_PLAN.md)
 > **Prerequisite reading:** [`stage-0-foundations.md`](stage-0-foundations.md)
 
@@ -141,7 +141,7 @@ paths. Boring, but exactly the kind of flake that erodes trust in a test suite.
 
 | Component | File | Role |
 |---|---|---|
-| ABI crate | `crates/microvisor-abi/src/{lib,syscall,errno,elf}.rs` | Syscall numbers, errno, ELF64 parser, auxv — pure safe code, unit-tested |
+| ABI crate | `crates/avisor-abi/src/{lib,syscall,errno,elf}.rs` | Syscall numbers, errno, ELF64 parser, auxv — pure safe code, unit-tested |
 | Filter | `sentry/src/seccomp.rs` | `FilterPolicy::{TrapOnly, TrapAllExcept}`, `Response::Continue` |
 | Loader | `sentry/src/loader.rs` | `plan()` (pure) + `load()` (child-side mapping) + `jump_to_entry()` (asm) |
 | Toy mm | `sentry/src/mem.rs` | `Arena` (first-fit free list, coalescing), `BrkTracker` (kernel brk contract) |

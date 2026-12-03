@@ -1,4 +1,4 @@
-//! `microvisor` command-line interface.
+//! `avisor` command-line interface.
 //!
 //! Subcommands:
 //!
@@ -10,12 +10,12 @@
 //!   (`docs/stages/stage-0-foundations.md`).
 //!
 //! The CLI itself is a thin shell: all mechanism lives in
-//! `microvisor-sentry`, all ABI vocabulary in `microvisor-abi`.
+//! `avisor-sentry`, all ABI vocabulary in `avisor-abi`.
 
 use std::io;
 use std::process::ExitCode;
 
-use microvisor_sentry::supervisor;
+use avisor_sentry::supervisor;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -30,7 +30,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("microvisor: error: {err}");
+            eprintln!("avisor: error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -38,10 +38,10 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     eprintln!(
-        "microvisor — a learning-oriented gVisor reimplementation in Rust\n\
+        "avisor — a learning-oriented gVisor reimplementation in Rust\n\
          \n\
          USAGE:\n\
-         \x20   microvisor run [--root DIR] [--net IFACE=CIDR[,GW]] <binary> [args...]\n\
+         \x20   avisor run [--root DIR] [--net IFACE=CIDR[,GW]] <binary> [args...]\n\
          \x20                                   run an x86_64 binary in the sandbox\n\
          \x20                                     --root DIR      sandbox file-system root (default /);\n\
          \x20                                                     the binary path resolves INSIDE it\n\
@@ -52,7 +52,7 @@ fn print_usage() {
          \x20                                                     requires CAP_NET_RAW (e.g. sudo)\n\
          \x20                                     --trace-log FILE  write Sentry+Gofer trace lines to FILE\n\
          \x20                                                     instead of stderr (implies tracing on)\n\
-         \x20   microvisor demo-getpid          run the Stage 0 milestone demo\n\
+         \x20   avisor demo-getpid          run the Stage 0 milestone demo\n\
          \n\
          ENVIRONMENT:\n\
          \x20   RUST_LOG=trace                  log every intercepted syscall to stderr"
@@ -63,10 +63,10 @@ fn print_usage() {
 /// selects the sudo-less TUN/TAP backend (a persistent tap owned by the
 /// current user, created once by root); the default is AF_PACKET, which
 /// needs CAP_NET_RAW.
-fn parse_net(spec: &str) -> Result<microvisor_netstack::NetConfig, String> {
+fn parse_net(spec: &str) -> Result<avisor_netstack::NetConfig, String> {
     let (backend, spec) = match spec.strip_prefix("tap:") {
-        Some(rest) => (microvisor_netstack::Backend::Tap, rest),
-        None => (microvisor_netstack::Backend::Packet, spec),
+        Some(rest) => (avisor_netstack::Backend::Tap, rest),
+        None => (avisor_netstack::Backend::Packet, spec),
     };
     let (iface, rest) = spec
         .split_once('=')
@@ -78,7 +78,7 @@ fn parse_net(spec: &str) -> Result<microvisor_netstack::NetConfig, String> {
     let (ip, prefix) = cidr
         .split_once('/')
         .ok_or_else(|| format!("--net CIDR needs a prefix length, got {cidr:?}"))?;
-    Ok(microvisor_netstack::NetConfig {
+    Ok(avisor_netstack::NetConfig {
         backend,
         iface: iface.to_string(),
         ip: ip.parse().map_err(|_| format!("bad IP {ip:?}"))?,
@@ -90,10 +90,10 @@ fn parse_net(spec: &str) -> Result<microvisor_netstack::NetConfig, String> {
     })
 }
 
-/// `microvisor run [--root DIR] [--net ...] <binary> [args...]`: spawn the
+/// `avisor run [--root DIR] [--net ...] <binary> [args...]`: spawn the
 /// sandbox, supervise it to completion, and propagate its exit status.
 fn run_command(args: &[String]) -> io::Result<ExitCode> {
-    // Accept an optional `--` separator: `microvisor run -- /bin/hello a b`.
+    // Accept an optional `--` separator: `avisor run -- /bin/hello a b`.
     let mut args = if args.first().map(String::as_str) == Some("--") {
         &args[1..]
     } else {
@@ -130,7 +130,7 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
                 match parse_net(spec) {
                     Ok(cfg) => net = Some(cfg),
                     Err(msg) => {
-                        eprintln!("microvisor: {msg}");
+                        eprintln!("avisor: {msg}");
                         return Ok(ExitCode::from(2));
                     }
                 }
@@ -147,7 +147,7 @@ fn run_command(args: &[String]) -> io::Result<ExitCode> {
     // Install the trace file before spawning: `spawn` forks the Gofer, which
     // inherits the installed handle and logs there too.
     if let Some(path) = &trace_log {
-        microvisor_sentry::set_trace_file(path)?;
+        avisor_sentry::set_trace_file(path)?;
     }
 
     // The sandbox inherits our environment: predictable for a learning tool,

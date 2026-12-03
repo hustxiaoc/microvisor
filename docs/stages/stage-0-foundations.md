@@ -1,7 +1,7 @@
 # Stage 0 — Foundations: How Syscalls and Sandboxing Work
 
 > **Status:** ✅ complete (milestone passed 2026-12-01)
-> **Commit:** [`f66b1fa` — Initial commit: project setup + Stage 0 (seccomp-notify supervision)](https://github.com/hustxiaoc/microvisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe)
+> **Commit:** [`f66b1fa` — Initial commit: project setup + Stage 0 (seccomp-notify supervision)](https://github.com/hustxiaoc/avisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe)
 > **Plan reference:** [`docs/LEARNING_PLAN.md` → Stage 0](../LEARNING_PLAN.md)
 
 This document is the learning record of Stage 0. It explains every concept the stage
@@ -145,7 +145,7 @@ proper pidfd-based process-tree tracking.
 | `examples/raw_syscalls.rs` | Exercise 1: drive the syscall ABI via inline asm, no libc wrappers |
 | `src/seccomp.rs` | Hand-transcribed kernel ABI constants, classic-BPF filter builder, `seccomp()` installation, `RECV`/`SEND`/`ID_VALID` wrappers |
 | `src/supervisor.rs` | The notification loop: poll + reap + dispatch; `getpid` policies (`Fake` / `Transparent`) |
-| `src/main.rs` | `microvisor` CLI: `demo-getpid` (milestone) and `run -- <cmd>` (skeleton) |
+| `src/main.rs` | `avisor` CLI: `demo-getpid` (milestone) and `run -- <cmd>` (skeleton) |
 | `docs/syscalls.md` | Compatibility matrix; records the known gaps carried to later stages |
 
 Every constant (`SECCOMP_RET_USER_NOTIF`, `AUDIT_ARCH_X86_64`, the BPF opcodes, the
@@ -205,7 +205,7 @@ Prerequisites: Linux ≥ 5.9 (developed on 5.15), x86_64, stable Rust (edition 2
 
 ## 6. Design decisions and divergences from gVisor
 
-| Decision | gVisor | Microvisor Stage 0 | Why |
+| Decision | gVisor | Avisor Stage 0 | Why |
 |---|---|---|---|
 | Interception mechanism | ptrace / KVM / systrap (`pkg/sentry/platform`) | `seccomp` + `USER_NOTIF` | Unprivileged, no per-syscall tracer context switch, natural multi-threading. The Stage 0 filter is also far narrower than gVisor's. |
 | Syscall semantics | Full reimplementation in the Sentry | `getpid` answered with a constant or the real pid | Stage 0 proves the *channel*; real implementations arrive stage by stage. |
@@ -243,7 +243,7 @@ If you can answer these, Stage 0's concepts are yours:
 ## 9. What Stage 1 builds on this
 
 Stage 1 turns the single-syscall demo into a minimal kernel: a workspace crate split
-(`microvisor-abi`, `microvisor-sentry`), an ELF loader that maps `PT_LOAD` segments
+(`avisor-abi`, `avisor-sentry`), an ELF loader that maps `PT_LOAD` segments
 and builds the initial stack, a syscall dispatch table, and the first real handlers —
 `exit`, `write`, `brk`, `mmap`, `arch_prctl` and friends — so that a static "hello
 world" binary runs under supervision. Reading to do first: `man 5 elf`, `man 2 mmap`,

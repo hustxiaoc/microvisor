@@ -232,7 +232,7 @@ strace -f -e trace=rt_sigsuspend,kill,clock_gettime \
 
 - Readiness is sampled every two milliseconds instead of being woken directly
   by descriptor wait queues.
-- Signal masks remain process-wide in Microvisor's teaching model, while
+- Signal masks remain process-wide in Avisor's teaching model, while
   native Linux maintains one mask per thread.
 - Pipe `writev` payloads above the supervisor's 16 MiB guest-memory copy cap
   return `EINVAL`.
@@ -243,7 +243,7 @@ strace -f -e trace=rt_sigsuspend,kill,clock_gettime \
 - The pending list is scanned linearly; this stage targets worker
   availability, not high-cardinality event-loop performance.
 
-**History:** [initial reactor](https://github.com/hustxiaoc/microvisor/commit/1c1cb70),
-[readiness migration](https://github.com/hustxiaoc/microvisor/commit/e8175d0),
-[socket wait migration](https://github.com/hustxiaoc/microvisor/commit/44b70ce),
-and [stage completion](https://github.com/hustxiaoc/microvisor/commit/8c766c2).
+**History:** [initial reactor](https://github.com/hustxiaoc/avisor/commit/1c1cb70),
+[readiness migration](https://github.com/hustxiaoc/avisor/commit/e8175d0),
+[socket wait migration](https://github.com/hustxiaoc/avisor/commit/44b70ce),
+and [stage completion](https://github.com/hustxiaoc/avisor/commit/8c766c2).

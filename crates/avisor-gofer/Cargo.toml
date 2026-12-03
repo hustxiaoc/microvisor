@@ -1,0 +1,9 @@
+[package]
+name = "avisor-gofer"
+version = "0.1.0"
+edition = "2024"
+description = "Avisor's file-I/O proxy: a 9P2000.L server confined to the sandbox root"
+
+[dependencies]
+avisor-abi = { path = "../avisor-abi" }
+libc = "0.2"

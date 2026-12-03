@@ -1,0 +1,7 @@
+[package]
+name = "avisor-abi"
+version = "0.1.0"
+edition = "2024"
+description = "Linux x86_64 ABI definitions for Avisor: syscall numbers, ELF structures, auxiliary vectors"
+
+[dependencies]

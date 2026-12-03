@@ -3,6 +3,45 @@
 version = 4
 
 [[package]]
+name = "avisor-abi"
+version = "0.1.0"
+
+[[package]]
+name = "avisor-cli"
+version = "0.1.0"
+dependencies = [
+ "avisor-netstack",
+ "avisor-sentry",
+ "libc",
+]
+
+[[package]]
+name = "avisor-gofer"
+version = "0.1.0"
+dependencies = [
+ "avisor-abi",
+ "libc",
+]
+
+[[package]]
+name = "avisor-netstack"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "smoltcp",
+]
+
+[[package]]
+name = "avisor-sentry"
+version = "0.1.0"
+dependencies = [
+ "avisor-abi",
+ "avisor-gofer",
+ "avisor-netstack",
+ "libc",
+]
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -90,45 +129,6 @@ name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
-
-[[package]]
-name = "microvisor-abi"
-version = "0.1.0"
-
-[[package]]
-name = "microvisor-cli"
-version = "0.1.0"
-dependencies = [
- "libc",
- "microvisor-netstack",
- "microvisor-sentry",
-]
-
-[[package]]
-name = "microvisor-gofer"
-version = "0.1.0"
-dependencies = [
- "libc",
- "microvisor-abi",
-]
-
-[[package]]
-name = "microvisor-netstack"
-version = "0.1.0"
-dependencies = [
- "libc",
- "smoltcp",
-]
-
-[[package]]
-name = "microvisor-sentry"
-version = "0.1.0"
-dependencies = [
- "libc",
- "microvisor-abi",
- "microvisor-gofer",
- "microvisor-netstack",
-]
 
 [[package]]
 name = "proc-macro2"

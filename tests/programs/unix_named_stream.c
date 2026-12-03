@@ -87,7 +87,7 @@ static int check_names(int fd, const unsigned char *local, size_t local_length,
 
 static int check_pathname(void) {
     char path[96];
-    snprintf(path, sizeof(path), "/tmp/microvisor-unix-%ld.sock", (long)getpid());
+    snprintf(path, sizeof(path), "/tmp/avisor-unix-%ld.sock", (long)getpid());
     unlink(path);
 
     struct sockaddr_un address;
@@ -96,7 +96,7 @@ static int check_pathname(void) {
     snprintf(
         existing_path,
         sizeof(existing_path),
-        "/tmp/microvisor-unix-%ld.file",
+        "/tmp/avisor-unix-%ld.file",
         (long)getpid()
     );
     unlink(existing_path);
@@ -118,7 +118,7 @@ static int check_pathname(void) {
     snprintf(
         missing_path,
         sizeof(missing_path),
-        "/tmp/microvisor-unix-missing-%ld/socket",
+        "/tmp/avisor-unix-missing-%ld/socket",
         (long)getpid()
     );
     invalid_length = pathname_address(&invalid_address, missing_path);
@@ -237,7 +237,7 @@ static void *accept_main(void *argument) {
 
 static int check_abstract_and_pending_accepts(void) {
     struct sockaddr_un address;
-    socklen_t address_length = abstract_address(&address, "microvisor-stage15-", 0xa5);
+    socklen_t address_length = abstract_address(&address, "avisor-stage15-", 0xa5);
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0) return 1;
     if (bind(listener, (struct sockaddr *)&address, address_length) != 0 ||

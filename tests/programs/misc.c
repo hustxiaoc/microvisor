@@ -29,7 +29,7 @@ int main(void) {
     // 1. uname: the sandbox's virtual identity.
     struct utsname un;
     if (uname(&un) != 0) return 1;
-    if (strcmp(un.sysname, "microvisor") != 0) return 2;
+    if (strcmp(un.sysname, "avisor") != 0) return 2;
     if (strcmp(un.machine, "x86_64") != 0) return 3;
 
     // 2. sysinfo: virtual uptime, host-derived memory.

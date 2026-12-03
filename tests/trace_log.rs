@@ -1,4 +1,4 @@
-//! Integration test for file-based trace logging (`microvisor run
+//! Integration test for file-based trace logging (`avisor run
 //! --trace-log FILE`): once a trace file is installed, `trace!` lines land
 //! in the file instead of stderr, without requiring `RUST_LOG`.
 //!
@@ -6,7 +6,7 @@
 //! behind `set_trace_file` can be installed only once per process, so a
 //! second test touching it would race this one.
 
-use microvisor_sentry::{set_trace_file, trace};
+use avisor_sentry::{set_trace_file, trace};
 
 #[test]
 fn trace_lines_land_in_the_installed_file() {
@@ -15,7 +15,7 @@ fn trace_lines_land_in_the_installed_file() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = std::env::temp_dir().join(format!("microvisor-trace-test-{}-{nanos}.log", std::process::id()));
+    let path = std::env::temp_dir().join(format!("avisor-trace-test-{}-{nanos}.log", std::process::id()));
 
     set_trace_file(&path).expect("install trace file");
 
@@ -24,11 +24,11 @@ fn trace_lines_land_in_the_installed_file() {
 
     let contents = std::fs::read_to_string(&path).expect("read trace file");
     assert!(
-        contents.contains("[microvisor] hello file tracing"),
+        contents.contains("[avisor] hello file tracing"),
         "first line missing from trace file: {contents:?}"
     );
     assert!(
-        contents.contains("[microvisor] second line, arg = 42"),
+        contents.contains("[avisor] second line, arg = 42"),
         "formatted line missing from trace file: {contents:?}"
     );
 

@@ -16,9 +16,9 @@ syscall register an event or deadline, yield the Task, and resume when the
 wait condition fires. This is broader than Rust `async`: it is part of the
 Sentry's task model and integrates signals, deadlines, and file readiness.
 
-## Microvisor Contract
+## Avisor Contract
 
-Microvisor cannot resume a suspended Rust stack. Seccomp user notification
+Avisor cannot resume a suspended Rust stack. Seccomp user notification
 already supplies a better continuation token: the notification ID. A worker
 therefore returns one of two explicit outcomes:
 

@@ -1,0 +1,418 @@
+//! The `ioctl(2)` framework (Stage 5): per-fd-kind dispatch.
+//!
+//! **Native mechanism.** `ioctl` is the Unix junk drawer: every fd kind
+//! answers its own request set — terminals take `TCGETS`/`TCSETS`/`TIOCGWINSZ`/
+//! `TIOCGPGRP` (termios, window size, job control), pipes answer `FIONREAD`
+//! with their buffered byte count and take `FIONBIO`, sockets take
+//! `FIONBIO`/`FIOASYNC` and `FIONREAD`, regular files answer `FIONREAD` with
+//! `size - position`. An
+//! unknown request on any fd fails `ENOTTY`; a request valid for another fd
+//! kind usually fails `ENOTTY` too (`man 2 ioctl` documents no generic
+//! behavior — it is whatever `f_op->unlocked_ioctl` does).
+//!
+//! **gVisor's approach.** The Sentry implements a full terminal in user
+//! space (`pkg/sentry/fsimpl/devpts`, `pkg/sentry/fs/tty.go`): guest termios
+//! and window size live in the Sentry, ioctls never reach a host tty, and a
+//! pty pair is two endpoints of Sentry state. Pass-through to a host
+//! terminal would leak host state into the sandbox and let the guest mutate
+//! the Sentry's own console.
+//!
+//! **Our approach.** We do not build a devpts (a later stage could). Instead
+//! the dispatch mirrors the kernel's per-kind table, and stdio entries —
+//! which Stage 1 defined as "the supervisor's identically-numbered fds" —
+//! CONTINUE the *known terminal group* plus `FIONBIO` so the real host fd
+//! answers when it is a terminal or pipe. Arbitrary ioctls are never
+//! forwarded: only the enumerated terminal set, so the guest cannot probe
+//! or mutate the host fd with requests we did not vet. Divergences from
+//! gVisor, recorded in `docs/design/stage-5-boundaries.md`: guest termios
+//! changes mutate the CLI's terminal when stdio is a tty (no devpts to
+//! isolate them; the supervisor restores the termios around interactive
+//! runs), and terminal state is host-wide rather than per-session.
+
+use avisor_abi::errno;
+
+use crate::child_mem;
+use crate::fs::FdEntry;
+use crate::handlers::{errno_of, Kernel};
+use crate::seccomp::Response;
+use crate::task::Task;
+use crate::trace;
+
+// -- Terminal ioctls (asm-generic/ioctls.h numbers, valid on x86_64). --------
+/// Get termios.
+const TCGETS: u64 = 0x5401;
+/// Set termios (also TCSADRAIN/TCSAFLUSH: no input queue of our own to drain,
+/// and the real terminal handles draining when stdio is a tty).
+const TCSETS: u64 = 0x5402;
+const TCSETSW: u64 = 0x5403;
+const TCSETSF: u64 = 0x5404;
+/// Exclusive-mode latch.
+const TIOCEXCL: u64 = 0x540C;
+const TIOCNXCL: u64 = 0x540D;
+/// Foreground process group (job control).
+const TIOCGPGRP: u64 = 0x540F;
+const TIOCSPGRP: u64 = 0x5410;
+/// Window size.
+const TIOCGWINSZ: u64 = 0x5413;
+const TIOCSWINSZ: u64 = 0x5414;
+/// Controlling session id.
+const TIOCGSID: u64 = 0x5429;
+
+// -- Generic fd ioctls (asm-generic). ----------------------------------------
+/// Readable byte count. `TIOCINQ` is the same number.
+const FIONREAD: u64 = 0x541B;
+/// Set/clear nonblocking on the open description (arg: `int *`).
+const FIONBIO: u64 = 0x5421;
+/// Async I/O notification — accepted as a no-op (we never send SIGIO).
+const FIOASYNC: u64 = 0x5452;
+
+/// The terminal requests that stdio/real fds may CONTINUE to the host. The
+/// guest cannot execute any other ioctl against a host fd: everything
+/// outside this list is answered `ENOTTY` without touching the kernel.
+const TERMINAL_CONTINUE: [u64; 12] = [
+    TCGETS,
+    TCSETS,
+    TCSETSW,
+    TCSETSF,
+    TIOCEXCL,
+    TIOCNXCL,
+    TIOCGPGRP,
+    TIOCSPGRP,
+    TIOCGWINSZ,
+    TIOCSWINSZ,
+    TIOCGSID,
+    FIONREAD,
+];
+
+/// `ioctl(fd, request, arg)` — route by fd kind.
+///
+/// # Errors
+/// `EBADF` (unknown fd), `EFAULT` (unreadable `FIONBIO` arg or unwritable
+/// output buffer), `ENOTTY` (request the fd kind does not take), `EINVAL`
+/// (malformed argument); terminal requests on stdio CONTINUE and so take
+/// their errors from the real kernel.
+pub fn sys_ioctl(k: &Kernel, t: &Task, fd: u64, request: u64, arg: u64) -> Response {
+    let fd = fd as u32 as i32;
+    let files = t.proc_.files.lock().unwrap();
+    let Some(slot) = files.slot(fd) else {
+        return Response::ReturnErrno(errno::EBADF);
+    };
+    if matches!(
+        slot.entry,
+        FdEntry::UnixStream(_) | FdEntry::UnixDatagram(_) | FdEntry::UnixSocket(_)
+    ) {
+        if request == FIONBIO {
+            let nonblocking = match read_i32(t, arg) {
+                Ok(value) => value != 0,
+                Err(error) => return Response::ReturnErrno(error),
+            };
+            drop(files);
+            let mut files = t.proc_.files.lock().unwrap();
+            let Some(slot) = files.slot_mut(fd) else {
+                return Response::ReturnErrno(errno::EBADF);
+            };
+            const O_NONBLOCK: u32 = 0o4000;
+            if nonblocking {
+                slot.status |= O_NONBLOCK;
+            } else {
+                slot.status &= !O_NONBLOCK;
+            }
+            trace!("ioctl FIONBIO Unix socket fd={fd} nonblock={nonblocking}");
+            return Response::ReturnValue(0);
+        }
+        if request == FIOASYNC {
+            return Response::ReturnValue(0);
+        }
+        if request == FIONREAD {
+            let pending = match &slot.entry {
+                FdEntry::UnixStream(endpoint) => {
+                    endpoint.incoming.lock().unwrap().buf.len() as i32
+                }
+                FdEntry::UnixDatagram(endpoint) => endpoint
+                    .incoming
+                    .lock()
+                    .unwrap()
+                    .packets
+                    .front()
+                    .map_or(0, |packet| packet.data.len() as i32),
+                // A listener has no connected receive queue. Linux returns
+                // zero until accept creates a connected open description.
+                FdEntry::UnixSocket(_) => 0,
+                _ => unreachable!("Unix socket kind checked above"),
+            };
+            return write_i32(t, arg, pending);
+        }
+        return Response::ReturnErrno(errno::ENOTTY);
+    }
+    match &slot.entry {
+        // Pre-jump real fds are identically numbered by definition: the
+        // vetted terminal set and generic nonblocking toggle execute for
+        // real on the identity descriptor.
+        FdEntry::RealFd { .. } => {
+            if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
+                trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (identity fd)");
+                Response::Continue
+            } else {
+                Response::ReturnErrno(errno::ENOTTY)
+            }
+        }
+        // Stdio: CONTINUE only while the identity rule holds (fd ==
+        // host_fd). A dup of a stdio fd breaks the identity — CONTINUE
+        // would execute on a nonexistent real descriptor — so the
+        // supervisor performs the ioctl on the stored host fd instead,
+        // exactly like FdEntry::Tty.
+        FdEntry::Stdio { host_fd } => {
+            let host_fd = *host_fd;
+            if host_fd == fd {
+                if TERMINAL_CONTINUE.contains(&request) || request == FIONBIO {
+                    trace!("ioctl fd={fd} req={request:#x} -> CONTINUE (identity fd)");
+                    return Response::Continue;
+                }
+                return Response::ReturnErrno(errno::ENOTTY);
+            }
+            drop(files);
+            tty_ioctl_via_host(t, host_fd, request, arg)
+        }
+        // /dev/tty: the virtual fd number is not the host fd, so CONTINUE
+        // would hit the wrong descriptor — the supervisor performs the
+        // terminal ioctl on the host /dev/tty and copies the result.
+        FdEntry::Tty { host_fd } => {
+            let host_fd = *host_fd;
+            drop(files);
+            tty_ioctl_via_host(t, host_fd, request, arg)
+        }
+        // Regular files: FIONREAD reports size − position, like the kernel's
+        // generic path; no other request exists for files.
+        FdEntry::File { file, .. } => {
+            if request != FIONREAD {
+                return Response::ReturnErrno(errno::ENOTTY);
+            }
+            let stat = match k.gofer.lock().unwrap().getattr_fid(file.fid) {
+                Ok(s) => s,
+                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            };
+            // x86_64 struct stat: st_size (i64) at byte offset 48.
+            let size = stat
+                .get(48..56)
+                .and_then(|b| b.try_into().ok())
+                .map(i64::from_le_bytes)
+                .unwrap_or(0);
+            let pos = *file.offset.lock().unwrap() as i64;
+            let pending = (size - pos).max(0) as i32;
+            write_i32(t, arg, pending)
+        }
+        // A pipe's buffered byte count and nonblocking state are visible
+        // through either end, matching Linux's generic pipe ioctls.
+        FdEntry::PipeRead { inner } | FdEntry::PipeWrite { inner } => {
+            if request == FIONREAD {
+                let pending = inner.queue.lock().unwrap().buf.len() as i32;
+                return write_i32(t, arg, pending);
+            }
+            if request != FIONBIO {
+                return Response::ReturnErrno(errno::ENOTTY);
+            }
+            let nonblocking = match read_i32(t, arg) {
+                Ok(value) => value != 0,
+                Err(error) => return Response::ReturnErrno(error),
+            };
+            drop(files);
+            let mut files = t.proc_.files.lock().unwrap();
+            let slot = files.slot_mut(fd).expect("pipe slot present");
+            const O_NONBLOCK: u32 = 0o4000;
+            if nonblocking {
+                slot.status |= O_NONBLOCK;
+            } else {
+                slot.status &= !O_NONBLOCK;
+            }
+            trace!("ioctl FIONBIO pipe fd={fd} nonblock={nonblocking}");
+            Response::ReturnValue(0)
+        }
+        FdEntry::Socket(entry) => socket_ioctl(k, t, fd, request, arg, entry),
+        // Directories and the Sentry-synthesized fd kinds answer no ioctls.
+        _ => Response::ReturnErrno(errno::ENOTTY),
+    }
+}
+
+/// Socket ioctls: `FIONBIO` mirrors the flag into the slot status (and the
+/// socket entry, which carries its own copy — see `sys_fcntl`), `FIOASYNC`
+/// is a documented no-op, `FIONREAD` reports the TCP receive queue.
+fn socket_ioctl(
+    k: &Kernel,
+    t: &Task,
+    fd: i32,
+    request: u64,
+    arg: u64,
+    entry: &crate::fs::SocketEntry,
+) -> Response {
+    match request {
+        FIONBIO => {
+            let arg = match read_i32(t, arg) {
+                Ok(v) => v,
+                Err(e) => return Response::ReturnErrno(e),
+            };
+            let mut files = t.proc_.files.lock().unwrap();
+            let slot = files.slot_mut(fd).expect("socket slot present");
+            // FIONBIO semantics: arg != 0 sets O_NONBLOCK, 0 clears it.
+            const O_NONBLOCK: u32 = 0o4000;
+            if arg != 0 {
+                slot.status |= O_NONBLOCK;
+            } else {
+                slot.status &= !O_NONBLOCK;
+            }
+            if let FdEntry::Socket(sock) = &mut slot.entry {
+                sock.nonblocking = arg != 0;
+            }
+            trace!("ioctl FIONBIO fd={fd} nonblock={}", arg != 0);
+            Response::ReturnValue(0)
+        }
+        FIOASYNC => Response::ReturnValue(0),
+        FIONREAD if entry.kind == crate::fs::SockKind::Tcp => {
+            let mut net = k.net.lock().unwrap();
+            let Some(ns) = net.as_mut() else {
+                return Response::ReturnErrno(errno::EBADF);
+            };
+            let pending = ns.tcp_recv_queue(entry.handle) as i32;
+            write_i32(t, arg, pending)
+        }
+        _ => Response::ReturnErrno(errno::ENOTTY),
+    }
+}
+
+/// Write one i32 result into the child's ioctl output buffer.
+fn write_i32(t: &Task, ptr: u64, value: i32) -> Response {
+    if ptr == 0 {
+        return Response::ReturnErrno(errno::EFAULT);
+    }
+    match child_mem::write(t.mem_pid(), ptr, &value.to_le_bytes()) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(e) => Response::ReturnErrno(errno_of(&e)),
+    }
+}
+
+/// Read one i32 ioctl argument (a `int *`) from the child.
+fn read_i32(t: &Task, ptr: u64) -> Result<i32, i32> {
+    if ptr == 0 {
+        return Err(errno::EFAULT);
+    }
+    let raw = child_mem::read(t.mem_pid(), ptr, 4).map_err(|e| errno_of(&e))?;
+    Ok(i32::from_le_bytes(raw.try_into().unwrap()))
+}
+
+/// Perform one terminal ioctl on the host `/dev/tty` fd on the guest's
+/// behalf (`FdEntry::Tty`). The data structures cross the boundary through
+/// child memory; the requests are exactly the [`TERMINAL_CONTINUE`] set —
+/// anything else is `ENOTTY` without touching the host terminal.
+///
+/// `TIOCSPGRP` deserves a note: the guest passes a sandbox process group,
+/// which is a REAL host process group (Stage 4 forks are real), in the same
+/// session as the terminal (the sandbox never calls setsid). So the host
+/// `tcsetpgrp` succeeds and keyboard signals (Ctrl-C) are delivered by the
+/// kernel to the guest's foreground job — real job control, not an
+/// emulation.
+fn tty_ioctl_via_host(t: &Task, host_fd: i32, request: u64, arg: u64) -> Response {
+    match request {
+        TCGETS => {
+            // SAFETY: zeroed termios is a valid out-buffer; tcgetattr fills it.
+            let mut term: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(host_fd, &mut term) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            // SAFETY: reading the bytes of a valid termios.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &term as *const libc::termios as *const u8,
+                    size_of::<libc::termios>(),
+                )
+            };
+            match child_mem::write(t.mem_pid(), arg, bytes) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            }
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            let raw = match child_mem::read(t.mem_pid(), arg, size_of::<libc::termios>() as u64) {
+                Ok(b) => b,
+                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            };
+            // SAFETY: the buffer holds exactly one termios read from the child.
+            let term: libc::termios = unsafe { std::ptr::read(raw.as_ptr().cast()) };
+            let action = match request {
+                TCSETS => libc::TCSANOW,
+                TCSETSW => libc::TCSADRAIN,
+                _ => libc::TCSAFLUSH,
+            };
+            if unsafe { libc::tcsetattr(host_fd, action, &term) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        TIOCGWINSZ => {
+            // SAFETY: zeroed winsize is a valid out-buffer.
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(host_fd, TIOCGWINSZ as _, &mut ws) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            // SAFETY: reading the bytes of a valid winsize.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(&ws as *const libc::winsize as *const u8, 8)
+            };
+            match child_mem::write(t.mem_pid(), arg, bytes) {
+                Ok(()) => Response::ReturnValue(0),
+                Err(e) => Response::ReturnErrno(errno_of(&e)),
+            }
+        }
+        TIOCSWINSZ => {
+            let raw = match child_mem::read(t.mem_pid(), arg, 8) {
+                Ok(b) => b,
+                Err(e) => return Response::ReturnErrno(errno_of(&e)),
+            };
+            // SAFETY: the buffer holds exactly one winsize from the child.
+            let ws: libc::winsize = unsafe { std::ptr::read(raw.as_ptr().cast()) };
+            if unsafe { libc::ioctl(host_fd, TIOCSWINSZ as _, &ws) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        TIOCGPGRP => {
+            // SAFETY: tcgetpgrp on a live terminal fd.
+            let pgid = unsafe { libc::tcgetpgrp(host_fd) };
+            if pgid < 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            write_i32(t, arg, pgid)
+        }
+        TIOCSPGRP => {
+            let pgid = match read_i32(t, arg) {
+                Ok(v) => v,
+                Err(e) => return Response::ReturnErrno(e),
+            };
+            // SAFETY: tcsetpgrp on a live terminal fd; the pgid is a real
+            // sandbox process group (see the function docs).
+            if unsafe { libc::tcsetpgrp(host_fd, pgid) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        TIOCGSID => {
+            let mut sid: libc::pid_t = 0;
+            if unsafe { libc::ioctl(host_fd, TIOCGSID as _, &mut sid) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            write_i32(t, arg, sid)
+        }
+        TIOCEXCL | TIOCNXCL => {
+            if unsafe { libc::ioctl(host_fd, request as _) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        FIONREAD => {
+            let mut n: i32 = 0;
+            if unsafe { libc::ioctl(host_fd, FIONREAD as _, &mut n) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            write_i32(t, arg, n)
+        }
+        _ => Response::ReturnErrno(errno::ENOTTY),
+    }
+}

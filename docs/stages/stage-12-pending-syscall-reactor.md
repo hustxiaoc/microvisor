@@ -9,7 +9,7 @@ deadline. Existing clock, signal, and thread integration tests remain green.
 **Blocking a guest task does not require blocking a Sentry worker.** Native
 Linux stores sleep state on the task and wakes it from an hrtimer or signal.
 gVisor similarly registers wait conditions and yields its Task. With seccomp
-user notification, Microvisor can use the notification ID as the suspended
+user notification, Avisor can use the notification ID as the suspended
 syscall's continuation token.
 
 **Notification ownership is the core invariant.** An immediate dispatch result
@@ -79,4 +79,4 @@ The trace shows all sleeper threads parked concurrently in
   tasks are being terminated.
 
 **History:** this stage was implemented in
-[`fa825d4`](https://github.com/hustxiaoc/microvisor/commit/fa825d4).
+[`fa825d4`](https://github.com/hustxiaoc/avisor/commit/fa825d4).

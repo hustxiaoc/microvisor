@@ -85,7 +85,7 @@ static int check_name(
 
 static int check_basic_semantics(void) {
     char path[96];
-    snprintf(path, sizeof(path), "/tmp/microvisor-dgram-%ld.sock", (long)getpid());
+    snprintf(path, sizeof(path), "/tmp/avisor-dgram-%ld.sock", (long)getpid());
     unlink(path);
 
     struct sockaddr_un server_address;
@@ -107,7 +107,7 @@ static int check_basic_semantics(void) {
 
     struct sockaddr_un client_address;
     socklen_t client_length =
-        abstract_address(&client_address, "microvisor-dgram-client-", 0xa5);
+        abstract_address(&client_address, "avisor-dgram-client-", 0xa5);
     int client = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
     if (client < 0 ||
         bind(client, (struct sockaddr *)&client_address, client_length) != 0 ||
@@ -229,7 +229,7 @@ static void *receiver_main(void *argument) {
 static int check_pending_receivers(void) {
     struct sockaddr_un server_address;
     socklen_t server_length =
-        abstract_address(&server_address, "microvisor-dgram-server-", 0xd6);
+        abstract_address(&server_address, "avisor-dgram-server-", 0xd6);
     int server = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (server < 0 ||
         bind(server, (struct sockaddr *)&server_address, server_length) != 0) {
@@ -264,7 +264,7 @@ static int check_pending_receivers(void) {
         struct sockaddr_un client_address;
         socklen_t client_length = abstract_address(
             &client_address,
-            "microvisor-dgram-sender-",
+            "avisor-dgram-sender-",
             (unsigned char)(index + 1)
         );
         int client = socket(AF_UNIX, SOCK_DGRAM, 0);

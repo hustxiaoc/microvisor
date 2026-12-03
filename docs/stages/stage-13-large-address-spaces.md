@@ -12,7 +12,7 @@ the missing resource is contiguous virtual-address capacity.
 
 **JIT compatibility requires executable anonymous memory.** V8 reserves code
 space, writes generated instructions, and changes page protections. Rejecting
-`PROT_EXEC` in the arena was a Microvisor policy divergence, not a Linux
+`PROT_EXEC` in the arena was a Avisor policy divergence, not a Linux
 limitation.
 
 **Loader and exec layouts must stay symmetric.** Enlarging the initial arena
@@ -33,7 +33,7 @@ a readable pipe.
 - Added `large_mmap.c`, which reserves 512 MiB and transitions one page to
   RWX without executing generated code.
 - Added an optional host-Node smoke test enabled explicitly through
-  `MICROVISOR_NODE`, so the normal suite does not depend on an installed Node
+  `AVISOR_NODE`, so the normal suite does not depend on an installed Node
   version or contend with unrelated integration tests.
 - Added `FIONBIO` for identity stdio and virtual pipes so Node can initialize
   captured pipe-backed stdout.
@@ -50,7 +50,7 @@ The failing Node.js 24 run ended with:
 Fatal process out of memory: SegmentedTable::InitializeTable
 ```
 
-Microvisor tracing showed the decisive syscall:
+Avisor tracing showed the decisive syscall:
 
 ```text
 mmap(NULL, 0x1000f000, PROT_NONE,
@@ -64,12 +64,12 @@ therefore addresses both capacity and JIT permissions rather than masking the
 first allocation failure.
 
 The integration harness then exposed a second boundary hidden by direct shell
-redirection: Node calls `FIONBIO` on pipe-backed stdout. Microvisor returned
+redirection: Node calls `FIONBIO` on pipe-backed stdout. Avisor returned
 `ENOTTY`; native Linux succeeds. Continuing the request for identity stdio and
 updating virtual pipe flags fixed initialization, but Node still exited with
 empty captured output.
 
-Native `strace` showed a direct `write(1, ...)`, while Microvisor showed none.
+Native `strace` showed a direct `write(1, ...)`, while Avisor showed none.
 The remaining cause was `fcntl(F_GETFL)`: the virtual fd table returned `0`,
 which means `O_RDONLY`, instead of the host pipe's `O_WRONLY`. libuv therefore
 classified stdout incorrectly and never queued the write. Reading and
@@ -82,7 +82,7 @@ semantics. Host-backed epoll readiness also now carries the registered
 ```sh
 cargo test --test syscalls large_sparse_mmap_and_jit_protection_work -- --nocapture
 cargo test --test syscalls stage13_epoll_reports_pipe_backed_stdout_writable -- --nocapture
-MICROVISOR_NODE="$HOME/.nvm/versions/node/v24.13.0/bin/node" \
+AVISOR_NODE="$HOME/.nvm/versions/node/v24.13.0/bin/node" \
   cargo test --test syscalls stage13_node_v8_initializes -- --nocapture
 cargo test --workspace
 cargo build --workspace
@@ -92,7 +92,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 Direct smoke test:
 
 ```sh
-./target/debug/microvisor run \
+./target/debug/avisor run \
   "$HOME/.nvm/versions/node/v24.13.0/bin/node" \
   -e 'console.log("node-ok")'
 ```
@@ -106,4 +106,4 @@ Direct smoke test:
 - `io_uring` remains out of scope; Node receives `ENOSYS` and falls back.
 - The Node regression is optional because CI hosts may not install Node.
 
-**History:** [Stage 13 implementation](https://github.com/hustxiaoc/microvisor/commit/2d2e5a7).
+**History:** [Stage 13 implementation](https://github.com/hustxiaoc/avisor/commit/2d2e5a7).

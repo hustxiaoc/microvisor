@@ -1,4 +1,4 @@
-# Microvisor — Multi-Stage Learning Plan
+# Avisor — Multi-Stage Learning Plan
 
 > Goal: reimplement most of gVisor's functionality in Rust, one subsystem at a time,
 > learning the underlying kernel concepts deeply at each step.
@@ -13,7 +13,7 @@
 ## Stage 0 — Foundations: How Syscalls and Sandboxing Work
 
 > ✅ Complete — learning document: [`docs/stages/stage-0-foundations.md`](stages/stage-0-foundations.md)
-> ([commit `f66b1fa`](https://github.com/hustxiaoc/microvisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe))
+> ([commit `f66b1fa`](https://github.com/hustxiaoc/avisor/commit/f66b1fa0a57894ec49fdc2fde9cca911a1d680fe))
 
 Before writing any kernel code, build the mental model.
 
@@ -23,7 +23,7 @@ Before writing any kernel code, build the mental model.
 - The Linux seccomp mechanism: classic BPF filters vs. `SECCOMP_RET_USER_NOTIF`
   (kernel ≥ 5.0) and `SECCOMP_USER_NOTIF_FLAG_CONTINUE` (kernel ≥ 5.9).
 - How gVisor's Sentry intercepts syscalls (its `pkg/sentry/platform` layer) and why
-  Microvisor uses `seccomp-notify` instead of `ptrace` or KVM.
+  Avisor uses `seccomp-notify` instead of `ptrace` or KVM.
 - Reading a syscall trace: `strace -f` fluency.
 
 **Implementation tasks**
@@ -33,11 +33,11 @@ Before writing any kernel code, build the mental model.
 - [x] Write a minimal `seccomp-notify` supervisor: install a filter on a child process,
       receive one notification (e.g. `getpid`), answer it, let the child exit.
       → `src/seccomp.rs`, `src/supervisor.rs`
-- [x] Convert the existing `src/main.rs` hello-world into a `microvisor-cli` skeleton
+- [x] Convert the existing `src/main.rs` hello-world into a `avisor-cli` skeleton
       that can spawn a child under a trivial seccomp filter.
       → `src/main.rs` (`demo-getpid` and `run` subcommands)
 
-**Milestone:** ✅ **PASSED** (2026-12-01) — `microvisor demo-getpid`: the child's
+**Milestone:** ✅ **PASSED** (2026-12-01) — `avisor demo-getpid`: the child's
 `getpid()` returned `4242424` (a value above the kernel's `pid_max` ceiling, chosen by
 the supervisor) while its real pid, shown via unfiltered `gettid`, was different.
 
@@ -51,7 +51,7 @@ the supervisor) while its real pid, shown via unfiltered `gettid`, was different
 ## Stage 1 — Minimal Viable Kernel (matches README Phase 1)
 
 > ✅ Complete — learning document: [`docs/stages/stage-1-minimal-kernel.md`](stages/stage-1-minimal-kernel.md)
-> ([commit `bdddb46`](https://github.com/hustxiaoc/microvisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0))
+> ([commit `bdddb46`](https://github.com/hustxiaoc/avisor/commit/bdddb46c82f822d3718376ad943029de540b1ba0))
 
 Run a static binary that prints and exits.
 
@@ -63,8 +63,8 @@ Run a static binary that prints and exits.
   it does before `main`.
 
 **Implementation tasks**
-- [x] Create the crate layout from the README: `microvisor-abi` (syscall numbers,
-      errno, structs) and `microvisor-sentry` (loader, dispatch).
+- [x] Create the crate layout from the README: `avisor-abi` (syscall numbers,
+      errno, structs) and `avisor-sentry` (loader, dispatch).
 - [x] ELF loader: parse a static x86_64 ELF, map its `PT_LOAD` segments into the sandbox
       address space, set up an initial stack with `argv`/`envp`/`auxv`.
 - [x] Install a seccomp filter routing all syscalls to `USER_NOTIF`.
@@ -90,7 +90,7 @@ intercepted syscall.
 ## Stage 2 — File System Virtualization (README Phase 2)
 
 > ✅ Complete — learning document: [`docs/stages/stage-2-file-system.md`](stages/stage-2-file-system.md)
-> ([commit `32b3421`](https://github.com/hustxiaoc/microvisor/commit/32b342162369288b333c60b7ab24964a11c49ab0))
+> ([commit `32b3421`](https://github.com/hustxiaoc/avisor/commit/32b342162369288b333c60b7ab24964a11c49ab0))
 
 Run real programs that touch files, without the Sentry ever opening a host file.
 
@@ -103,9 +103,9 @@ Run real programs that touch files, without the Sentry ever opening a host file.
 - `getdents64` wire format.
 
 **Implementation tasks**
-- [x] `microvisor-gofer` crate: 9P2000.L server over a Unix socket, rooted at a
+- [x] `avisor-gofer` crate: 9P2000.L server over a Unix socket, rooted at a
       configurable sandbox root; path confinement (no escaping via `..` or symlinks).
-      → codec in `microvisor-abi::p9`; confinement via
+      → codec in `avisor-abi::p9`; confinement via
       `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)`
 - [x] Minimal 9P client inside the Sentry. → `sentry::p9client`
 - [x] Virtual fd table: sandbox `fd` → Gofer `fid` mapping, per-process.
@@ -133,7 +133,7 @@ confinement bug during development (a wrong `RESOLVE_IN_ROOT` constant).
 ## Stage 3 — Network Stack (README Phase 3)
 
 > ✅ Complete — learning document: [`docs/stages/stage-3-network-stack.md`](stages/stage-3-network-stack.md)
-> ([commit `95b0876`](https://github.com/hustxiaoc/microvisor/commit/95b0876e4dac1ea3b9681a62acf7674740dc1cd7))
+> ([commit `95b0876`](https://github.com/hustxiaoc/avisor/commit/95b0876e4dac1ea3b9681a62acf7674740dc1cd7))
 
 Give sandboxed programs real TCP/UDP sockets that terminate inside the Sentry.
 
@@ -146,7 +146,7 @@ Give sandboxed programs real TCP/UDP sockets that terminate inside the Sentry.
 - `poll`/`epoll` semantics and how they aggregate heterogeneous fds.
 
 **Implementation tasks**
-- [x] `microvisor-netstack` crate: embed `smoltcp`, create a virtual interface.
+- [x] `avisor-netstack` crate: embed `smoltcp`, create a virtual interface.
 - [x] `AF_PACKET` bridge: host NIC ↔ smoltcp device (requires `CAP_NET_RAW`).
       Includes the CHECKSUM_PARTIAL lesson: RX checksum verification must be
       disabled or veth/NIC offload frames are dropped (see the stage doc).
@@ -261,7 +261,7 @@ stretch target was not attempted; busybox covers the milestone.
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-6-dynamic-loading.md`](stages/stage-6-dynamic-loading.md).
-> ([commit `18a6cad`](https://github.com/hustxiaoc/microvisor/commit/18a6cad))
+> ([commit `18a6cad`](https://github.com/hustxiaoc/avisor/commit/18a6cad))
 
 Run ordinary dynamically linked distribution binaries without giving the
 sandbox host file descriptors for its interpreter or shared libraries.
@@ -474,7 +474,7 @@ full suite (33/33) green.
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-12-pending-syscall-reactor.md`](stages/stage-12-pending-syscall-reactor.md).
-> ([commit `fa825d4`](https://github.com/hustxiaoc/microvisor/commit/fa825d4))
+> ([commit `fa825d4`](https://github.com/hustxiaoc/avisor/commit/fa825d4))
 
 Park blocking guest syscalls without parking syscall-worker threads, while
 keeping the implementation explicit and free of an async runtime.
@@ -510,7 +510,7 @@ longer exhaust the maximum eight-worker pool; an unrelated trapped
 
 > ✅ Implemented and verified — learning document:
 > [`docs/stages/stage-13-large-address-spaces.md`](stages/stage-13-large-address-spaces.md).
-> ([commit `2d2e5a7`](https://github.com/hustxiaoc/microvisor/commit/2d2e5a7))
+> ([commit `2d2e5a7`](https://github.com/hustxiaoc/avisor/commit/2d2e5a7))
 
 Support modern language runtimes whose startup reserves large sparse virtual
 address regions and later enables executable permissions for JIT code.
@@ -637,7 +637,7 @@ The next compatibility work is ordered by application value and dependency:
 > ✅ Unnamed stream/datagram pairs plus pathname and abstract stream and
 > datagram sockets are implemented and verified — learning document:
 > [`docs/stages/stage-15-unix-sockets.md`](stages/stage-15-unix-sockets.md).
-> ([commit `b3c5df7`](https://github.com/hustxiaoc/microvisor/commit/b3c5df7))
+> ([commit `b3c5df7`](https://github.com/hustxiaoc/avisor/commit/b3c5df7))
 
 Virtualize local inter-process byte streams and packet-preserving unnamed
 datagram pairs without proxying them through the host network stack or the
@@ -675,7 +675,7 @@ Gofer.
 **Milestone:** ✅ **PASSED** (2026-12-03) — twelve blocking Unix stream reads
 or accepts, and twelve blocking Unix datagram receives, remain pending beyond
 the eight-worker pool while an unrelated trapped clock syscall completes.
-Native Linux and Microvisor results match for unnamed stream/datagram pairs,
+Native Linux and Avisor results match for unnamed stream/datagram pairs,
 pathname and abstract stream/datagram sockets, bidirectional scalar/vectored
 I/O, nonblocking operation, stream EOF and `EPIPE`, datagram packet boundaries,
 truncation and source addresses, poll/epoll readiness, socket identity,

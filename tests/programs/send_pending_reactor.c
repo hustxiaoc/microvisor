@@ -2,7 +2,7 @@
 //
 // Sixteen TCP connections are filled with MSG_DONTWAIT until each reports
 // EAGAIN. Threads then retry one byte through write(2), send(2), or
-// sendmsg(2) in blocking mode. This exceeds Microvisor's maximum eight
+// sendmsg(2) in blocking mode. This exceeds Avisor's maximum eight
 // syscall workers. The main thread proves an unrelated trapped
 // clock_gettime(2) can run, then the harness drains every peer so all pending
 // sends resume.

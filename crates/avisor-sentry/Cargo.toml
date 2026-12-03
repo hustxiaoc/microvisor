@@ -1,0 +1,11 @@
+[package]
+name = "avisor-sentry"
+version = "0.1.0"
+edition = "2024"
+description = "Avisor's user-space kernel: ELF loader, seccomp-notify supervision, syscall dispatch"
+
+[dependencies]
+avisor-abi = { path = "../avisor-abi" }
+avisor-gofer = { path = "../avisor-gofer" }
+avisor-netstack = { path = "../avisor-netstack" }
+libc = "0.2"

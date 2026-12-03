@@ -108,7 +108,7 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   `getcpu` is always CPU 0.
 - **Capabilities are all zero**; `capset` of anything nonzero is `EPERM`,
   `PR_CAPBSET_DROP` is `EPERM` (no CAP_SETPCAP), `PR_CAPBSET_READ` is 1.
-- **`uname` is virtual** (`microvisor`/`sandbox`/`5.15.microvisor`);
+- **`uname` is virtual** (`avisor`/`sandbox`/`5.15.avisor`);
   `sysinfo` reports sandbox uptime with host-derived memory totals.
 - **mount/umount2 → EPERM** (the native unprivileged answer; gVisor
   virtualizes tmpfs, we deliberately do not). **unshare/setns → ENOSYS**

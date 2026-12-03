@@ -1,6 +1,6 @@
 # The Security Boundary (Stage 5)
 
-Microvisor is a learning project, **not a security boundary** (see the README
+Avisor is a learning project, **not a security boundary** (see the README
 and `AGENTS.md`). This document exists because the Stage 5 learning plan asks
 the question precisely: *which host capabilities does the Sentry retain, and
 what would an attacker gain by escaping into it?* Answering it honestly is
@@ -10,7 +10,7 @@ from it.
 ## The three processes and their privileges
 
 ```
-CLI (microvisor)                Gofer                       Sandbox tree
+CLI (avisor)                Gofer                       Sandbox tree
 ─────────────────               ─────────────────────       ─────────────────
 unfiltered, full user creds     unfiltered, full user creds seccomp-filtered
 seccomp notify listener    ←9P→ confined to --root fd        every syscall
@@ -76,7 +76,7 @@ gVisor's answer to the same question is layered: the Sentry is itself
 seccomp-filtered to a few dozen syscalls with no filesystem access; the gofer
 runs with a stripped mount namespace (set up by the privileged `runsc`
 starter) so even a compromised gofer cannot reach the host fs; the two
-communicate over a minimal 9P channel exactly like ours. Microvisor
+communicate over a minimal 9P channel exactly like ours. Avisor
 implements none of these three layers — reproducing them requires privileges
 (namespaces, chroot) that a rootless learning sandbox deliberately avoids.
 The architectural separation (Sentry never touches host files, all file I/O
@@ -120,7 +120,7 @@ conscious decision, reviewed per stage:
   multi-threaded child (Stage 1 note; Stage 4 made children real, the race
   is now real too — handlers that validate-then-use a buffer are exposed).
 - **The Gofer is not sandboxed** (no chroot/namespaces — unprivileged
-  Microvisor cannot); its attack surface is the 9P codec plus every host
+  Avisor cannot); its attack surface is the 9P codec plus every host
   syscall it proxies.
 - **x32 ABI leak**: x32 syscalls fall through to USER_NOTIF and are refused
   as unknown numbers — fail closed, but should become an explicit arch check.

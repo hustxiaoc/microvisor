@@ -1,7 +1,7 @@
 // Stage 14 fixture: blocking virtual-pipe I/O does not exhaust syscall workers.
 //
 // Sixteen readers block on empty pipes while sixteen writers block on full
-// pipes. This exceeds Microvisor's maximum eight syscall workers in both
+// pipes. This exceeds Avisor's maximum eight syscall workers in both
 // directions. The main thread proves an unrelated clock_gettime(2) can run,
 // then supplies data and capacity so every pending operation resumes.
 //
@@ -274,7 +274,7 @@ int main(void) {
     for (int index = 0; index < WRITER_COUNT; index++) {
         // Linux pipe storage is page-buffered: freeing one byte does not
         // necessarily create an appendable pipe_buffer slot. Drain one full
-        // page so both native Linux and Microvisor can wake the writer.
+        // page so both native Linux and Avisor can wake the writer.
         if (drain_exact(write_pipes[index][0], FILL_CHUNK) != 0) return 10;
     }
     for (int index = 0; index < READER_COUNT; index++) {
