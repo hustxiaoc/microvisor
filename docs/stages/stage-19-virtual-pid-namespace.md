@@ -77,4 +77,5 @@ namespace sequence.
 
 The detailed rationale and ptrace boundary are recorded in
 [`docs/design/stage-19-virtual-pid-namespace.md`](../design/stage-19-virtual-pid-namespace.md).
-A GitHub commit link will be added after this stage is committed.
+The implementation landed in
+[commit `67c9000`](https://github.com/provon/avisor/commit/67c9000).

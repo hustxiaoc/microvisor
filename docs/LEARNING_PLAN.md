@@ -851,6 +851,7 @@ work through glibc; idle redis-server holds +PONG at 0.00 s CPU per
 > ✅ Guest process IDs are allocated and translated by the Sentry — learning
 > document:
 > [`docs/stages/stage-19-virtual-pid-namespace.md`](stages/stage-19-virtual-pid-namespace.md).
+> ([commit `67c9000`](https://github.com/provon/avisor/commit/67c9000))
 
 Add a Sentry-owned PID namespace without wrapping the sandbox in a host PID
 namespace. Linux continues to provide real tasks and parent/child mechanics;
