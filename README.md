@@ -1,19 +1,26 @@
 # Avisor
 
-> A gVisor-inspired user-space kernel written in Rust.
+> A user-space kernel built for AI agents — gVisor's ideas, from scratch, in Rust.
 > Intercept. Virtualize. Isolate. — without leaving user space.
 
 [![status](https://img.shields.io/badge/status-early%20development-orange)]()
 [![rust](https://img.shields.io/badge/rust-1.75%2B-blue)]()
 [![license](https://img.shields.io/badge/license-MIT%2FApache--2.0-green)]()
 
-**Avisor** is a learning-oriented, from-scratch reimplementation of the core ideas behind
-[gVisor](https://gvisor.dev): run unmodified Linux binaries behind a user-space kernel that
-intercepts every system call, virtualizes the resources they touch, and exposes only a narrow,
-auditable surface to the host kernel.
+**Avisor** is a user-space kernel **built for AI agents**: a from-scratch Rust
+reimplementation of the core ideas behind [gVisor](https://gvisor.dev). AI agents
+increasingly write *and execute* their own code — code no human has reviewed. That code
+deserves the same suspicion as any untrusted workload, yet the usual answers fit poorly:
+containers share the host kernel with it, and microVMs charge a heavy tax per sandbox.
+Avisor takes the third path gVisor proved: run unmodified Linux binaries behind a
+user-space kernel that intercepts every system call, virtualizes the resources they
+touch, and exposes only a narrow, auditable surface to the host kernel — so an agent can
+be fully productive inside while the host stays out of reach.
 
-It is **not** a drop-in replacement for gVisor and **not** a hardened security boundary.
-It is a vehicle for deeply understanding how a user-space kernel works — by building one.
+It is built learning-first — every subsystem is reimplemented from scratch, in the open,
+for the sake of understanding it — and it is **not yet** a hardened security boundary
+(see [Status & Limitations](#status--limitations)). The destination is a sandbox you can
+point an agent at by default; the method is to earn that, stage by stage.
 
 The name reads both ways: **a**pp **visor** — a user-space kernel supervising
 applications — and **agent** **visor** — a sandbox for running agent workloads.
@@ -38,11 +45,20 @@ Avisor was formerly known as *microvisor*.
 
 ## Why
 
+AI agents have turned "run code nobody reviewed" from an edge case into the default
+workload: an agent writes a script, executes it, reads the output, and iterates. Whatever
+runs that loop must assume the code is hostile — to the file system, to the network, and
+to the host kernel itself. Sandboxing for agents has to be **cheap** (a fresh sandbox per
+task, per tool call, per retry), **compatible** (real binaries, real shells, real Python),
+and **isolated** (a bug in the sandboxed code must not become a bug in the host).
+
 gVisor demonstrates that the Linux syscall interface can be re-implemented in user space,
 shrinking the host kernel attack surface from "every syscall a container makes" to
-"a handful of mediated operations". Most of us read about it; very few build one.
+"a handful of mediated operations" — precisely the isolation profile the agent workload
+wants, at process cost rather than VM cost. Most of us read about it; very few build one.
 
-Avisor exists to answer the question *"what does it actually take?"* for every subsystem:
+Avisor exists to answer the question *"what does it actually take?"* for every subsystem,
+with the agent runtime as the intended tenant:
 
 - How do you **intercept** syscalls without the cost of `ptrace`?
 - How do you present a **virtual file system** without the Sentry ever touching host files directly?
@@ -50,8 +66,8 @@ Avisor exists to answer the question *"what does it actually take?"* for every s
 - Where exactly is the **security boundary**, and what leaks through it?
 
 The goal is breadth over perfection: cover most common real-world scenarios
-(shell scripts, file I/O, network clients, multi-process programs) well enough to learn
-from each one.
+(shell scripts, file I/O, network clients, multi-process programs — the daily diet of an
+AI agent) well enough to learn from each one.
 
 ---
 
@@ -353,8 +369,9 @@ strace -f /bin/echo hi > native.log 2>&1
 
 Known limitations by design:
 
-- **Not a security boundary.** Avisor is a learning project. Do not use it to run
-  untrusted code. gVisor's production hardening took years; this does not attempt it.
+- **Not a security boundary yet.** Agent workloads are the destination, not the current
+  state: today Avisor is a learning project — do not use it to run untrusted code.
+  gVisor's production hardening took years; this does not attempt it (yet).
 - **x86_64 only** at present.
 - **No GPU / device passthrough**, no `io_uring`, no `userfaultfd`, no nested virtualization.
 - **Single sandbox per Sentry process** initially; multi-sandbox isolation is future work.
