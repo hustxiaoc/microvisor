@@ -245,4 +245,4 @@ cargo test --workspace -- --test-threads=1
 - Connected `send` and `recv` currently require zero flags; unsupported flag
   forms return `EOPNOTSUPP`.
 
-**History:** the commit link will be added after this increment is committed.
+**History:** [stage completion](https://github.com/hustxiaoc/microvisor/commit/b3c5df7).

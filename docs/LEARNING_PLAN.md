@@ -637,7 +637,7 @@ The next compatibility work is ordered by application value and dependency:
 > ✅ Unnamed stream/datagram pairs plus pathname and abstract stream and
 > datagram sockets are implemented and verified — learning document:
 > [`docs/stages/stage-15-unix-sockets.md`](stages/stage-15-unix-sockets.md).
-> The commit link will be added after Stage 15 is committed.
+> ([commit `b3c5df7`](https://github.com/hustxiaoc/microvisor/commit/b3c5df7))
 
 Virtualize local inter-process byte streams and packet-preserving unnamed
 datagram pairs without proxying them through the host network stack or the
