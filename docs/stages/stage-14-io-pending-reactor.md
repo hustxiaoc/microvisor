@@ -245,4 +245,5 @@ strace -f -e trace=rt_sigsuspend,kill,clock_gettime \
 
 **History:** [initial reactor](https://github.com/hustxiaoc/microvisor/commit/1c1cb70),
 [readiness migration](https://github.com/hustxiaoc/microvisor/commit/e8175d0),
-and [socket wait migration](https://github.com/hustxiaoc/microvisor/commit/44b70ce).
+[socket wait migration](https://github.com/hustxiaoc/microvisor/commit/44b70ce),
+and [stage completion](https://github.com/hustxiaoc/microvisor/commit/8c766c2).
