@@ -133,6 +133,9 @@ pub struct Kernel {
     /// makes the guest syscall fail with a spurious EINTR and corrupts
     /// staged deliveries (the sig_hand and sigsuspend tests caught both).
     pub(crate) awaiting_answer: Mutex<std::collections::BTreeSet<i32>>,
+    /// Stage 25 readiness generation shared by syscall dispatch, signals,
+    /// timers, the netstack pump, and the pending-syscall reactor.
+    pub(crate) reactor_wake: crate::reactor::ReactorWake,
 }
 
 impl Kernel {
@@ -165,7 +168,62 @@ impl Kernel {
             unix_sockets: Mutex::new(crate::sock::UnixSocketNamespace::default()),
             identity: std::sync::RwLock::new(prepared.identity.clone()),
             awaiting_answer: Mutex::new(std::collections::BTreeSet::new()),
+            reactor_wake: crate::reactor::ReactorWake::new(),
         }
+    }
+
+    /// Publish that a syscall or host event may have changed readiness.
+    ///
+    /// Dispatch calls this after every handler returns. This is deliberately
+    /// broader than one waiter list: Stage 25 removes periodic scans first,
+    /// while retaining a simple, auditable single-reactor ownership model.
+    pub(crate) fn wake_reactor(&self) {
+        self.reactor_wake.publish();
+    }
+
+    /// Return the nearest timerfd or `ITIMER_REAL` expiry in the sandbox.
+    ///
+    /// Poll-family continuations can watch timerfds indirectly, so the
+    /// reactor computes this sandbox-wide rather than trying to decode each
+    /// continuation's fd set.
+    pub(crate) fn next_timer_delay(&self) -> Option<std::time::Duration> {
+        let tasks = self.tasks.lock().unwrap().all_tasks();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut nearest = None;
+        for task in tasks {
+            let process_key = std::sync::Arc::as_ptr(&task.proc_) as usize;
+            if !seen.insert(process_key) {
+                continue;
+            }
+            {
+                let signals = task.proc_.signals.lock().unwrap();
+                if let Some(deadline) = signals.real_timer_deadline_ns {
+                    let remaining = (deadline - self.clocks.uptime_ns()).max(0);
+                    let nanos = remaining.min(u64::MAX as i128) as u64;
+                    nearest = Some(nearest.map_or(
+                        std::time::Duration::from_nanos(nanos),
+                        |current: std::time::Duration| {
+                            current.min(std::time::Duration::from_nanos(nanos))
+                        },
+                    ));
+                }
+            }
+            let files = task.proc_.files.lock().unwrap();
+            for entry in files.table_values() {
+                if let crate::fs::FdEntry::TimerFd(timer) = entry {
+                    let mut timer = timer.lock().unwrap();
+                    // A due timer must be advanced before choosing the next
+                    // one-shot sleep. Otherwise an expired timerfd unrelated
+                    // to the current continuation would contribute a zero
+                    // delay forever and recreate a busy polling loop.
+                    timer.fire_due();
+                    if let Some(delay) = timer.next_delay() {
+                        nearest = Some(nearest.map_or(delay, |current| current.min(delay)));
+                    }
+                }
+            }
+        }
+        nearest
     }
 
     /// Close the Gofer connection (sandbox shutdown: the Gofer sees EOF and

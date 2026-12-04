@@ -174,7 +174,8 @@ virtual-pipe reads and writes, supported direct and vectored pollable-fd I/O,
 and `rt_sigsuspend(2)`. Native-invalid pollable vectored layouts return
 immediate `EINVAL`; they do not require continuations.
 
-The reactor uses bounded polling rather than event-driven wake registration.
-That is intentionally simple and preserves the no-async-runtime constraint.
-A future stage may add explicit wake commands from virtual descriptor state
-changes without changing notification ownership.
+This stage originally used bounded polling rather than event-driven wake
+registration. Stage 25 supersedes that scheduling mechanism with readiness
+generations, nearest-deadline sleeps, netstack progress events, and host-fd
+`AsyncFd` waits without changing notification ownership. See
+[`stage-25-event-driven-reactor.md`](stage-25-event-driven-reactor.md).

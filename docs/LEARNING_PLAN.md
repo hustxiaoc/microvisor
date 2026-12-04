@@ -621,11 +621,10 @@ The next compatibility work is ordered by application value and dependency:
    and implement `ppoll`, `pselect6`, and `epoll_pwait` mask swapping.
 3. **Exact epoll semantics.** Strengthen edge, one-shot, descriptor reuse,
    close races, and high-cardinality behavior.
-4. **Event-driven reactor wakeups.** Replace bounded two-millisecond scans
-   with explicit descriptor-state wake commands. (The original "retain one
-   blocking OS reactor thread and no async runtime" premise is superseded by
-   Stage 21: the reactor is now a task on the tokio runtime; descriptor-state
-   wakeups remain future work.)
+4. **Event-driven reactor wakeups.** ✅ Completed in Stage 25: an atomic
+   readiness generation, explicit virtual-state and netstack publication,
+   nearest-deadline sleeps, and host-fd `AsyncFd` waits replace the bounded
+   two-millisecond scan.
 5. **Coherent file-backed shared mappings.** Unify `read`/`write`, `mmap`,
    `msync`, fork, and multiple mappings without `userfaultfd`.
 6. **Process and thread correctness.** Add multithreaded `execve` de-threading,
@@ -1125,6 +1124,51 @@ handler, and observes the pre-wait mask restored.
 - Linux `fs/select.c` (`set_user_sigmask`, `restore_user_sigmask`),
   `kernel/signal.c` (`set_restore_sigmask`, `sigmask_to_save`)
 - gVisor: `pkg/sentry/syscalls/linux/sys_poll.go` (`BlockAndSwap`)
+
+---
+
+## Stage 25 — Event-Driven Reactor Wakeups
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-25-event-driven-reactor.md`](stages/stage-25-event-driven-reactor.md);
+> design record:
+> [`docs/design/stage-25-event-driven-reactor.md`](design/stage-25-event-driven-reactor.md).
+> The commit link will be added when this change is committed.
+
+Replace the pending-syscall reactor's two-millisecond full scan with explicit
+state-transition notifications, deadline sleeps, and host descriptor
+readiness while preserving its single-owner exactly-once response contract.
+
+**Concepts to learn**
+- Native wait queues and gVisor's `pkg/waiter` registration/notification
+  model.
+- Lost-wakeup prevention with a generation sampled around waiter
+  registration.
+- The difference between protocol timers and readiness polling.
+- Cancellation-safe host descriptor registration with owned duplicates.
+
+**Tasks**
+- [x] Add a sandbox-wide readiness generation and Tokio notification.
+- [x] Publish virtual-state changes after syscall dispatch and reactor
+      completion.
+- [x] Wake for actual smoltcp packet/protocol progress without forwarding
+      idle protocol ticks.
+- [x] Arm the nearest sleep/poll/connect/timerfd/interval-timer deadline.
+- [x] Register inherited host descriptors through Tokio `AsyncFd`.
+- [x] Verify an idle pending syscall is not repeatedly swept.
+- [x] Re-run the existing pending-reactor and signal-mask regressions.
+
+**Milestone:** ✅ **PASSED** (2026-12-04) — a pipe read remains pending for
+250 milliseconds without the former two-millisecond scans, then completes
+from an explicit pipe-write wake. Existing pending pipe, socket, poll-family,
+timer, signal, and host-fd waits retain their exactly-once completion and
+cancellation behavior.
+
+**Study material**
+- `man 2 poll`, `man 2 epoll_wait`, `man 7 pipe`, `man 7 signal`
+- Linux `include/linux/wait.h`, `kernel/sched/wait.c`, `fs/select.c`
+- gVisor `pkg/waiter`
+- Tokio `sync::Notify`, `io::unix::AsyncFd`, and `time::sleep`
 
 ---
 

@@ -494,6 +494,16 @@ impl Expiry {
             Expiry::Real(t) => std::time::SystemTime::now().duration_since(*t).ok(),
         }
     }
+
+    /// Remaining duration until this expiry, clamped to zero when due.
+    pub(crate) fn remaining(&self) -> Duration {
+        match self {
+            Expiry::Mono(time) => time.saturating_duration_since(Instant::now()),
+            Expiry::Real(time) => time
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default(),
+        }
+    }
 }
 
 /// A `timerfd_create` timer. Expirations accumulate lazily: read/poll call
@@ -512,6 +522,11 @@ pub struct TimerFdState {
 }
 
 impl TimerFdState {
+    /// Remaining duration until the next expiration, if armed.
+    pub(crate) fn next_delay(&self) -> Option<Duration> {
+        self.next.map(|expiry| expiry.remaining())
+    }
+
     /// Lazily credit elapsed expirations. After firing, a one-shot timer's
     /// `next` becomes `None`; a periodic timer's `next` advances by whole
     /// intervals (the kernel never lets it lag more than one interval; our

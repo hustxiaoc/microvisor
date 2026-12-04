@@ -155,8 +155,9 @@ slots are rolled back and the queued message remains available.
    transfers a typed continuation and seccomp notification to the reactor.
 6. The worker immediately returns to the bounded pool while the guest thread
    remains blocked in seccomp.
-7. The reactor revalidates descriptor identity and retries queue progress
-   every two milliseconds.
+7. The original reactor revalidated descriptor identity and retried queue
+   progress every two milliseconds. Stage 25 now retries after explicit
+   readiness-generation changes.
 8. Data, capacity, peer closure, fd replacement, or signal interruption
    completes the operation and sends exactly one seccomp response.
 
@@ -240,8 +241,10 @@ cargo test --workspace -- --test-threads=1
 - Each direction has a fixed 64 KiB queue instead of Linux's tunable,
   autotuned socket buffers. Datagram capacity counts payload bytes rather
   than Linux's complete socket-memory accounting.
-- Readiness is sampled by the Stage 14 reactor every two milliseconds rather
-  than woken through registered wait queues.
+- Stage 15 readiness was sampled by the Stage 14 reactor every two
+  milliseconds rather than through registered wait queues. Stage 25
+  supersedes the fixed scan with a sandbox-wide readiness generation; it
+  still does not provide per-endpoint waiter queues.
 - Connected `send` and `recv` currently require zero flags; unsupported flag
   forms return `EOPNOTSUPP`.
 

@@ -1686,6 +1686,7 @@ async fn accept_loop(
                                 .insert(notif.pid as i32);
                             match kernel.dispatch(&notif).await {
                                 crate::reactor::DispatchResult::Immediate(response) => {
+                                    kernel.wake_reactor();
                                     answer(notify_raw, notif.id, response);
                                     kernel
                                         .awaiting_answer
@@ -1706,6 +1707,7 @@ async fn accept_loop(
                                             .unwrap()
                                             .remove(&(notif.pid as i32));
                                     }
+                                    kernel.wake_reactor();
                                     // On successful registration the reactor
                                     // owns the answer and removes the mark
                                     // when it responds.
@@ -1794,8 +1796,12 @@ async fn netstack_pump(
 /// across a wait (see `netstack_pump`).
 fn poll_netstack(kernel: &Kernel) {
     let mut guard = kernel.net.lock().unwrap();
-    if let Some(ns) = guard.as_mut() {
-        ns.poll_once();
+    let progressed = guard
+        .as_mut()
+        .is_some_and(|ns| ns.poll_once_with_progress());
+    drop(guard);
+    if progressed {
+        kernel.wake_reactor();
     }
 }
 

@@ -424,6 +424,11 @@ impl PendingConnect {
         self.task.real_tid
     }
 
+    /// Deadline used by the reactor's nearest-deadline timer.
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
     /// Check handshake completion, virtual signals, and the Stage 3 timeout.
     ///
     /// A completed handshake or peer error wins over a simultaneously
@@ -509,6 +514,16 @@ impl PendingSelect {
     /// Return the real task ID used to cancel this continuation after reap.
     pub fn tid(&self) -> i32 {
         self.task.real_tid
+    }
+
+    /// Deadline used by the reactor's nearest-deadline timer.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Host descriptors and event masks watched by this select continuation.
+    pub(crate) fn host_waits(&self) -> Vec<(i32, u32)> {
+        crate::pollables::host_waits_for_pollfds(&self.task, &self.fds)
     }
 
     /// Restore a swapped-in temporary wait mask before a non-signal

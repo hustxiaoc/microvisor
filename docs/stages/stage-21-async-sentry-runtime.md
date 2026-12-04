@@ -165,8 +165,10 @@ cast of tests); `--test-threads=8` runs clean repeatedly.
 
 ## Known limitations and divergences
 
-- The reactor still scans pending entries every 2 ms; event-driven wakeups
-  for virtual objects remain roadmap item 4 (now on a tokio task).
+- Stage 21 retained the reactor's 2 ms scan. Stage 25 subsequently replaced
+  it with event-driven generation wakes, nearest-deadline sleeps, and
+  `AsyncFd` waits; see
+  [`stage-25-event-driven-reactor.md`](stage-25-event-driven-reactor.md).
 - File-I/O concurrency is still bounded by the sequential Gofer and its one
   client mutex; a concurrent Gofer with tag multiplexing is the deliberate
   next lever, uncoupled from this stage.

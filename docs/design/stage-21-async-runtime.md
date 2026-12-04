@@ -135,8 +135,10 @@ the CLI stays synchronous.
 - The "no async runtime" constraint and the stage-12/14 roadmap wording are
   superseded; `AGENTS.md` now states the tokio rules (no `#[tokio::main]`,
   no std guards across `.await`, Gofer stays synchronous).
-- The reactor's 2 ms scan remains; event-driven wakeups for virtual objects
-  (post-roadmap item 4) are future work, now on a tokio task.
+- Stage 21 retained the reactor's 2 ms scan. Stage 25 subsequently replaced
+  it with event-driven generation wakes, nearest-deadline sleeps, and
+  `AsyncFd` waits; see
+  [`stage-25-event-driven-reactor.md`](stage-25-event-driven-reactor.md).
 - Throughput on file-heavy loads is still bounded by the sequential Gofer —
   the known next lever is a concurrent Gofer with tag multiplexing, which
   this stage deliberately did not couple to the runtime change.

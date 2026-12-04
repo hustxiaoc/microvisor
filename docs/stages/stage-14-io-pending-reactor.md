@@ -153,8 +153,10 @@ descriptors rather than the number of set memberships.
    snapshot.
 3. If no fd is ready and the timeout is nonzero, the worker registers a typed
    continuation with the reactor and returns to the worker pool.
-4. The reactor checks notification validity and recomputes readiness every
-   two milliseconds.
+4. The original Stage 14 reactor checked notification validity and
+   recomputed readiness every two milliseconds. Stage 25 now performs this
+   step only after an explicit state transition, host-fd readiness, or the
+   nearest known deadline.
 5. Pipe state changes make a watched read end ready; a completed inbound
    handshake makes a listener acceptable; or an outbound handshake becomes
    established or fails; socket data/EOF makes a receive complete; or peer
@@ -230,8 +232,9 @@ strace -f -e trace=rt_sigsuspend,kill,clock_gettime \
 
 ## Known Limitations and Divergences
 
-- Readiness is sampled every two milliseconds instead of being woken directly
-  by descriptor wait queues.
+- Stage 14 sampled readiness every two milliseconds instead of being woken
+  directly by descriptor wait queues. Stage 25 supersedes this limitation
+  with event-driven reactor wakeups.
 - Signal masks remain process-wide in Avisor's teaching model, while
   native Linux maintains one mask per thread.
 - Pipe `writev` payloads above the supervisor's 16 MiB guest-memory copy cap

@@ -105,9 +105,9 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `poll`, `ppoll` | 7, 271 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; virtual pipes and inherited host fds verified; `ppoll`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
-| `epoll_wait`, `epoll_pwait` | 232, 281 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; level, approximate edge, and one-shot bookkeeping retained; `epoll_pwait`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
-| `select`, `pselect6` | 23, 270 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; destructive read/write/except fd-set outputs preserved; except-set/OOB data unsupported; `pselect6`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
+| `poll`, `ppoll` | 7, 271 | 🟡 | Immediate readiness snapshot or event-driven pending-reactor continuation; virtual pipes and inherited host fds verified; `ppoll`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
+| `epoll_wait`, `epoll_pwait` | 232, 281 | 🟡 | Immediate readiness snapshot or event-driven pending-reactor continuation; level, approximate edge, and one-shot bookkeeping retained; `epoll_pwait`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
+| `select`, `pselect6` | 23, 270 | 🟡 | Immediate readiness snapshot or event-driven pending-reactor continuation; destructive read/write/except fd-set outputs preserved; except-set/OOB data unsupported; `pselect6`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
 | `accept`, `accept4` | 43, 288 | ✅ | Blocking waits use a pending-reactor continuation; nonblocking listeners return immediate `EAGAIN`; accepted-fd flags and optional peer-address output are preserved. |
 | `connect` | 42 | ✅ | Blocking TCP handshakes use a pending-reactor continuation with signal interruption and a 20-second cap; nonblocking sockets return immediate `EINPROGRESS`. UDP connect remains local bookkeeping. |
 | socket `read`, `recvfrom`, `recvmsg` | 0, 45, 47 | 🟡 | Blocking TCP/UDP receives use a pending-reactor continuation; TCP EOF, UDP source addresses, copied `recvmsg` iovecs, `O_NONBLOCK`, and `MSG_DONTWAIT` are preserved; ancillary data remains unsupported. |

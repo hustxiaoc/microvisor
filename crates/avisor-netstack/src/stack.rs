@@ -179,9 +179,18 @@ impl NetStack {
         }
     }
 
-    /// One non-blocking pass of the state machines.
+    /// Run one non-blocking pass of the network state machines.
     pub fn poll_once(&mut self) {
-        self.iface.poll(now(), &mut self.device, &mut self.sockets);
+        self.poll_once_with_progress();
+    }
+
+    /// Run one non-blocking pass and report whether protocol state advanced.
+    ///
+    /// The async netstack pump uses this edge to wake the Stage 25
+    /// pending-syscall reactor without turning smoltcp's protocol timer into
+    /// a periodic readiness scan.
+    pub fn poll_once_with_progress(&mut self) -> bool {
+        self.iface.poll(now(), &mut self.device, &mut self.sockets)
     }
 
     /// Allocate an ephemeral local port. Toy policy: a wrapping counter with

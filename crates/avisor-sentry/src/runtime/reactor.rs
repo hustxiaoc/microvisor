@@ -15,6 +15,17 @@
 //! checks deadlines, fd readiness, and virtual signals, then sends the final
 //! seccomp response.
 //!
+//! ## Stage 25: generation-based event wakeups
+//!
+//! The Stage 14 reactor swept every pending operation at two-millisecond
+//! intervals. Stage 25 replaces that timer with [`ReactorWake`], a
+//! generation counter plus a Tokio notification. Every readiness-relevant
+//! Sentry state transition publishes one generation, while the netstack pump
+//! publishes after packet/timer progress. Deadline-bearing continuations arm
+//! one sleep for the nearest known deadline. The generation is sampled
+//! before a sweep and checked after the notification future is enabled, so a
+//! state change racing with registration cannot be lost.
+//!
 //! ## Stage 21: the reactor is a tokio task, not a thread
 //!
 //! Until Stage 20 the reactor owned a dedicated OS thread parked in
@@ -26,8 +37,8 @@
 //! - Responses must be sent exactly once, in a well-defined order relative
 //!   to cancellation (`cancel_task` from the reaper) and shutdown.
 //! - The per-entry `poll()` logic stays synchronous and cheap (verified
-//!   9P-free), so one task sweeping a `Vec` every `SIGNAL_POLL_INTERVAL`
-//!   keeps the Stage 5 signal-interruption latency without a timer wheel.
+//!   9P-free), so one task can sweep the `Vec` after an explicit wake while
+//!   retaining deterministic completion ordering.
 //!   The only `.await` inside a poll is signal delivery's staging-gate
 //!   acquire, which the pre-tokio reactor also waited on (it spun there).
 //! - The command channel is a `tokio::sync::mpsc::UnboundedSender`, whose
@@ -38,8 +49,10 @@
 //! socket operations, and scalar/vectored virtual-pipe I/O continuations.
 
 use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::fd::RawFd;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
@@ -56,13 +69,46 @@ use crate::sock::{PendingAccept, PendingConnect, PendingRecv, PendingSelect, Pen
 use crate::time::PendingSleep;
 use crate::trace;
 
-/// Maximum delay before the reactor checks whether a virtual signal
-/// interrupted a pending syscall.
+/// Sandbox-wide readiness-change notification.
 ///
-/// Linux wakes an interruptible wait directly from signal delivery. Our
-/// virtual signal set has no kernel wait queue, so a short bounded poll keeps
-/// the existing Stage 5 interruption latency without occupying a worker.
-pub const SIGNAL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+/// This mirrors the broad role of gVisor's `waiter.Queue`: publishers do not
+/// complete syscalls themselves; they only tell the ordered reactor owner to
+/// recompute readiness. The monotonically increasing generation closes the
+/// race where a change occurs between a readiness snapshot and parking the
+/// reactor on [`tokio::sync::Notify`].
+pub struct ReactorWake {
+    generation: AtomicU64,
+    notify: tokio::sync::Notify,
+}
+
+impl ReactorWake {
+    /// Construct a wake source with generation zero.
+    pub fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Publish one readiness-relevant state transition.
+    ///
+    /// The counter uses release ordering so state mutations sequenced before
+    /// this call are visible to the reactor's acquire load.
+    pub fn publish(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
+impl Default for ReactorWake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// A syscall whose guest task remains blocked after its worker returns.
 ///
@@ -157,6 +203,44 @@ impl PendingSyscall {
             Self::UnixDatagramRead(read) => read.poll(kernel).await,
             Self::UnixDatagramWrite(write) => write.poll(kernel).await,
             Self::SignalSuspend(suspend) => suspend.poll(kernel).await,
+        }
+    }
+
+    /// Earliest intrinsic deadline that can complete this continuation.
+    ///
+    /// Descriptor timers (`timerfd`) and process interval timers are
+    /// discovered sandbox-wide by [`Kernel::next_timer_delay`], because poll
+    /// and epoll may observe them indirectly through an fd set.
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Sleep(sleep) => sleep.deadline_instant(),
+            Self::Poll(poll) => poll.deadline(),
+            Self::EpollWait(epoll) => epoll.deadline(),
+            Self::Select(select) => select.deadline(),
+            Self::Connect(connect) => Some(connect.deadline()),
+            Self::Recv(_)
+            | Self::Send(_)
+            | Self::Accept(_)
+            | Self::PipeRead(_)
+            | Self::PipeWrite(_)
+            | Self::PollableRead(_)
+            | Self::EventFdWrite(_)
+            | Self::UnixStreamRead(_)
+            | Self::UnixStreamWrite(_)
+            | Self::UnixDatagramRead(_)
+            | Self::UnixDatagramWrite(_)
+            | Self::SignalSuspend(_) => None,
+        }
+    }
+
+    /// Host-backed descriptors whose readiness can change independently of
+    /// guest syscalls (stdio and controlling terminals).
+    fn host_waits(&self) -> Vec<(RawFd, u32)> {
+        match self {
+            Self::Poll(poll) => poll.host_waits(),
+            Self::EpollWait(epoll) => epoll.host_waits(),
+            Self::Select(select) => select.host_waits(),
+            _ => Vec::new(),
         }
     }
 }
@@ -350,32 +434,15 @@ async fn reactor_loop(
 ) {
     trace!("pending-syscall reactor started");
     let mut pending: Vec<Entry> = Vec::new();
-    // The interval drives the same bounded-latency sweep the pre-tokio
-    // reactor's `recv_timeout` did: commands are handled as they arrive and
-    // the pending set is re-checked every SIGNAL_POLL_INTERVAL regardless.
-    let mut tick = tokio::time::interval(SIGNAL_POLL_INTERVAL);
     loop {
-        match select2(receiver.recv(), tick.tick()).await {
-            Either2::First(command) => match command {
-                Some(Command::Register {
-                    notification_id,
-                    syscall,
-                }) => pending.push(Entry {
-                    notification_id,
-                    syscall,
-                }),
-                Some(Command::CancelTask(tid)) => {
-                    pending.retain(|entry| entry.syscall.tid() != tid);
-                    kernel.awaiting_answer.lock().unwrap().remove(&tid);
-                }
-                Some(Command::Shutdown) | None => break,
-            },
-            Either2::Second(_) => {}
-        }
-
-        // Process interval timers share the same bounded-latency wakeup loop
-        // as deferred syscalls. Expiry queues SIGALRM before blocked
-        // operations inspect their virtual pending-signal set.
+        // Sample before the sweep. If a publisher races with any snapshot,
+        // the post-sweep generation check forces another pass instead of
+        // sleeping through the transition.
+        let observed_generation = kernel.reactor_wake.generation();
+        trace!(
+            "reactor sweep: generation {observed_generation}, {} pending operations",
+            pending.len()
+        );
         crate::time::expire_real_timers(&kernel);
 
         let mut index = 0;
@@ -395,15 +462,131 @@ async fn reactor_loop(
             };
             let entry = pending.swap_remove(index);
             kernel.awaiting_answer.lock().unwrap().remove(&entry.syscall.tid());
+            // Completion may consume data or create capacity for another
+            // pending operation that appeared earlier in this sweep.
+            kernel.reactor_wake.publish();
             if let Err(error) = seccomp::respond(notify_raw, entry.notification_id, response)
                 && error.raw_os_error() != Some(libc::ENOENT)
             {
                 trace!("reactor response failed: {error}");
             }
         }
+
+        let intrinsic_deadline = pending
+            .iter()
+            .filter_map(|entry| entry.syscall.deadline())
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .min();
+        let nearest = if pending.is_empty() {
+            intrinsic_deadline
+        } else {
+            intrinsic_deadline
+                .into_iter()
+                .chain(kernel.next_timer_delay())
+                .min()
+        };
+
+        let wake = kernel.reactor_wake.notify.notified();
+        tokio::pin!(wake);
+        wake.as_mut().enable();
+        if !pending.is_empty() && kernel.reactor_wake.generation() != observed_generation {
+            continue;
+        }
+
+        let deadline = async {
+            match nearest {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let host_waits = pending
+            .iter()
+            .flat_map(|entry| entry.syscall.host_waits())
+            .collect::<Vec<_>>();
+        let external = async {
+            if pending.is_empty() {
+                std::future::pending::<()>().await;
+            }
+            match select2(wake.as_mut(), wait_host_ready(host_waits)).await {
+                Either2::First(_) | Either2::Second(_) => {}
+            }
+        };
+        match select3(receiver.recv(), external, deadline).await {
+            Either3::First(command) => match command {
+                Some(Command::Register {
+                    notification_id,
+                    syscall,
+                }) => pending.push(Entry {
+                    notification_id,
+                    syscall,
+                }),
+                Some(Command::CancelTask(tid)) => {
+                    pending.retain(|entry| entry.syscall.tid() != tid);
+                    kernel.awaiting_answer.lock().unwrap().remove(&tid);
+                }
+                Some(Command::Shutdown) | None => break,
+            },
+            Either3::Second(_) | Either3::Third(_) => {}
+        }
     }
     trace!(
         "pending-syscall reactor stopped; discarded {} pending operations",
         pending.len()
     );
+}
+
+/// Wait for any supervisor-owned host descriptor referenced by a pending
+/// poll-family syscall.
+///
+/// Each registration owns a duplicated fd, so cancellation simply drops the
+/// `AsyncFd` and closes that duplicate. The original terminal/stdio open
+/// description remains owned by the supervisor.
+async fn wait_host_ready(waits: Vec<(RawFd, u32)>) {
+    if waits.is_empty() {
+        std::future::pending::<()>().await;
+        return;
+    }
+    let mut futures: Vec<
+        std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    > = Vec::new();
+    for (raw, events) in waits {
+        // SAFETY: dup returns a new owned descriptor or -1 without changing
+        // ownership of the supervisor's original descriptor.
+        let duplicated = unsafe { libc::dup(raw) };
+        if duplicated < 0 {
+            continue;
+        }
+        // SAFETY: `duplicated` is a fresh descriptor owned by this function.
+        let owned = unsafe { OwnedFd::from_raw_fd(duplicated) };
+        let mut interest = tokio::io::Interest::ERROR;
+        if events & libc::POLLIN as u32 != 0 {
+            interest = interest.add(tokio::io::Interest::READABLE);
+        }
+        if events & libc::POLLOUT as u32 != 0 {
+            interest = interest.add(tokio::io::Interest::WRITABLE);
+        }
+        // SAFETY: `owned` exclusively owns one dup for the entire AsyncFd
+        // lifetime and always reports the same live descriptor.
+        let Ok(async_fd) = (unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(owned, interest)
+        }) else {
+            continue;
+        };
+        futures.push(Box::pin(async move {
+            let _ = async_fd.ready(interest).await;
+        }));
+    }
+    if futures.is_empty() {
+        std::future::pending::<()>().await;
+        return;
+    }
+    std::future::poll_fn(move |cx| {
+        for future in &mut futures {
+            if future.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }

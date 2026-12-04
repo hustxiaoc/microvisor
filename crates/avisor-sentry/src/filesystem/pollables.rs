@@ -551,6 +551,16 @@ impl PendingPoll {
         self.task.real_tid
     }
 
+    /// Deadline used by the reactor's nearest-deadline timer.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Host descriptors and event masks watched by this poll continuation.
+    pub(crate) fn host_waits(&self) -> Vec<(i32, u32)> {
+        host_waits_for_pollfds(&self.task, &self.fds)
+    }
+
     /// Restore a swapped-in temporary wait mask before a non-signal
     /// completion (readiness, timeout, error); a no-op for plain `poll`.
     fn restore_mask(&self) {
@@ -630,6 +640,35 @@ impl PendingEpollWait {
         self.task.real_tid
     }
 
+    /// Deadline used by the reactor's nearest-deadline timer.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Current host-backed interests in the retained epoll instance.
+    pub(crate) fn host_waits(&self) -> Vec<(i32, u32)> {
+        let files = self.task.proc_.files.lock().unwrap();
+        let Some(FdEntry::EpollFd(state)) = files.get(self.epfd) else {
+            return Vec::new();
+        };
+        let epoll = state.lock().unwrap();
+        epoll
+            .interests
+            .iter()
+            .filter_map(|(fd, interest)| {
+                if !interest.armed {
+                    return None;
+                }
+                match files.get(*fd) {
+                    Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) => {
+                        Some((*host_fd, interest.events & !(EPOLLET | EPOLLONESHOT)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
     /// Restore a swapped-in temporary wait mask before a non-signal
     /// completion (readiness, timeout, error); a no-op for plain
     /// `epoll_wait`.
@@ -689,6 +728,22 @@ const POLLOUT: u32 = 0x004;
 const POLLERR: u32 = 0x008;
 const POLLHUP: u32 = 0x010;
 const POLLNVAL: u32 = 0x020;
+
+/// Translate copied pollfds to their supervisor-owned host descriptors.
+pub(crate) fn host_waits_for_pollfds(
+    task: &Task,
+    fds: &[avisor_abi::socket::PollFd],
+) -> Vec<(i32, u32)> {
+    let files = task.proc_.files.lock().unwrap();
+    fds.iter()
+        .filter_map(|pollfd| match files.get(pollfd.fd) {
+            Some(FdEntry::Stdio { host_fd } | FdEntry::Tty { host_fd }) => {
+                Some((*host_fd, pollfd.events as u16 as u32))
+            }
+            _ => None,
+        })
+        .collect()
+}
 
 // ---------------------------------------------------------------------------
 // The unified readiness helper

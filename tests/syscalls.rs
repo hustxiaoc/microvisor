@@ -2318,6 +2318,44 @@ fn stage24_wait_sigmask_reactor_prevents_worker_starvation() {
     assert_eq!(run_in_sandbox(&binary), native);
 }
 
+/// Stage 25: an idle pending pipe read is revisited only for registration,
+/// explicit state-change wakes, and deadlines. An expired unread timerfd must
+/// not contribute a zero deadline forever. The old two-millisecond scan or a
+/// zero-deadline loop would emit many sweep markers during the fixture's
+/// quarter-second idle period.
+#[test]
+fn stage25_reactor_wakes_on_events_without_periodic_scanning() {
+    let Some(binary) = build_fixture("event_driven_reactor") else {
+        return;
+    };
+    let trace = fixture_dir().join(format!("event-reactor-{}.trace", std::process::id()));
+    let trace_arg = trace.to_str().unwrap();
+    let (out, err, code) = run_mv_flags(&binary, None, &["--trace-log", trace_arg], &[]);
+    assert_eq!(code, 0, "event-driven reactor fixture failed: {err}");
+    assert_eq!(out, "event reactor ok\n");
+
+    let log = std::fs::read_to_string(trace).unwrap();
+    let mut generations = std::collections::BTreeMap::<u64, usize>::new();
+    for line in log.lines().filter(|line| line.contains("reactor sweep:")) {
+        let generation = line
+            .split("generation ")
+            .nth(1)
+            .and_then(|tail| tail.split(',').next())
+            .and_then(|value| value.parse::<u64>().ok())
+            .expect("reactor sweep generation");
+        *generations.entry(generation).or_default() += 1;
+    }
+    assert!(
+        !generations.is_empty(),
+        "trace contained no reactor sweep markers"
+    );
+    let repeated = generations.values().copied().max().unwrap_or(0);
+    assert!(
+        repeated <= 5,
+        "one unchanged generation was swept {repeated} times; periodic scanning remains"
+    );
+}
+
 /// Stage 15: unnamed AF_UNIX stream pairs preserve native full-duplex,
 /// readiness, flags, dup/fork lifetime, EOF/EPIPE, and reactor behavior.
 #[test]

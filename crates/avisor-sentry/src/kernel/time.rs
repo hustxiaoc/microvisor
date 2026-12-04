@@ -486,9 +486,9 @@ pub fn sys_setitimer(k: &Kernel, t: &Task, which: u64, new: u64, old: u64) -> Re
 
 /// Expire all due `ITIMER_REAL` timers and enqueue process-directed SIGALRM.
 ///
-/// The pending-syscall reactor calls this once per tick. One process can have
-/// many tracked threads, so thread-group IDs prevent a shared timer from
-/// being advanced more than once.
+/// The pending-syscall reactor calls this after an event or nearest-deadline
+/// wake. One process can have many tracked threads, so thread-group IDs
+/// prevent a shared timer from being advanced more than once.
 pub fn expire_real_timers(k: &Kernel) {
     let tasks = {
         let table = k.tasks.lock().unwrap();
@@ -605,6 +605,14 @@ impl PendingSleep {
     /// Return the real task ID used by reactor cancellation on reap.
     pub fn tid(&self) -> i32 {
         self.task.real_tid
+    }
+
+    /// Convert the sandbox-uptime deadline to the host monotonic instant
+    /// used by Tokio's one-shot reactor timer.
+    pub(crate) fn deadline_instant(&self) -> Option<std::time::Instant> {
+        let remaining = (self.deadline - self.clocks.uptime_ns()).max(0);
+        let nanos = remaining.min(u64::MAX as i128) as u64;
+        std::time::Instant::now().checked_add(std::time::Duration::from_nanos(nanos))
     }
 
     /// Check the deadline and virtual-signal interruption condition.

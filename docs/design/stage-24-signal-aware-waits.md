@@ -109,12 +109,12 @@ exactly the kernel's swap protocol and nothing else:
     corrects sigsuspend's Stage 14 restore timing (its handler now runs
     under the temporary mask too; the Stage 14 test never observed the
     in-handler mask, so the divergence was invisible until now).
-- **Reactor integration is mask-driven, not event-driven.** The reactor's
-  bounded sweep re-evaluates `deliverable_pending` under the currently
-  installed (temporary) mask, so installing the swap at dispatch is the
-  entire integration: a signal unblocked only by the temporary mask wakes
-  the parked wait; a signal blocked by it does not. No reactor structure
-  changes.
+- **Reactor integration is mask-driven.** At Stage 24 the reactor's bounded
+  sweep re-evaluated `deliverable_pending` under the currently installed
+  temporary mask. Stage 25 preserves that readiness check but now invokes it
+  after explicit signal/state publication rather than a fixed-rate scan. A
+  signal unblocked only by the temporary mask wakes the parked wait; a signal
+  blocked by it does not.
 
 ### The deferred-restore state becomes per-thread
 
@@ -140,8 +140,8 @@ millisecond-based `epoll_pwait` computes; both then share one core with
   follows Avisor's existing handler structure (fd sets, then timeout, then
   sigmask) rather than the kernel's exact sequence. Single-error cases —
   the only ones tests can observe deterministically — match.
-- Signals still arrive only at syscall boundaries and through the reactor's
-  bounded sweep; a task spinning in userspace is not interrupted (Stage 4
+- Signals still arrive only at syscall boundaries and through reactor wake
+  publication; a task spinning in userspace is not interrupted (Stage 4
   divergence, unchanged).
 - No `SA_RESTART`: an interrupted wait returns `EINTR` even for handlers
   registered with `SA_RESTART` (Stage 4 divergence, unchanged).

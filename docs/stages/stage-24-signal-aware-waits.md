@@ -87,9 +87,9 @@ its original mask and unblocked in `mask`:
    thread stays blocked on its seccomp notification; no worker waits.
 3. **Signal.** Another process calls `kill(pid, SIGUSR1)`. The target's
    *current* mask is the temporary one, so the signal is not blocked: it
-   becomes pending. The parked task is in `awaiting_answer`, so no kick is
-   needed — the reactor's bounded sweep re-evaluates
-   `deliverable_pending(tid)` under the temporary mask and sees it.
+   becomes pending. Stage 25's readiness publication wakes the reactor,
+   which re-evaluates `deliverable_pending(tid)` under the temporary mask
+   and sees it. (Stage 24 originally used the reactor's bounded sweep.)
 4. **Deferred restore.** The poll arm calls `WaitMaskSwap::interrupt`: the
    pre-wait mask goes into `suspend_restore[tid]`, and `deliver_on_answer`
    stages the handler, moving the entry onto `sigreturn_restore[tid]`. If a
