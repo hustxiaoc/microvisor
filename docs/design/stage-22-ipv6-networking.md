@@ -66,8 +66,11 @@ family is currently accepted.
 
 - One interface can hold one IPv4 and one IPv6 address; multiple interfaces
   and multiple addresses within one family are not implemented.
-- IPv4 ICMP ping sockets remain supported; ICMPv6 ping sockets and raw sockets
-  are not implemented.
+- IPv4 ICMP ping sockets and the `AF_INET/SOCK_RAW/IPPROTO_ICMP` Echo subset
+  used by BusyBox ping are supported. Other raw protocols and ICMPv6 ping
+  sockets are not implemented. Raw receives synthesize an option-free IPv4
+  header because smoltcp's ICMP endpoint retains the ICMP payload and source,
+  but not the incoming IPv4 TTL or identification.
 - IPv4-mapped IPv6 address behavior and `IPV6_V6ONLY` are not implemented.
 - Scope identifiers are preserved in the ABI but link-local routing does not
   yet select an interface from `sin6_scope_id`.

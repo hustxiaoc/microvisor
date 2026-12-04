@@ -205,13 +205,13 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `socket` | 41 | ✅ | `AF_INET` and `AF_INET6` `SOCK_STREAM`/TCP and `SOCK_DGRAM`/UDP can coexist when repeated same-interface `--net` options configure both families; IPv4 Linux ping sockets are supported; raw and ICMPv6 sockets remain unsupported. |
+| `socket` | 41 | ✅ | `AF_INET` and `AF_INET6` `SOCK_STREAM`/TCP and `SOCK_DGRAM`/UDP can coexist when repeated same-interface `--net` options configure both families. IPv4 Linux ping sockets and `AF_INET/SOCK_RAW/IPPROTO_ICMP` Echo sockets are supported; other raw protocols and ICMPv6 sockets remain unsupported. |
 | `bind` | 49 | ✅ | IPv4/IPv6 TCP records the port (bound at listen); UDP binds immediately (port 0 → ephemeral) to the configured family address. |
 | `listen` | 50 | 🟡 | Backlog ignored: smoltcp queues one pending connection per listener. |
 | `connect` | 42 | ✅ | IPv4/IPv6 blocking TCP handshakes use the Stage 14 reactor with a 20-second cap; nonblocking sockets return `EINPROGRESS` and complete via `poll` + `SO_ERROR`; UDP connect records the same-family peer and performs Linux-compatible implicit ephemeral binding. |
 | `accept`, `accept4` | 43, 288 | ✅ | The established smoltcp socket moves to the new fd and a fresh listener atomically replaces it; blocking waits use the Stage 14 reactor, while nonblocking requests return `EAGAIN`. |
 | `sendto`, `send`, `write`-on-socket | 44 | ✅ | Blocking buffer-full waits use the Stage 14 reactor with copied payloads; TCP partial sends; UDP atomic datagrams and ephemeral auto-bind; ICMP Echo datagrams use smoltcp's ICMP socket; `EISCONN` on TCP+dest; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
-| `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | Blocking waits use the Stage 14 reactor; TCP EOF → 0; UDP reports IPv4 `sockaddr_in` or IPv6 `sockaddr_in6` sources and ICMP reports IPv4 sources; `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
+| `recvfrom`, `recv`, `read`-on-socket | 45 | ✅ | Blocking waits use the Stage 14 reactor; TCP EOF → 0; UDP reports IPv4 `sockaddr_in` or IPv6 `sockaddr_in6` sources and ICMP reports IPv4 sources. Raw ICMP Echo receives include a synthesized 20-byte IPv4 header (TTL 64, identification zero); `O_NONBLOCK`/`MSG_DONTWAIT` → `EAGAIN`. |
 | `sendmsg` | 46 | 🟡 | Blocking buffer-full waits use the Stage 14 reactor; copied iovecs + address; ancillary data refused (`EOPNOTSUPP`); payload copies above 16 MiB return `EINVAL`. |
 | `sendmmsg` | 307 | 🟡 | Ordered `sendmsg` batches update each `msg_len` and return Linux-style completed prefixes. A blocking batch that would park returns its completed prefix, or `EAGAIN` before the first send. |
 | `recvmsg` | 47 | 🟡 | Blocking waits use the Stage 14 reactor with copied iovecs; UDP source in `msg_name`, `msg_flags`=0; no ancillary data. |

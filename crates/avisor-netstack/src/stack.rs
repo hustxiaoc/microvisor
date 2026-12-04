@@ -608,10 +608,12 @@ impl NetStack {
     // ICMP
     // -----------------------------------------------------------------------
 
-    /// Create an IPv4 ICMP socket for Linux ping-socket semantics.
+    /// Create an IPv4 ICMP endpoint for Linux ping or raw-Echo semantics.
     ///
     /// The socket remains unbound until the first Echo Request reveals the
-    /// identifier that must demultiplex its Echo Replies.
+    /// identifier that must demultiplex its Echo Replies. The Sentry adapts
+    /// this shared transport to either `SOCK_DGRAM` ping-socket payloads or
+    /// `SOCK_RAW` packets with a synthesized IPv4 receive header.
     pub fn icmp_open(&mut self) -> SocketHandle {
         let socket = icmp::Socket::new(
             icmp::PacketBuffer::new(

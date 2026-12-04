@@ -1325,6 +1325,26 @@ fn udp_echo_through_netstack() {
     assert!(out.contains("10.200.1.1:19099"), "wrong source: {out}");
 }
 
+/// IPv4 raw ICMP sockets expose Linux's header-bearing receive ABI, which is
+/// the socket mode used by BusyBox ping when it has raw-socket privileges.
+#[test]
+fn raw_icmp_ping_through_netstack() {
+    let Some(ping) = build_fixture("raw_icmp_ping") else {
+        return;
+    };
+    let Some(veth) = VethPair::setup("r", "10.200.2") else {
+        return;
+    };
+
+    let (out, err, code) = run_mv_net(&ping, &veth.net_spec(), &["10.200.2.1"]);
+    eprintln!("--- sandbox stderr ---\n{err}");
+    assert_eq!(code, 0, "raw ICMP fixture failed; stderr:\n{err}");
+    assert!(
+        out.contains("raw ping reply from 10.200.2.1"),
+        "unexpected reply: {out}"
+    );
+}
+
 /// IPv6 TCP and UDP use the same smoltcp transport paths as IPv4 while
 /// preserving 28-byte `sockaddr_in6` values at every syscall boundary.
 #[test]

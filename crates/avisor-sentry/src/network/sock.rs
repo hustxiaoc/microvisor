@@ -51,6 +51,8 @@ const MSG_DONTWAIT: i32 = 0x40;
 const SOCK_NONBLOCK_C: i32 = 0o4000;
 /// `SOCK_CLOEXEC`, likewise.
 const SOCK_CLOEXEC_C: i32 = 0o2000000;
+/// Raw network-protocol socket (`asm-generic/socket_type.h`).
+const SOCK_RAW: i32 = 3;
 /// The only flags accepted by Linux `accept4(2)`.
 const ACCEPT4_ALLOWED_FLAGS: i32 = SOCK_NONBLOCK_C | SOCK_CLOEXEC_C;
 /// Default cap for one blocking connect (Linux would retry for ~2 minutes;
@@ -79,6 +81,8 @@ const IPPROTO_ICMP: u64 = 1;
 const IPPROTO_TCP: u64 = 6;
 /// UDP protocol number (`linux/in.h`).
 const IPPROTO_UDP: u64 = 17;
+/// Length of an IPv4 header without options (`man 7 raw`).
+const IPV4_HEADER_LEN: usize = 20;
 
 /// One address entry in Avisor's Sentry-resident Unix socket namespace.
 #[derive(Debug)]
@@ -763,10 +767,14 @@ impl Kernel {
         if ty & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC_C) != 0 {
             return Response::ReturnErrno(errno::EINVAL);
         }
-        if ty & SOCK_TYPE_MASK != SOCK_STREAM && ty & SOCK_TYPE_MASK != SOCK_DGRAM {
+        let socket_type = ty & SOCK_TYPE_MASK;
+        if socket_type != SOCK_STREAM && socket_type != SOCK_DGRAM && socket_type != SOCK_RAW {
             return Response::ReturnErrno(errno::ESOCKTNOSUPPORT);
         }
         if domain as u32 as u16 == AF_UNIX {
+            if socket_type == SOCK_RAW {
+                return Response::ReturnErrno(errno::ESOCKTNOSUPPORT);
+            }
             if protocol != 0 {
                 return Response::ReturnErrno(libc::EPROTONOSUPPORT);
             }
@@ -777,7 +785,7 @@ impl Kernel {
                     0
                 };
             let fd = t.proc_.files.lock().unwrap().install_slot(FdSlot {
-                entry: if ty & SOCK_TYPE_MASK == SOCK_STREAM {
+                entry: if socket_type == SOCK_STREAM {
                     FdEntry::UnixSocket(UnixSocketState::fresh())
                 } else {
                     FdEntry::UnixDatagram(UnixDatagramEndpoint::fresh())
@@ -785,7 +793,7 @@ impl Kernel {
                 cloexec: ty & SOCK_CLOEXEC_C != 0,
                 status,
             });
-            trace!("socket(AF_UNIX, type={}) -> fd {fd}", ty & SOCK_TYPE_MASK);
+            trace!("socket(AF_UNIX, type={socket_type}) -> fd {fd}");
             return Response::ReturnValue(i64::from(fd));
         }
         let family = domain as u32 as u16;
@@ -801,14 +809,18 @@ impl Kernel {
             Ok(true) => {}
             Ok(false) | Err(_) => return Response::ReturnErrno(errno::EAFNOSUPPORT),
         }
-        let kind = match (ty & SOCK_TYPE_MASK, protocol) {
+        let kind = match (socket_type, protocol) {
             (SOCK_STREAM, 0 | IPPROTO_TCP) => SockKind::Tcp,
             (SOCK_DGRAM, IPPROTO_ICMP) if family == AF_INET => SockKind::Icmp,
             (SOCK_DGRAM, IPPROTO_ICMP) => {
                 return Response::ReturnErrno(libc::EPROTONOSUPPORT);
             }
+            (SOCK_RAW, IPPROTO_ICMP) if family == AF_INET => SockKind::RawIcmp,
+            (SOCK_RAW, IPPROTO_ICMP) => {
+                return Response::ReturnErrno(libc::EPROTONOSUPPORT);
+            }
             (SOCK_DGRAM, 0 | IPPROTO_UDP) => SockKind::Udp,
-            (SOCK_STREAM | SOCK_DGRAM, _) => {
+            (SOCK_STREAM | SOCK_DGRAM | SOCK_RAW, _) => {
                 return Response::ReturnErrno(libc::EPROTONOSUPPORT);
             }
             _ => return Response::ReturnErrno(errno::ESOCKTNOSUPPORT),
@@ -817,7 +829,7 @@ impl Kernel {
             Ok(match kind {
                 SockKind::Tcp => ns.tcp_open(),
                 SockKind::Udp => ns.udp_open(),
-                SockKind::Icmp => ns.icmp_open(),
+                SockKind::Icmp | SockKind::RawIcmp => ns.icmp_open(),
             })
         });
         let handle = match handle {
@@ -826,6 +838,7 @@ impl Kernel {
         };
         let fd = t.proc_.files.lock().unwrap().install(FdEntry::Socket(SocketEntry {
             handle,
+            lifetime: Arc::new(()),
             kind,
             family,
             state: SockState::Fresh,
@@ -1125,6 +1138,23 @@ impl Kernel {
                 trace!("bind(icmp, ident={})", sa.port);
                 Response::ReturnValue(0)
             }
+            SockKind::RawIcmp => {
+                // `man 7 raw`: bind selects a local IPv4 address; sin_port
+                // is ignored because the protocol came from socket(2).
+                // Avisor has one configured IPv4 address, so accepting the
+                // wildcard or that address is sufficient to model the choice.
+                let local = with_net!(self, |ns: &mut NetStack| ns.local_ip(false));
+                let local = match local {
+                    Ok(local) => local,
+                    Err(error) => return Response::ReturnErrno(error),
+                };
+                if !sa.ip.is_unspecified() && sa.ip != local {
+                    return Response::ReturnErrno(errno::EADDRNOTAVAIL);
+                }
+                entry.state = SockState::Bound(0);
+                trace!("bind(raw icmp, address={})", sa.ip);
+                Response::ReturnValue(0)
+            }
         }
     }
 
@@ -1330,7 +1360,7 @@ impl Kernel {
                 entry.state = SockState::Connected;
                 Ok(Response::ReturnValue(0))
             }
-            SockKind::Icmp => {
+            SockKind::Icmp | SockKind::RawIcmp => {
                 entry.peer = Some(sa);
                 entry.state = SockState::Connected;
                 Ok(Response::ReturnValue(0))
@@ -1614,6 +1644,7 @@ impl Kernel {
         let conn_fd = fs.install_flags(
             FdEntry::Socket(SocketEntry {
                 handle,
+                lifetime: Arc::new(()),
                 kind: SockKind::Tcp,
                 family,
                 state: SockState::Connected,
@@ -2136,16 +2167,41 @@ impl Kernel {
                     return RecvSnapshot::Complete(Response::ReturnErrno(error));
                 }
             },
-            SockKind::Icmp => match ns.icmp_recv_from_once(expected_handle, output.capacity()) {
-                Ok(Some((data, ip))) => Some((
-                    data,
-                    Some(SockAddrInet {
-                        ip: std::net::IpAddr::V4(ip),
-                        port: 0,
-                        flowinfo: 0,
-                        scope_id: 0,
-                    }),
-                )),
+            SockKind::Icmp | SockKind::RawIcmp => match ns.icmp_recv_from_once(
+                expected_handle,
+                if expected_kind == SockKind::RawIcmp {
+                    u16::MAX as usize
+                } else {
+                    output.capacity()
+                },
+            ) {
+                Ok(Some((icmp, ip))) => {
+                    let data = if expected_kind == SockKind::RawIcmp {
+                        raw_icmp_packet(
+                            ip,
+                            ns.local_ip(false)
+                                .ok()
+                                .and_then(|address| match address {
+                                    std::net::IpAddr::V4(address) => Some(address),
+                                    std::net::IpAddr::V6(_) => None,
+                                })
+                                .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED),
+                            &icmp,
+                            output.capacity(),
+                        )
+                    } else {
+                        icmp
+                    };
+                    Some((
+                        data,
+                        Some(SockAddrInet {
+                            ip: std::net::IpAddr::V4(ip),
+                            port: 0,
+                            flowinfo: 0,
+                            scope_id: 0,
+                        }),
+                    ))
+                }
                 Ok(None) => None,
                 Err(error) => {
                     return RecvSnapshot::Complete(Response::ReturnErrno(error));
@@ -2196,7 +2252,7 @@ impl Kernel {
                 Some(address) => Some(address),
                 None => return Ok(Response::ReturnErrno(errno::ENOTCONN)),
             },
-            SockKind::Icmp => match destination.or(peer) {
+            SockKind::Icmp | SockKind::RawIcmp => match destination.or(peer) {
                 Some(address) => Some(address),
                 None => return Ok(Response::ReturnErrno(libc::EDESTADDRREQ)),
             },
@@ -2267,7 +2323,7 @@ impl Kernel {
                     identity.family == AF_INET6,
                 )
             }
-            SockKind::Icmp => {
+            SockKind::Icmp | SockKind::RawIcmp => {
                 let Some(destination) = destination else {
                     return SendSnapshot::Complete(Response::ReturnErrno(libc::EDESTADDRREQ));
                 };
@@ -2398,7 +2454,7 @@ impl Kernel {
                     })
                 }
             }
-            SockKind::Icmp => {
+            SockKind::Icmp | SockKind::RawIcmp => {
                 if peer {
                     stored_peer
                 } else {
@@ -2576,6 +2632,7 @@ impl Kernel {
                         SockKind::Tcp => SOCK_STREAM,
                         SockKind::Udp => SOCK_DGRAM,
                         SockKind::Icmp => SOCK_DGRAM,
+                        SockKind::RawIcmp => SOCK_RAW,
                     },
                     Some(FdEntry::UnixStream(_)) => SOCK_STREAM,
                     Some(FdEntry::UnixDatagram(_)) => SOCK_DGRAM,
@@ -2869,6 +2926,14 @@ impl Kernel {
 
     /// Tear down a socket fd's netstack state (close path).
     pub(crate) fn sock_destroy(&self, entry: SocketEntry) {
+        // `dup*` and fork clone fd-table entries. Linux keeps their shared
+        // socket alive until the final reference closes; removing smoltcp
+        // state earlier leaves the surviving descriptor with a stale handle
+        // and makes SocketSet::get_mut panic. The passed entry owns one token,
+        // so a count above one means another descriptor still references it.
+        if Arc::strong_count(&entry.lifetime) != 1 {
+            return;
+        }
         let mut net = self.net.lock().unwrap();
         if let Some(ns) = net.as_mut() {
             match entry.kind {
@@ -2884,10 +2949,59 @@ impl Kernel {
                     ns.remove(entry.handle);
                 }
                 SockKind::Udp => ns.remove(entry.handle),
-                SockKind::Icmp => ns.remove(entry.handle),
+                SockKind::Icmp | SockKind::RawIcmp => ns.remove(entry.handle),
             }
         }
     }
+}
+
+/// Build the packet shape returned by an IPv4 raw ICMP socket.
+///
+/// Linux includes the IPv4 header on raw-socket receive even when the sender
+/// did not set `IP_HDRINCL`; smoltcp's ICMP socket exposes only the transport
+/// bytes. Avisor synthesizes the fixed, option-free header from the known
+/// route endpoints and computes its Internet checksum. smoltcp does not retain
+/// the received IPv4 TTL or identification in its ICMP queue, so the synthetic
+/// header uses TTL 64 and identification zero. Short guest buffers receive the
+/// packet prefix, matching `recvfrom(2)` datagram truncation.
+fn raw_icmp_packet(
+    source: std::net::Ipv4Addr,
+    destination: std::net::Ipv4Addr,
+    icmp: &[u8],
+    capacity: usize,
+) -> Vec<u8> {
+    let total_length = IPV4_HEADER_LEN
+        .saturating_add(icmp.len())
+        .min(u16::MAX as usize);
+    let icmp_length = total_length - IPV4_HEADER_LEN;
+    let mut packet = vec![0u8; total_length];
+    packet[0] = 0x45; // IPv4, five 32-bit words, no options.
+    packet[2..4].copy_from_slice(&(total_length as u16).to_be_bytes());
+    packet[6..8].copy_from_slice(&0u16.to_be_bytes()); // no fragmentation flags/offset
+    packet[8] = 64;
+    packet[9] = IPPROTO_ICMP as u8;
+    packet[12..16].copy_from_slice(&source.octets());
+    packet[16..20].copy_from_slice(&destination.octets());
+    let checksum = internet_checksum(&packet[..IPV4_HEADER_LEN]);
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    packet[IPV4_HEADER_LEN..].copy_from_slice(&icmp[..icmp_length]);
+    packet.truncate(capacity);
+    packet
+}
+
+/// Compute the RFC 1071 one's-complement checksum used by IPv4 headers.
+fn internet_checksum(bytes: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    for chunk in bytes.chunks(2) {
+        let word = if chunk.len() == 2 {
+            u16::from_be_bytes([chunk[0], chunk[1]])
+        } else {
+            u16::from(chunk[0]) << 8
+        };
+        sum += u32::from(word);
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 /// Write a completed receive into its retained guest output shape.

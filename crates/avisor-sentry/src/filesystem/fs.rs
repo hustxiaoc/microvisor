@@ -64,6 +64,13 @@ pub enum SockKind {
     Udp,
     /// IPv4 ICMP ping socket (`SOCK_DGRAM`, `IPPROTO_ICMP`).
     Icmp,
+    /// IPv4 raw ICMP socket (`SOCK_RAW`, `IPPROTO_ICMP`).
+    ///
+    /// smoltcp still transports ICMP messages without an IPv4 header. The
+    /// Sentry distinguishes this kind so receive operations can prepend the
+    /// header required by Linux raw-socket semantics (`man 7 raw`) and
+    /// `SO_TYPE` can continue reporting the descriptor accurately.
+    RawIcmp,
 }
 
 /// The lifecycle state of a socket fd — the Sentry's own bookkeeping, since
@@ -88,7 +95,14 @@ pub enum SockState {
 pub struct SocketEntry {
     /// The smoltcp socket this fd refers to.
     pub handle: SocketHandle,
-    /// TCP, UDP, or an IPv4 ICMP ping socket.
+    /// Shared open-description lifetime for duplicated or fork-inherited fds.
+    ///
+    /// Linux destroys a socket only after the final descriptor referencing
+    /// its open file description closes. Avisor stores fd entries by value,
+    /// so this token supplies the missing shared ownership boundary and keeps
+    /// one `close(2)` from invalidating another descriptor's smoltcp handle.
+    pub lifetime: Arc<()>,
+    /// TCP, UDP, an IPv4 ICMP ping socket, or an IPv4 raw ICMP socket.
     pub kind: SockKind,
     /// Immutable Internet address family (`AF_INET` or `AF_INET6`).
     pub family: u16,
