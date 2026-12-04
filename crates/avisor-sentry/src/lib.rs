@@ -77,6 +77,8 @@ pub mod exec;
 pub mod loader;
 #[path = "loader/mem.rs"]
 pub mod mem;
+#[path = "loader/shebang.rs"]
+pub(crate) mod shebang;
 #[path = "loader/vdso.rs"]
 pub mod vdso;
 

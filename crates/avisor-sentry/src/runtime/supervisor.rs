@@ -72,6 +72,7 @@ use crate::handlers::Kernel;
 use crate::loader;
 use crate::p9client::P9Client;
 use crate::seccomp::{self, FilterPolicy, NotifyFd, Response};
+use crate::shebang::{self, Inspection};
 use crate::task::{Process, Task};
 use crate::trace;
 use avisor_abi::elf;
@@ -306,19 +307,51 @@ fn spawn_with_mode(
     }
 
     let program = prepared.program.clone();
+    let mut launch_program = program.clone();
+    let mut launch_argument_path = format!("/{}", crate::fs::normalize(&program));
+    let mut launch_argv = prepared.argv.clone();
     const MAX_ELF: u64 = 256 * 1024 * 1024;
-    let file_bytes = match client.read_whole_file_blocking(&program, MAX_ELF) {
-        Ok(b) => b,
-        Err(e) => {
-            kill_gofer(gofer_pid);
-            return Err(io::Error::new(
-                e.kind(),
-                format!(
-                    "cannot load {:?} inside root {}: {e}",
-                    program,
-                    root.display()
-                ),
-            ));
+    let mut script_redirects = 0usize;
+    let file_bytes = loop {
+        let bytes = match client.read_whole_file_blocking(&launch_program, MAX_ELF) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                kill_gofer(gofer_pid);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot load {:?} for {:?} inside root {}: {error}",
+                        launch_program,
+                        program,
+                        root.display()
+                    ),
+                ));
+            }
+        };
+        match shebang::inspect(&bytes) {
+            Ok(Inspection::Elf) => break bytes,
+            Ok(Inspection::Script(directive)) => {
+                if script_redirects == shebang::MAX_SCRIPT_RECURSION {
+                    kill_gofer(gofer_pid);
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                launch_argv =
+                    shebang::rewrite_argv(&launch_argument_path, launch_argv, &directive);
+                launch_program = if directive.interpreter.starts_with('/') {
+                    crate::fs::normalize(&directive.interpreter)
+                } else {
+                    crate::fs::normalize(&format!(
+                        "{}/{}",
+                        prepared.cwd, directive.interpreter
+                    ))
+                };
+                launch_argument_path = directive.interpreter.clone();
+                script_redirects += 1;
+            }
+            Err(error) => {
+                kill_gofer(gofer_pid);
+                return Err(io::Error::from_raw_os_error(error));
+            }
         }
     };
     let image =
@@ -479,7 +512,7 @@ fn spawn_with_mode(
                 net_fd,
                 handoff,
                 &plan,
-                &prepared.argv,
+                &launch_argv,
                 &prepared.envp,
             )
         };
@@ -606,8 +639,8 @@ fn spawn_with_mode(
     let proc_ = Process::from_plan(
         &plan,
         fs,
-        program.to_string(),
-        prepared.argv.clone(),
+        launch_program.clone(),
+        launch_argv.clone(),
         prepared.creds.clone(),
     );
     let init_task = Arc::new(Task {

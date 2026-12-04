@@ -83,6 +83,7 @@ use crate::child_mem;
 use crate::handlers::{errno_of, Kernel};
 use crate::loader;
 use crate::seccomp::Response;
+use crate::shebang::{self, Inspection};
 use crate::task::Task;
 use crate::trace;
 
@@ -543,42 +544,72 @@ async fn stage_image(
     k: &Kernel,
     t: &Task,
     resolved: &str,
-    argv: Vec<String>,
+    mut argv: Vec<String>,
     envp: Vec<String>,
     fresh_process: Option<(crate::fs::FdTable, crate::task::Creds)>,
 ) -> Result<(), i32> {
-    // 1. Read the ELF through the Gofer.
-    let file_bytes = read_via_gofer(k, resolved).await.map_err(|error| {
-        trace!("execve({resolved}): Gofer read failed: {error}");
-        errno_of(&error)
-    })?;
+    // 1. Resolve a bounded `#!` chain through the Gofer. An iterative loop
+    // avoids recursive async futures while preserving Linux's argv ordering
+    // for nested interpreter scripts.
+    let original_path = resolved;
+    let interpreter_cwd = fresh_process
+        .as_ref()
+        .map(|(files, _)| files.cwd().to_string())
+        .unwrap_or_else(|| t.proc_.files.lock().unwrap().cwd().to_string());
+    let mut executable_path = resolved.to_string();
+    let mut argument_path = guest_absolute(resolved);
+    let mut script_redirects = 0usize;
+    let file_bytes = loop {
+        let bytes = read_via_gofer(k, &executable_path).await.map_err(|error| {
+            trace!("execve({original_path}): Gofer read of {executable_path} failed: {error}");
+            errno_of(&error)
+        })?;
+        match shebang::inspect(&bytes)? {
+            Inspection::Elf => break bytes,
+            Inspection::Script(directive) => {
+                if script_redirects == shebang::MAX_SCRIPT_RECURSION {
+                    trace!("execve({original_path}): shebang recursion limit exceeded");
+                    return Err(errno::ELOOP);
+                }
+                argv = shebang::rewrite_argv(&argument_path, argv, &directive);
+                executable_path =
+                    interpreter_lookup_path(&directive.interpreter, &interpreter_cwd);
+                // Linux preserves the interpreter spelling from the
+                // directive in argv[0], including a relative path. If that
+                // interpreter is another script, it becomes the script-path
+                // entry inserted by the next rewrite.
+                argument_path = directive.interpreter.clone();
+                script_redirects += 1;
+            }
+        }
+    };
     // 2. Parse and plan.
     let image = match avisor_abi::elf::parse(&file_bytes) {
         Ok(i) => i,
         Err(e) => {
-            trace!("execve({resolved}): ELF parse failed: {e}");
+            trace!("execve({original_path}): ELF parse failed: {e}");
             return Err(errno::ENOEXEC);
         }
     };
     let mut plan = match loader::plan(&image) {
         Ok(p) => p,
         Err(e) => {
-            trace!("execve({resolved}): plan failed: {e}");
+            trace!("execve({original_path}): plan failed: {e}");
             return Err(errno::ENOEXEC);
         }
     };
     if let Some(interpreter_path) = plan.interpreter_path.clone() {
         let interpreter_resolved = crate::fs::normalize(&interpreter_path);
         let interpreter_bytes = read_via_gofer(k, &interpreter_resolved).await.map_err(|error| {
-            trace!("execve({resolved}): interpreter {interpreter_path} read failed: {error}");
+            trace!("execve({original_path}): ELF interpreter {interpreter_path} read failed: {error}");
             errno_of(&error)
         })?;
         let interpreter = avisor_abi::elf::parse(&interpreter_bytes).map_err(|error| {
-            trace!("execve({resolved}): interpreter parse failed: {error}");
+            trace!("execve({original_path}): ELF interpreter parse failed: {error}");
             errno::ENOEXEC
         })?;
         loader::attach_interpreter(&mut plan, &interpreter).map_err(|error| {
-            trace!("execve({resolved}): interpreter plan failed: {error}");
+            trace!("execve({original_path}): ELF interpreter plan failed: {error}");
             errno::ENOEXEC
         })?;
     }
@@ -611,7 +642,7 @@ async fn stage_image(
     let relocs_off = align8(blob_off + image2.blob.len() as u64);
     let end = relocs_off + relocs_bytes;
     if end > STAGING_LEN {
-        trace!("execve({resolved}): image too large for the staging region");
+        trace!("execve({original_path}): image too large for the staging region");
         return Err(errno::E2BIG);
     }
     reserve_staging(t.real_tgid).await;
@@ -699,7 +730,9 @@ async fn stage_image(
         // remains meaningful (Linux keeps that thread's mask across exec).
         signals.masks.retain(|tid, _| *tid == t.real_tid);
         drop(signals);
-        *t.proc_.exe.lock().unwrap() = resolved.to_string();
+        // Linux exposes the final executable interpreter through /proc, while
+        // argv still contains each script path inserted by binfmt_script.
+        *t.proc_.exe.lock().unwrap() = executable_path.clone();
         *t.proc_.argv.lock().unwrap() = argv.clone();
         // `PR_SET_KEEPCAPS` is always cleared by a successful execve(2),
         // independently of whether the new image changes credentials.
@@ -720,7 +753,10 @@ async fn stage_image(
         release_staging();
         return Err(error);
     }
-    trace!("execve({resolved}) staged: {n_mappings} mappings, {} blob bytes", image2.blob.len());
+    trace!(
+        "execve({original_path}) staged as {executable_path}: {n_mappings} mappings, {} blob bytes",
+        image2.blob.len()
+    );
     Ok(())
 }
 
@@ -734,6 +770,25 @@ async fn read_via_gofer(k: &Kernel, resolved: &str) -> io::Result<Vec<u8>> {
     // `stage_image` remains authoritative and returns E2BIG when the selected
     // segments, stack image, and relocation table do not fit.
     k.gofer.lock().await.read_whole_file(resolved, STAGING_LEN).await
+}
+
+/// Convert a root-relative Gofer key back to the absolute path Linux exposes
+/// in the argv entries inserted by `binfmt_script`.
+fn guest_absolute(path: &str) -> String {
+    format!("/{}", crate::fs::normalize(path))
+}
+
+/// Resolve a shebang interpreter for Gofer lookup.
+///
+/// Unlike a script path already resolved by `execve(2)`, Linux permits the
+/// interpreter token itself to be relative and resolves it from the calling
+/// process's current working directory.
+fn interpreter_lookup_path(interpreter: &str, cwd: &str) -> String {
+    if interpreter.starts_with('/') {
+        crate::fs::normalize(interpreter)
+    } else {
+        crate::fs::normalize(&format!("{cwd}/{interpreter}"))
+    }
 }
 
 /// Read a NULL-terminated `char **`-style argv/envp vector from the child.

@@ -188,7 +188,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
 | `clone`, `fork`, `vfork`, `clone3` | 56–58, 435 | 🟡 | The host creates the real task, while the Sentry allocates monotonic virtual PIDs/TIDs starting at 1 and rewrites parent-visible results through the narrow lifecycle tracer. Namespace flags are refused; `clone3` returns `ENOSYS`; vfork waits until exit. |
-| `execve` | 59 | 🟡 | ELF replacement through the Gofer and in-process trampoline; executable input may use the full 128 MiB staging capacity, with final admission based on loadable segments plus stack metadata. |
+| `execve` | 59 | 🟡 | ELF or `#!` script replacement through the Gofer and in-process trampoline. Scripts use Linux-style interpreter/optional-argument argv rewriting, nested scripts are bounded at four redirects with `ELOOP`, and executable input may use the full 128 MiB staging capacity, with final admission based on loadable segments plus stack metadata. |
 | `wait4`, `waitid`, `exit`, `exit_group` | 61, 247, 60, 231 | 🟡 | Real parent/child relationships and exit-status encoding remain host-backed; selectors, returned child PIDs, and `waitid` `si_pid` are translated to virtual IDs. |
 | `getpid`, `getppid`, `gettid` | 39, 110, 186 | ✅ | Sentry-owned IDs: init is PID/TID 1 with PPID 0; processes and threads receive monotonic namespace-local IDs. |
 | `kill`, `tkill`, `tgkill` | 62, 200, 234 | 🟡 | Positive PID/TID arguments resolve through the virtual namespace; virtual dispositions for tracked tasks are delivered at notification boundaries. |

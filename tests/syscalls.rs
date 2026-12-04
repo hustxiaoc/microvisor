@@ -1003,6 +1003,135 @@ fn dynamic_exec_loads_interpreter_and_libc() {
     assert_eq!(out.as_bytes(), native.stdout);
 }
 
+/// Stage 23: the initial `avisor run` image may be a script. Linux passes the
+/// complete text after the interpreter path as one optional argument, inserts
+/// the script path, and preserves the caller's remaining arguments.
+#[test]
+fn shebang_initial_launch_matches_linux_argv() {
+    let Some(interpreter) = build_fixture("shebang_interpreter") else {
+        return;
+    };
+    let script = fixture_dir().join(format!("initial-script-{}", std::process::id()));
+    std::fs::write(
+        &script,
+        format!("#!{} one two\nignored body\n", interpreter.display()),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+
+    let native = Command::new(&script).arg("tail").output().unwrap();
+    let (out, err, code) = run_mv(&script, None, &["tail"]);
+    assert_eq!(code, 43, "{err}");
+    assert_eq!(Some(code), native.status.code());
+    assert_eq!(out.as_bytes(), native.stdout);
+}
+
+/// A trapped `execve(2)` resolves both a script and its interpreter inside
+/// the rootfs, then starts the interpreter with Linux's rewritten argv.
+#[test]
+fn shebang_virtual_exec_uses_rootfs_interpreter() {
+    let Some(first) = build_fixture("exec_chain") else {
+        return;
+    };
+    let Some(interpreter) = build_fixture("shebang_interpreter") else {
+        return;
+    };
+    let root = fixture_dir().join(format!("shebang-exec-root-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    let first = stage_in_root(&root, &first);
+    std::fs::copy(interpreter, root.join("bin/interpreter")).unwrap();
+    std::fs::write(
+        root.join("scripts/tool"),
+        "#!bin/interpreter --script-mode\nignored body\n",
+    )
+    .unwrap();
+
+    let (out, err, code) = run_mv(&first, Some(&root), &["/scripts/tool"]);
+    assert_eq!(code, 43, "{err}");
+    assert_eq!(
+        out,
+        concat!(
+            "first: execving /scripts/tool\n",
+            "argv[0]=<bin/interpreter>\n",
+            "argv[1]=<--script-mode>\n",
+            "argv[2]=</scripts/tool>\n",
+            "argv[3]=<from-exec>\n"
+        )
+    );
+}
+
+/// Nested scripts are resolved iteratively. Each level inserts its own
+/// interpreter, optional argument, and script path in Linux order.
+#[test]
+fn nested_shebangs_preserve_argument_order() {
+    let Some(first) = build_fixture("exec_chain") else {
+        return;
+    };
+    let Some(interpreter) = build_fixture("shebang_interpreter") else {
+        return;
+    };
+    let root = fixture_dir().join(format!("nested-shebang-root-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    let first = stage_in_root(&root, &first);
+    std::fs::copy(interpreter, root.join("bin/interpreter")).unwrap();
+    std::fs::write(
+        root.join("scripts/outer"),
+        "#!/scripts/inner outer-argument\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("scripts/inner"),
+        "#!/bin/interpreter inner-argument\n",
+    )
+    .unwrap();
+
+    let (out, err, code) = run_mv(&first, Some(&root), &["/scripts/outer"]);
+    assert_eq!(code, 43, "{err}");
+    assert_eq!(
+        out,
+        concat!(
+            "first: execving /scripts/outer\n",
+            "argv[0]=</bin/interpreter>\n",
+            "argv[1]=<inner-argument>\n",
+            "argv[2]=</scripts/inner>\n",
+            "argv[3]=<outer-argument>\n",
+            "argv[4]=</scripts/outer>\n",
+            "argv[5]=<from-exec>\n"
+        )
+    );
+}
+
+/// Missing interpreters return ENOENT to the old image, and cyclic/nested
+/// script chains are bounded with ELOOP rather than hanging the Sentry.
+#[test]
+fn shebang_failures_return_linux_errno() {
+    let Some(caller) = build_fixture("exec_errno") else {
+        return;
+    };
+    let root = fixture_dir().join(format!("shebang-error-root-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("scripts")).unwrap();
+    let caller = stage_in_root(&root, &caller);
+    std::fs::write(root.join("scripts/missing"), "#!/no/such/interpreter\n").unwrap();
+    std::fs::write(root.join("scripts/cycle-a"), "#!/scripts/cycle-b\n").unwrap();
+    std::fs::write(root.join("scripts/cycle-b"), "#!/scripts/cycle-a\n").unwrap();
+
+    let (out, err, code) = run_mv(
+        &caller,
+        Some(&root),
+        &["/scripts/missing", &libc::ENOENT.to_string()],
+    );
+    assert_eq!((out.as_str(), code), ("exec errno=2\n", 0), "{err}");
+
+    let (out, err, code) = run_mv(
+        &caller,
+        Some(&root),
+        &["/scripts/cycle-a", &libc::ELOOP.to_string()],
+    );
+    assert_eq!((out.as_str(), code), ("exec errno=40\n", 0), "{err}");
+}
+
 /// The same fd syscalls operate on kernel fds natively and virtual fds here.
 #[test]
 fn stage4_pollables_and_proc() {

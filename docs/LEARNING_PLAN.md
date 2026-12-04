@@ -1025,6 +1025,45 @@ listeners on the same port after repeated `--net` configuration.
 
 ---
 
+## Stage 23 — Native Shebang Script Execution
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-23-shebang-execution.md`](stages/stage-23-shebang-execution.md);
+> design record:
+> [`docs/design/stage-23-shebang-execution.md`](design/stage-23-shebang-execution.md).
+> The implementation commit link will be added when this working tree is
+> committed.
+
+Extend initial launch and virtual `execve(2)` from ELF-only inputs to Linux
+`#!` scripts without asking a shell to interpret non-ELF files.
+
+**Concepts to learn**
+- Linux binary-format dispatch and `fs/binfmt_script.c`.
+- Kernel argv rewriting versus shell command-line parsing.
+- Why script and interpreter paths must both remain inside the Gofer root.
+- Bounded interpreter recursion and `ENOEXEC`, `ENOENT`, and `ELOOP`.
+
+**Tasks**
+- [x] Parse Linux shebang lines from the bounded 256-byte executable prefix.
+- [x] Rewrite argv with one optional interpreter argument.
+- [x] Resolve initial-launch and trapped-`execve` interpreters through 9P.
+- [x] Support nested interpreter scripts with a four-redirect bound.
+- [x] Compare direct script launch against native Linux.
+- [x] Cover rootfs resolution, nested argv order, missing interpreters, and
+      interpreter cycles.
+
+**Milestone:** ✅ **PASSED** — `avisor run SCRIPT argument` matches native
+Linux argv rewriting, trapped `execve(2)` executes rootfs-confined scripts,
+and malformed interpreter chains return Linux-compatible errors to the old
+image.
+
+**Study material**
+- `man 2 execve`
+- Linux `fs/binfmt_script.c` and `include/uapi/linux/binfmts.h`
+- gVisor `pkg/sentry/fsimpl/exec`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.
