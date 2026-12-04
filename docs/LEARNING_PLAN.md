@@ -1133,7 +1133,7 @@ handler, and observes the pre-wait mask restored.
 > [`docs/stages/stage-25-event-driven-reactor.md`](stages/stage-25-event-driven-reactor.md);
 > design record:
 > [`docs/design/stage-25-event-driven-reactor.md`](design/stage-25-event-driven-reactor.md).
-> The commit link will be added when this change is committed.
+> ([commit `58d62a2`](https://github.com/provon/avisor/commit/58d62a2))
 
 Replace the pending-syscall reactor's two-millisecond full scan with explicit
 state-transition notifications, deadline sleeps, and host descriptor

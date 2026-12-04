@@ -116,4 +116,5 @@ transitions, and completion.
 
 The detailed rationale is in
 [`docs/design/stage-25-event-driven-reactor.md`](../design/stage-25-event-driven-reactor.md).
-The commit link will be added when the Stage 25 change is committed.
+The implementation landed in
+[commit `58d62a2`](https://github.com/provon/avisor/commit/58d62a2).
