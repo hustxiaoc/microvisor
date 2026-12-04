@@ -2627,6 +2627,23 @@ fn stage13_node_v8_initializes() {
     assert!(out.contains("node-v8-ok"), "unexpected stdout: {out}");
 }
 
+/// Stage 13 stretch: a shell can replace itself with a large Node.js ELF.
+///
+/// Direct launch reads the executable before the sandbox starts, whereas
+/// this path exercises the virtual `execve(2)` staging-size checks.
+#[test]
+fn stage13_shell_execs_node_v8() {
+    let node = std::env::var_os("AVISOR_NODE").map(PathBuf::from);
+    let Some(node) = node else {
+        eprintln!("AVISOR_NODE is not set; skipping optional Node.js exec test");
+        return;
+    };
+    let command = format!("exec {} -e \"console.log('node-exec-ok')\"", node.display());
+    let (out, err, code) = run_mv(Path::new("/bin/sh"), None, &["-c", &command]);
+    assert_eq!(code, 0, "shell-to-Node exec failed: {err}");
+    assert!(out.contains("node-exec-ok"), "unexpected stdout: {out}");
+}
+
 /// Stage 13: inherited pipe-backed stdout must surface `EPOLLOUT` through
 /// epoll, matching the libuv sequence Node.js uses before writing output.
 #[test]

@@ -43,8 +43,8 @@
 //!    image and `rdx = 0`.
 //!
 //! The trampoline's `mmap`/`mprotect` calls are real syscalls from a
-//! filtered task — they trap; the Sentry answers `CONTINUE`. A per-process
-//! syscall counter (`Process::exec_steps`, exactly `2*n_mappings + 3`) ends
+//! filtered task — they trap; the Sentry answers `CONTINUE`. A per-task
+//! syscall counter (`Task::trampoline_steps`, exactly `2*n_mappings + 3`) ends
 //! "exec-in-flight" mode, after which `mmap` is virtual again.
 //!
 //! ## Concurrency
@@ -346,7 +346,7 @@ unsafe fn trampoline_file_mmap(hdr: *const u64, uctx: *mut libc::ucontext_t) {
 
 /// The exec half of the trampoline: map the staged image in place, zero the
 /// arenas, build the stack, jump. Every mmap/mprotect here traps and is
-/// CONTINUE'd by the Sentry (counted by `Process::exec_steps`).
+/// CONTINUE'd by the Sentry (counted by `Task::trampoline_steps`).
 unsafe fn trampoline_exec(hdr: *const u64) -> ! {
     // SAFETY: all reads are from the staging header the Sentry just wrote.
     let (n_mappings, mappings_off) = unsafe { (*hdr.add(E_N_MAPPINGS), *hdr.add(E_MAPPINGS_OFF)) };
@@ -709,14 +709,14 @@ async fn stage_image(
     // 6. The trampoline performs exactly 2*n_mappings mapping syscalls plus
     //    brk mmap, arena mmap, stack mmap.
     let steps = (n_mappings * 2 + 3) as i64;
-    t.proc_.exec_steps.store(steps, Ordering::Release);
+    t.trampoline_steps.store(steps, Ordering::Release);
 
     // 7. Signal + answer EINTR: the trampoline runs on the return path.
     publish_staging(StagingKind::Exec);
     // SAFETY: send the reserved signal to the exact tracked sandbox thread.
     if unsafe { libc::syscall(libc::SYS_tgkill, t.real_tgid, t.real_tid, avisor_abi::signal::SIGUSR2) } != 0 {
         let error = errno_of(&io::Error::last_os_error());
-        t.proc_.exec_steps.store(0, Ordering::Release);
+        t.trampoline_steps.store(0, Ordering::Release);
         release_staging();
         return Err(error);
     }
@@ -726,7 +726,14 @@ async fn stage_image(
 
 /// Read a whole file through the Gofer (positioned reads in 1 MiB chunks).
 async fn read_via_gofer(k: &Kernel, resolved: &str) -> io::Result<Vec<u8>> {
-    k.gofer.lock().await.read_whole_file(resolved, STAGING_LEN / 2).await
+    // The ELF file is parsed in Sentry memory and only its PT_LOAD contents
+    // are copied into staging. Limiting the input to half the staging size
+    // incorrectly rejected large but valid executables such as Node.js whose
+    // complete file is about 117 MiB while its loadable segments still fit
+    // in the 128 MiB transaction. The precise staged-size check in
+    // `stage_image` remains authoritative and returns E2BIG when the selected
+    // segments, stack image, and relocation table do not fit.
+    k.gofer.lock().await.read_whole_file(resolved, STAGING_LEN).await
 }
 
 /// Read a NULL-terminated `char **`-style argv/envp vector from the child.
@@ -817,7 +824,7 @@ pub(crate) async fn stage_file_mmap(
     }
     // The trampoline performs one mmap and one mprotect. Both must execute
     // in the child rather than being virtualized by the syscall dispatcher.
-    task.proc_.exec_steps.store(2, Ordering::Release);
+    task.trampoline_steps.store(2, Ordering::Release);
     publish_staging(StagingKind::FileMmap);
     // SAFETY: send the reserved signal to this exact sandbox thread.
     if unsafe {
@@ -829,7 +836,7 @@ pub(crate) async fn stage_file_mmap(
         )
     } != 0
     {
-        task.proc_.exec_steps.store(0, Ordering::Release);
+        task.trampoline_steps.store(0, Ordering::Release);
         release_staging();
         return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
     }
@@ -880,7 +887,7 @@ pub(crate) async fn stage_mprotect(task: &Task, address: u64, length: u64, prote
         header.add(MM_PROT).write(u64::from(protection));
     }
     // The trampoline performs one mprotect, which must execute in the child.
-    task.proc_.exec_steps.store(1, Ordering::Release);
+    task.trampoline_steps.store(1, Ordering::Release);
     publish_staging(StagingKind::MprotectOnly);
     // SAFETY: send the reserved signal to this exact sandbox thread.
     if unsafe {
@@ -892,7 +899,7 @@ pub(crate) async fn stage_mprotect(task: &Task, address: u64, length: u64, prote
         )
     } != 0
     {
-        task.proc_.exec_steps.store(0, Ordering::Release);
+        task.trampoline_steps.store(0, Ordering::Release);
         release_staging();
         return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
     }

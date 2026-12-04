@@ -140,12 +140,6 @@ pub struct Process {
     /// The page-cache extents this process references (Stage 11): released
     /// on exit, inherited (refcounted) on fork.
     pub shared_refs: Mutex<Vec<crate::shared::CacheKey>>,
-    /// Number of trampoline syscalls still expected during an in-process
-    /// exec. While > 0, `mmap`/`mprotect`/`munmap` from this process's tasks
-    /// are answered `CONTINUE` (the trampoline is mapping the new image and
-    /// must not be fed arena addresses). Decrements to zero exactly when the
-    /// trampoline finished; see `crate::exec`.
-    pub exec_steps: AtomicI64,
     /// The virtual credentials (Stage 17, rootless container): what the
     /// `get*id` family reports and the `set*id` family mutates. Never
     /// passed to the host.
@@ -181,7 +175,6 @@ impl Process {
             umask: Mutex::new(0o022),
             rlimits: Mutex::new(std::collections::BTreeMap::new()),
             shared_refs: Mutex::new(Vec::new()),
-            exec_steps: AtomicI64::new(0),
             creds: Mutex::new(creds),
             controlling_tty: Mutex::new(None),
         })
@@ -210,7 +203,6 @@ impl Process {
             umask: Mutex::new(0o022),
             rlimits: Mutex::new(std::collections::BTreeMap::new()),
             shared_refs: Mutex::new(Vec::new()),
-            exec_steps: AtomicI64::new(0),
             creds: Mutex::new(Creds::root(0, 0)),
             controlling_tty: Mutex::new(None),
         })
@@ -245,7 +237,6 @@ impl Process {
             umask: Mutex::new(*self.umask.lock().unwrap()),
             rlimits: Mutex::new(self.rlimits.lock().unwrap().clone()),
             shared_refs: Mutex::new(self.shared_refs.lock().unwrap().clone()),
-            exec_steps: AtomicI64::new(0),
             creds: Mutex::new(self.creds.lock().unwrap().clone()),
             controlling_tty: Mutex::new(self.controlling_tty.lock().unwrap().clone()),
         })
@@ -290,6 +281,15 @@ pub struct Task {
     pub virtual_parent_tgid: i32,
     /// The process this task belongs to.
     pub proc_: Arc<Process>,
+    /// Number of trusted trampoline syscalls still expected from this task.
+    ///
+    /// While greater than zero, this exact thread's `mmap(2)`,
+    /// `mprotect(2)`, and `munmap(2)` calls execute in the host kernel. The
+    /// counter must be task-local rather than process-wide: sibling Linux
+    /// threads share an address space and may issue ordinary `mmap(2)` calls
+    /// concurrently, but only the thread receiving the reserved trampoline
+    /// signal is authorized to materialize the staged mapping.
+    pub trampoline_steps: AtomicI64,
     /// `PR_SET_NAME` storage (the task's comm, 16 bytes NUL-padded).
     pub comm: std::sync::Mutex<[u8; 16]>,
     /// Whether `PR_SET_KEEPCAPS` is enabled for this thread.
@@ -494,6 +494,7 @@ impl TaskTable {
             virtual_tgid: pending.virtual_tgid,
             virtual_parent_tgid: pending.virtual_parent_tgid,
             proc_: pending.process,
+            trampoline_steps: AtomicI64::new(0),
             comm: std::sync::Mutex::new(default_comm()),
             keepcaps: AtomicBool::new(pending.keepcaps),
             internal: AtomicBool::new(internal),

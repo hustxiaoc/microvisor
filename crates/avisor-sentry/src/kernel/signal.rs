@@ -580,7 +580,7 @@ pub fn deliverable_pending(t: &Task) -> bool {
 pub async fn deliver_on_answer(t: &Task, response: Response) -> Response {
     // Never hijack: trampoline syscalls (exec in flight) — the staged exec
     // owns the answer.
-    if t.proc_.exec_steps.load(Ordering::Relaxed) > 0 {
+    if t.trampoline_steps.load(Ordering::Relaxed) > 0 {
         return response;
     }
     let (signo, action) = {

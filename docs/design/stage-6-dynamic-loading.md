@@ -68,6 +68,13 @@ The trampoline's own `mmap(2)` and `mprotect(2)` calls are explicitly
 continued by the Sentry. The staging gate serializes all exec, signal, and file
 mapping transactions.
 
+The authorization counter for those continued calls is stored on the target
+task, not on its shared process. This distinction matters for multithreaded
+runtimes such as Node.js: sibling threads may issue ordinary `mmap(2)` calls
+while one thread is inside the trampoline. A process-wide counter would let a
+sibling consume the trampoline's authorization and leave the target thread
+blocked with a partially materialized mapping.
+
 The reserved signal handler uses `SA_NODEFER`. Virtual exec jumps directly to
 the new image instead of returning through `rt_sigreturn`, so the kernel's
 normal temporary signal mask would otherwise remain installed forever and
@@ -95,6 +102,10 @@ Deliberate divergences:
   implemented.
 - File mappings consume the fixed private mmap arena. Stage 13 enlarged it
   from 256 MiB to a sparse 4 GiB reservation for modern runtimes such as V8.
+- Virtual `execve(2)` reads executable files up to the 128 MiB staging
+  capacity. The final admission check uses the loadable segment data plus the
+  synthesized stack and relocation table, so large binaries such as Node.js
+  are accepted when that actual transaction fits.
 - `munmap(2)` updates the arena allocator but does not remove the host VMA.
   A later anonymous allocation rematerializes fresh pages so old bytes and
   protections cannot leak into the new mapping.

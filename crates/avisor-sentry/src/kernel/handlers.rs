@@ -221,12 +221,13 @@ impl Kernel {
         // its mmap-family calls must REALLY execute (CONTINUE), not receive
         // arena addresses. The staged plan decrements the counter to zero
         // exactly when the trampoline is done (see crate::exec).
-        if t.proc_.exec_steps.load(std::sync::atomic::Ordering::Relaxed) > 0
+        if t.trampoline_steps
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
             && matches!(nr, SYS_MMAP | SYS_MPROTECT | SYS_MUNMAP)
         {
             let left = t
-                .proc_
-                .exec_steps
+                .trampoline_steps
                 .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
                 - 1;
             trace!("exec trampoline syscall {} -> CONTINUE ({left} left)", syscall_name(nr));

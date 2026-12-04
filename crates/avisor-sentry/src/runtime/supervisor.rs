@@ -617,6 +617,7 @@ fn spawn_with_mode(
         virtual_tgid: if managed { 0 } else { 1 },
         virtual_parent_tgid: 0,
         proc_,
+        trampoline_steps: std::sync::atomic::AtomicI64::new(0),
         comm: std::sync::Mutex::new(crate::task::default_comm()),
         keepcaps: AtomicBool::new(false),
         internal: AtomicBool::new(managed),
