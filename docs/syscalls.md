@@ -177,9 +177,10 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `symlink`, `symlinkat`, `link`, `linkat` | 88, 266, 86, 265 | ✅ | Target stored verbatim; hard links confined; `AT_SYMLINK_FOLLOW` refused. |
 | `fsync`, `fdatasync`, `syncfs` | 74, 75, 306 | ✅ | Fid sync via `Tfsync`; `syncfs` is a global `sync(2)`. |
 | `statx` | 332 | 🟡 | `STATX_BASIC_STATS` only (no btime/attributes); `AT_EMPTY_PATH` works. |
+| `statfs`, `fstatfs` | 137, 138 | 🟡 | Gofer-backed paths/fids return the host filesystem's native x86_64 `struct statfs`; synthetic and in-memory filesystems currently report the container root filesystem because they do not enforce independent block quotas. |
 | `readv`, `pread64`, `pwrite64` | 19, 17, 18 | ✅ | Per-iovec reads with the kernel's short-read stop rule; blocking pipe `readv` uses the Stage 14 reactor with copied iovec metadata; positioned I/O is native to 9P. |
 | `select`, `pselect6` | 23, 270 | 🟡 | Shares the pollfd readiness core; except-set never reported; `pselect6` sigmask swapped per the Stage 24 protocol. |
-| `mremap` | 25 | 🟡 | Arena only: shrink in place, grow into adjacent free range, `MREMAP_MAYMOVE` relocates; no `MREMAP_FIXED`. |
+| `mremap` | 25 | 🟡 | Private arena only: shrink stays in place; growth first unmaps the allocator-reserved arena tail and performs a real in-place host `mremap`; `MREMAP_MAYMOVE` falls back to trusted child-side fixed relocation only when the virtual tail is occupied. VMA contents/protections remain kernel-managed and the extended tail is zero-filled; guest-requested `MREMAP_FIXED` remains unsupported. |
 | `memfd_create` | 319 | 🟡 | Anonymous writable MemFile; no hugetlb, no seals. |
 | `uname` | 63 | ✅ | Virtual utsname; nodename/domainname from the container identity since Stage 16 (was `sandbox`/empty). |
 | `sysinfo` | 99 | ✅ | Sandbox uptime, host-derived memory, live task count. |
@@ -211,7 +212,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending` | 13, 14, 127 | 🟡 | Native x86-64 wire layout, toy per-process signal state. |
 | `rt_sigreturn` | 15 | 🔁 | Kernel restores its own unmodified context. |
 | `rt_sigsuspend`, `sigaltstack` | 130, 131 | 🟡 | Suspend uses the Stage 14 reactor with old-mask restoration; alternate-stack metadata is stored but not used for delivery. |
-| `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; scalar and vectored blocking pipe I/O use the Stage 14 reactor with aggregate `PIPE_BUF` atomicity; inherited host descriptors preserve access/status flags; virtual status flags are per slot; no actual advisory locks. |
+| `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; scalar and vectored blocking pipe I/O use the Stage 14 reactor with aggregate `PIPE_BUF` atomicity; inherited host descriptors and virtual files preserve `F_GETFL` access/status flags, including distinct read/write pipe ends; virtual status flags are per slot; no actual advisory locks. |
 | `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, and one pending signal per read; blocking eventfd reads/writes and timerfd/signalfd reads use the Stage 14 reactor; no complete timer clock/flag support. |
 | `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, inherited host descriptors preserve requested read/write readiness, `epoll_pwait` sigmask swapped per the Stage 24 protocol. |
 | `chdir`, `fchdir`, `getcwd`, `umask`, `ioctl` | 80, 81, 79, 95, 16 | 🟡 | Virtual cwd and umask; narrow ioctl subset. |
@@ -249,7 +250,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `lseek` | 8 | ✅ | Sentry-side offset bookkeeping (9P reads are positioned); `SEEK_END` via `Tgetattr`; `lseek(dir,0,SET)` = rewinddir; stdio → `ESPIPE`. |
 | `fstat` | 5 | ✅ | Extended: Gofer fds stat via `Tgetattr` (raw `struct stat` passthrough); stdio unchanged. |
 | `newfstatat` | 262 | ✅ | `AT_EMPTY_PATH` → fstat; path form → `Tgetattr` by path (`AT_SYMLINK_NOFOLLOW` honored). |
-| `readlink`, `readlinkat` | 89, 267 | ✅ | Gofer `Treadlink` (O_PATH + `readlinkat(fd, "")` — never follows the link). |
+| `readlink`, `readlinkat` | 89, 267 | ✅ | Gofer `Treadlink` pins the final component with `O_PATH \| O_NOFOLLOW`, returns native `EINVAL` for an existing non-symlink, then uses `readlinkat(fd, "")` without following an actual link. |
 | `access`, `faccessat`, `faccessat2` | 21, 269, 439 | ✅ | Gofer `Taccess` via `faccessat2` on an `O_PATH` handle (`faccessat2`'s flag argument is ignored for now — documented). |
 | `mkdirat` | 258 | ✅ | Confine-the-parent: `openat2(O_PATH|O_DIRECTORY)` on the parent, then `mkdirat(basename)`. |
 | `unlinkat` | 263 | ✅ | Same pattern; `AT_REMOVEDIR` honored (rmdir). |

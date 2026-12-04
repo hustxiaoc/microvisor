@@ -161,6 +161,10 @@ pub const SYS_READLINK: i32 = 89;
 pub const SYS_NEWFSTATAT: i32 = 262;
 /// `prlimit64(pid, res, new, old)` — glibc queries stack rlimit at startup.
 pub const SYS_PRLIMIT64: i32 = 302;
+/// `statfs(path, struct statfs *)` — filesystem capacity for a path.
+pub const SYS_STATFS: i32 = 137;
+/// `fstatfs(fd, struct statfs *)` — filesystem capacity for an open file.
+pub const SYS_FSTATFS: i32 = 138;
 /// `openat2(dirfd, path, open_how, size)` — used *by the Gofer* (never
 /// expected from the sandbox) for `RESOLVE_IN_ROOT` confinement.
 pub const SYS_OPENAT2: i32 = 437;

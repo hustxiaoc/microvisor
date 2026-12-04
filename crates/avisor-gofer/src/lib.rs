@@ -40,9 +40,7 @@ use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use avisor_abi::p9::{
-    self, MSIZE, Qid, RMessage, TMessage, VERSION, decode_t, encode_r,
-};
+use avisor_abi::p9::{self, MSIZE, Qid, RMessage, TMessage, VERSION, decode_t, encode_r};
 
 /// `RESOLVE_IN_ROOT` (`uapi/linux/openat2.h`): resolve absolute symlinks
 /// against the dirfd and pin `..` beneath it. **0x10** — an earlier revision
@@ -95,7 +93,12 @@ fn confine(root: &Path, read_only: bool) -> io::Result<RawFd> {
             .map_err(|_| io::Error::other("root path contains NUL"))?;
         // SAFETY: `c` is a valid C string; O_PATH|O_DIRECTORY gives a
         // capability-style handle we can resolve against but not read.
-        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -134,16 +137,21 @@ fn confine(root: &Path, read_only: bool) -> io::Result<RawFd> {
 /// interleave safely with the Sentry's own writes to the same file: the
 /// kernel positions every write at the current end of file, so neither side
 /// can overwrite the other's lines.
-static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> =
-    std::sync::OnceLock::new();
+static LOG_FILE: std::sync::OnceLock<std::sync::Mutex<std::fs::File>> = std::sync::OnceLock::new();
 
 /// Route gofer log lines to `path` (append mode; the Sentry's
 /// `set_trace_file` already created/truncated it and calls this in turn).
 pub fn set_log_file(path: &Path) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    LOG_FILE
-        .set(std::sync::Mutex::new(file))
-        .map_err(|_| io::Error::new(io::ErrorKind::AlreadyExists, "gofer log file already installed"))
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    LOG_FILE.set(std::sync::Mutex::new(file)).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "gofer log file already installed",
+        )
+    })
 }
 
 /// Trace-style log line: to the installed log file if there is one,
@@ -154,7 +162,10 @@ fn log_line(msg: &str) {
         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
         let line = format!("avisor-gofer: {msg}\n");
         let _ = guard.write_all(line.as_bytes());
-    } else if std::env::var("RUST_LOG").map(|v| v.contains("trace") || v.contains("debug")).unwrap_or(false) {
+    } else if std::env::var("RUST_LOG")
+        .map(|v| v.contains("trace") || v.contains("debug"))
+        .unwrap_or(false)
+    {
         eprintln!("avisor-gofer: {msg}");
     }
 }
@@ -182,7 +193,11 @@ fn chown_target(id: u32, real: u32) -> io::Result<u32> {
         return Ok(id); // -1: leave unchanged
     }
     if id == 0 {
-        return Ok(if NAMESPACED.load(Ordering::Relaxed) { 0 } else { real });
+        return Ok(if NAMESPACED.load(Ordering::Relaxed) {
+            0
+        } else {
+            real
+        });
     }
     Err(io::Error::from_raw_os_error(libc::EPERM))
 }
@@ -269,8 +284,9 @@ fn mutating(msg: &TMessage) -> bool {
         | TMessage::Rename { .. }
         | TMessage::Link { .. } => true,
         TMessage::Lopen { flags, .. } => {
-            let write_bits = (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)
-                as u32;
+            let write_bits =
+                (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_APPEND)
+                    as u32;
             flags & write_bits != 0
         }
         _ => false,
@@ -298,7 +314,11 @@ fn handle(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) -> R
     }
 }
 
-fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) -> io::Result<RMessage> {
+fn dispatch(
+    msg: TMessage,
+    root_fd: RawFd,
+    fids: &mut HashMap<u32, FidEntry>,
+) -> io::Result<RMessage> {
     match msg {
         TMessage::Version { msize, version } => {
             if version != VERSION {
@@ -314,7 +334,12 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
             fids.insert(
                 fid,
                 FidEntry {
-                    file: open_confined(root_fd, ".", libc::O_PATH as u64 | libc::O_DIRECTORY as u64, 0)?,
+                    file: open_confined(
+                        root_fd,
+                        ".",
+                        libc::O_PATH as u64 | libc::O_DIRECTORY as u64,
+                        0,
+                    )?,
                     path: String::new(),
                 },
             );
@@ -434,6 +459,44 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
             Ok(RMessage::Getattr { stat: bytes })
         }
 
+        TMessage::Statfs { fid, path } => {
+            // Linux statfs(2) reports the filesystem containing a pathname
+            // or open file. Resolve pathname requests through the same
+            // confined O_PATH capability used by getattr so the Sentry
+            // never needs host filesystem access of its own.
+            let file = if path.is_empty() {
+                None
+            } else {
+                Some(open_confined(root_fd, &path, libc::O_PATH as u64, 0)?)
+            };
+            let fd = match file.as_ref() {
+                Some(file) => fd_of(file),
+                None => fd_of(&fid_entry(fids, fid)?.file),
+            };
+            // SAFETY: `statfs` is a valid writable out-buffer and `fd`
+            // names the live confined O_PATH handle or Gofer fid selected
+            // above. fstatfs does not mutate the referenced file.
+            let mut statfs = unsafe { std::mem::zeroed::<libc::statfs>() };
+            // SAFETY: the buffer and descriptor satisfy the invariants
+            // stated above.
+            if unsafe { libc::fstatfs(fd, &mut statfs) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // The ABI protocol intentionally carries the native Linux
+            // x86_64 structure verbatim, matching its existing stat
+            // passthrough. Both processes target the same host ABI.
+            // SAFETY: `statfs` is fully initialized and remains alive while
+            // its complete object representation is copied into the Vec.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &statfs as *const libc::statfs as *const u8,
+                    size_of::<libc::statfs>(),
+                )
+            }
+            .to_vec();
+            Ok(RMessage::Statfs { statfs: bytes })
+        }
+
         TMessage::Readdir { fid, offset, count } => {
             let entry = fid_entry(fids, fid)?;
             let fd = fd_of(&entry.file);
@@ -462,15 +525,25 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
                 libc::O_PATH as u64 | libc::O_NOFOLLOW as u64,
                 0,
             )?;
+            let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `f` owns a live O_PATH descriptor and `stat` points to
+            // writable storage large enough for one host `struct stat`.
+            if unsafe { libc::fstat(fd_of(&f), stat.as_mut_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: a successful fstat initialized the complete structure.
+            let stat = unsafe { stat.assume_init() };
+            if stat.st_mode & libc::S_IFMT != libc::S_IFLNK {
+                // Linux pathname readlink(2) returns EINVAL when the path
+                // exists but is not a symlink. Empty-path readlinkat on an
+                // O_PATH descriptor instead returns ENOENT on some kernels;
+                // translating here preserves the guest-visible pathname ABI.
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            }
             let mut buf = vec![0u8; 4096];
             // SAFETY: buf valid; AT_EMPTY_PATH makes the fd the target.
             let n = unsafe {
-                libc::readlinkat(
-                    fd_of(&f),
-                    c"".as_ptr(),
-                    buf.as_mut_ptr().cast(),
-                    buf.len(),
-                )
+                libc::readlinkat(fd_of(&f), c"".as_ptr(), buf.as_mut_ptr().cast(), buf.len())
             };
             if n < 0 {
                 return Err(io::Error::last_os_error());
@@ -537,7 +610,14 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
             Ok(RMessage::Symlink)
         }
 
-        TMessage::Setattr { fid, mask, mode, uid, gid, size } => {
+        TMessage::Setattr {
+            fid,
+            mask,
+            mode,
+            uid,
+            gid,
+            size,
+        } => {
             let entry = fid_entry(fids, fid)?;
             let fd = fd_of(&entry.file);
             // Each selected field maps to one host syscall on the pinned fd.
@@ -575,7 +655,15 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
             Ok(RMessage::Setattr)
         }
 
-        TMessage::SetattrPath { path, nofollow, mask, mode, uid, gid, size } => {
+        TMessage::SetattrPath {
+            path,
+            nofollow,
+            mask,
+            mode,
+            uid,
+            gid,
+            size,
+        } => {
             let nl = nofollow != 0;
             // Mode/ownership: open the parent confined and apply the change
             // by name. `nofollow` selects AT_SYMLINK_NOFOLLOW (lchmod on a
@@ -585,10 +673,16 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
             {
                 let (parent, base) = split_parent(&path);
                 let pfd = open_parent(root_fd, parent)?;
-                let at_flags = if nl { avisor_abi::AT_SYMLINK_NOFOLLOW } else { 0 } as i32;
+                let at_flags = if nl {
+                    avisor_abi::AT_SYMLINK_NOFOLLOW
+                } else {
+                    0
+                } as i32;
                 // SAFETY: pfd is a confined directory handle; base has no slashes.
                 if mask & avisor_abi::p9::SETATTR_MODE != 0 {
-                    let ret = unsafe { libc::fchmodat(fd_of(&pfd), base.as_ptr(), mode as libc::mode_t, at_flags) };
+                    let ret = unsafe {
+                        libc::fchmodat(fd_of(&pfd), base.as_ptr(), mode as libc::mode_t, at_flags)
+                    };
                     if ret < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -605,7 +699,8 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
                         u32::MAX
                     };
                     // SAFETY: as above; -1 fields leave the ownership unchanged.
-                    let ret = unsafe { libc::fchownat(fd_of(&pfd), base.as_ptr(), uid, gid, at_flags) };
+                    let ret =
+                        unsafe { libc::fchownat(fd_of(&pfd), base.as_ptr(), uid, gid, at_flags) };
                     if ret < 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -673,7 +768,13 @@ fn dispatch(msg: TMessage, root_fd: RawFd, fids: &mut HashMap<u32, FidEntry>) ->
             // symlink unless AT_SYMLINK_FOLLOW is passed — we pass 0,
             // matching linkat(2) defaults.
             let ret = unsafe {
-                libc::linkat(fd_of(&opfd), obase.as_ptr(), fd_of(&npfd), nbase.as_ptr(), 0)
+                libc::linkat(
+                    fd_of(&opfd),
+                    obase.as_ptr(),
+                    fd_of(&npfd),
+                    nbase.as_ptr(),
+                    0,
+                )
             };
             if ret < 0 {
                 return Err(io::Error::last_os_error());
@@ -780,13 +881,7 @@ fn read_frame(sock: RawFd) -> io::Result<Option<(u8, u16, Vec<u8>)>> {
     let mut got = 0;
     while got < 4 {
         // SAFETY: header[got..] is valid writable memory.
-        let n = unsafe {
-            libc::read(
-                sock,
-                header[got..].as_mut_ptr().cast(),
-                4 - got,
-            )
-        };
+        let n = unsafe { libc::read(sock, header[got..].as_mut_ptr().cast(), 4 - got) };
         if n == 0 {
             return Ok(None); // EOF
         }

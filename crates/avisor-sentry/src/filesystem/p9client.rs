@@ -39,9 +39,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-use avisor_abi::p9::{
-    self, MSIZE, RMessage, TMessage, VERSION, decode_r, encode_t,
-};
+use avisor_abi::p9::{self, MSIZE, RMessage, TMessage, VERSION, decode_r, encode_t};
 
 /// The transport behind a [`P9Client`]; see the module docs for why both
 /// modes exist.
@@ -106,7 +104,11 @@ pub struct OpenFile {
 impl OpenFile {
     /// Bind a successfully opened fid to the clunk queue that will release it.
     pub(crate) fn new(fid: u32, clunk_tx: &tokio::sync::mpsc::UnboundedSender<u32>) -> Arc<Self> {
-        Arc::new(Self { fid, offset: Mutex::new(0), clunk_tx: clunk_tx.clone() })
+        Arc::new(Self {
+            fid,
+            offset: Mutex::new(0),
+            clunk_tx: clunk_tx.clone(),
+        })
     }
 
     /// A description with no drainer behind it (unit tests only): the channel
@@ -114,7 +116,11 @@ impl OpenFile {
     #[cfg(test)]
     pub(crate) fn detached(fid: u32) -> Arc<Self> {
         let (clunk_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        Arc::new(Self { fid, offset: Mutex::new(0), clunk_tx })
+        Arc::new(Self {
+            fid,
+            offset: Mutex::new(0),
+            clunk_tx,
+        })
     }
 }
 
@@ -255,7 +261,11 @@ impl P9Client {
     // -----------------------------------------------------------------
 
     /// `Tgetattr` by path, blocking wire (spawn-time mount classification).
-    pub(crate) fn getattr_path_blocking(&mut self, path: &str, nofollow: bool) -> io::Result<Vec<u8>> {
+    pub(crate) fn getattr_path_blocking(
+        &mut self,
+        path: &str,
+        nofollow: bool,
+    ) -> io::Result<Vec<u8>> {
         match self.transact_blocking(&TMessage::Getattr {
             fid: u32::MAX,
             path: root_wart(path),
@@ -295,7 +305,11 @@ impl P9Client {
         let mut out = Vec::new();
         let mut offset = 0u64;
         loop {
-            let chunk = match self.transact_blocking(&TMessage::Read { fid, offset, count: 1024 * 1024 })? {
+            let chunk = match self.transact_blocking(&TMessage::Read {
+                fid,
+                offset,
+                count: 1024 * 1024,
+            })? {
                 RMessage::Read { data } => data,
                 other => return Err(io::Error::other(format!("bad read reply: {other:?}"))),
             };
@@ -321,12 +335,15 @@ impl P9Client {
     /// file's qid (whose type tells files from directories).
     pub async fn lopen(&mut self, path: &str, flags: u32, mode: u32) -> io::Result<(u32, p9::Qid)> {
         let fid = self.alloc_fid();
-        match self.transact(&TMessage::Lopen {
-            fid,
-            path: path.into(),
-            flags,
-            mode,
-        }).await? {
+        match self
+            .transact(&TMessage::Lopen {
+                fid,
+                path: path.into(),
+                flags,
+                mode,
+            })
+            .await?
+        {
             RMessage::Lopen { qid, .. } => Ok((fid, qid)),
             other => Err(io::Error::other(format!("bad lopen reply: {other:?}"))),
         }
@@ -334,7 +351,10 @@ impl P9Client {
 
     /// `Tread`: positioned read.
     pub async fn read(&mut self, fid: u32, offset: u64, count: u32) -> io::Result<Vec<u8>> {
-        match self.transact(&TMessage::Read { fid, offset, count }).await? {
+        match self
+            .transact(&TMessage::Read { fid, offset, count })
+            .await?
+        {
             RMessage::Read { data } => Ok(data),
             other => Err(io::Error::other(format!("bad read reply: {other:?}"))),
         }
@@ -342,11 +362,14 @@ impl P9Client {
 
     /// `Twrite`: positioned write; returns bytes written.
     pub async fn write(&mut self, fid: u32, offset: u64, data: &[u8]) -> io::Result<u32> {
-        match self.transact(&TMessage::Write {
-            fid,
-            offset,
-            data: data.to_vec(),
-        }).await? {
+        match self
+            .transact(&TMessage::Write {
+                fid,
+                offset,
+                data: data.to_vec(),
+            })
+            .await?
+        {
             RMessage::Write { count } => Ok(count),
             other => Err(io::Error::other(format!("bad write reply: {other:?}"))),
         }
@@ -363,11 +386,14 @@ impl P9Client {
 
     /// `Tgetattr` by fid.
     pub async fn getattr_fid(&mut self, fid: u32) -> io::Result<Vec<u8>> {
-        match self.transact(&TMessage::Getattr {
-            fid,
-            path: String::new(),
-            nofollow: false,
-        }).await? {
+        match self
+            .transact(&TMessage::Getattr {
+                fid,
+                path: String::new(),
+                nofollow: false,
+            })
+            .await?
+        {
             RMessage::Getattr { stat } => Ok(stat),
             other => Err(io::Error::other(format!("bad getattr reply: {other:?}"))),
         }
@@ -375,19 +401,60 @@ impl P9Client {
 
     /// `Tgetattr` by path.
     pub async fn getattr_path(&mut self, path: &str, nofollow: bool) -> io::Result<Vec<u8>> {
-        match self.transact(&TMessage::Getattr {
-            fid: u32::MAX,
-            path: root_wart(path),
-            nofollow,
-        }).await? {
+        match self
+            .transact(&TMessage::Getattr {
+                fid: u32::MAX,
+                path: root_wart(path),
+                nofollow,
+            })
+            .await?
+        {
             RMessage::Getattr { stat } => Ok(stat),
             other => Err(io::Error::other(format!("bad getattr reply: {other:?}"))),
         }
     }
 
+    /// `Tstatfs` by fid, returning the native Linux x86_64 `struct statfs`.
+    ///
+    /// The Gofer calls `fstatfs(2)` on the host descriptor bound to `fid`.
+    /// A missing fid is returned as the Gofer's `EBADF`.
+    pub async fn statfs_fid(&mut self, fid: u32) -> io::Result<Vec<u8>> {
+        match self
+            .transact(&TMessage::Statfs {
+                fid,
+                path: String::new(),
+            })
+            .await?
+        {
+            RMessage::Statfs { statfs } => Ok(statfs),
+            other => Err(io::Error::other(format!("bad statfs reply: {other:?}"))),
+        }
+    }
+
+    /// `Tstatfs` by confined root-relative path.
+    ///
+    /// The Gofer resolves `path` with `openat2(RESOLVE_IN_ROOT)` and performs
+    /// `fstatfs(2)` on the resulting `O_PATH` handle. The returned bytes are
+    /// the native Linux x86_64 `struct statfs`.
+    pub async fn statfs_path(&mut self, path: &str) -> io::Result<Vec<u8>> {
+        match self
+            .transact(&TMessage::Statfs {
+                fid: u32::MAX,
+                path: root_wart(path),
+            })
+            .await?
+        {
+            RMessage::Statfs { statfs } => Ok(statfs),
+            other => Err(io::Error::other(format!("bad statfs reply: {other:?}"))),
+        }
+    }
+
     /// `Treaddir`: raw host `getdents64` records from cookie `offset`.
     pub async fn readdir(&mut self, fid: u32, offset: u64, count: u32) -> io::Result<Vec<u8>> {
-        match self.transact(&TMessage::Readdir { fid, offset, count }).await? {
+        match self
+            .transact(&TMessage::Readdir { fid, offset, count })
+            .await?
+        {
             RMessage::Readdir { data } => Ok(data),
             other => Err(io::Error::other(format!("bad readdir reply: {other:?}"))),
         }
@@ -395,7 +462,10 @@ impl P9Client {
 
     /// `Treadlink`.
     pub async fn readlink(&mut self, path: &str) -> io::Result<String> {
-        match self.transact(&TMessage::Readlink { path: path.into() }).await? {
+        match self
+            .transact(&TMessage::Readlink { path: path.into() })
+            .await?
+        {
             RMessage::Readlink { target } => Ok(target),
             other => Err(io::Error::other(format!("bad readlink reply: {other:?}"))),
         }
@@ -403,10 +473,13 @@ impl P9Client {
 
     /// `Taccess`.
     pub async fn access(&mut self, path: &str, mode: u32) -> io::Result<()> {
-        match self.transact(&TMessage::Access {
-            path: path.into(),
-            mode,
-        }).await? {
+        match self
+            .transact(&TMessage::Access {
+                path: path.into(),
+                mode,
+            })
+            .await?
+        {
             RMessage::Access => Ok(()),
             other => Err(io::Error::other(format!("bad access reply: {other:?}"))),
         }
@@ -414,10 +487,13 @@ impl P9Client {
 
     /// `Tmkdir`.
     pub async fn mkdir(&mut self, path: &str, mode: u32) -> io::Result<()> {
-        match self.transact(&TMessage::Mkdir {
-            path: path.into(),
-            mode,
-        }).await? {
+        match self
+            .transact(&TMessage::Mkdir {
+                path: path.into(),
+                mode,
+            })
+            .await?
+        {
             RMessage::Mkdir => Ok(()),
             other => Err(io::Error::other(format!("bad mkdir reply: {other:?}"))),
         }
@@ -425,10 +501,13 @@ impl P9Client {
 
     /// `Tunlinkat`.
     pub async fn unlinkat(&mut self, path: &str, flags: u32) -> io::Result<()> {
-        match self.transact(&TMessage::Unlinkat {
-            path: path.into(),
-            flags,
-        }).await? {
+        match self
+            .transact(&TMessage::Unlinkat {
+                path: path.into(),
+                flags,
+            })
+            .await?
+        {
             RMessage::Unlinkat => Ok(()),
             other => Err(io::Error::other(format!("bad unlinkat reply: {other:?}"))),
         }
@@ -436,10 +515,13 @@ impl P9Client {
 
     /// `Tsymlink`: create `path` pointing at `target`.
     pub async fn symlink(&mut self, target: &str, path: &str) -> io::Result<()> {
-        match self.transact(&TMessage::Symlink {
-            target: target.into(),
-            path: path.into(),
-        }).await? {
+        match self
+            .transact(&TMessage::Symlink {
+                target: target.into(),
+                path: path.into(),
+            })
+            .await?
+        {
             RMessage::Symlink => Ok(()),
             other => Err(io::Error::other(format!("bad symlink reply: {other:?}"))),
         }
@@ -455,7 +537,17 @@ impl P9Client {
         gid: u32,
         size: u64,
     ) -> io::Result<()> {
-        match self.transact(&TMessage::Setattr { fid, mask, mode, uid, gid, size }).await? {
+        match self
+            .transact(&TMessage::Setattr {
+                fid,
+                mask,
+                mode,
+                uid,
+                gid,
+                size,
+            })
+            .await?
+        {
             RMessage::Setattr => Ok(()),
             other => Err(io::Error::other(format!("bad setattr reply: {other:?}"))),
         }
@@ -463,23 +555,34 @@ impl P9Client {
 
     /// `TsetattrPath`: path-based chmod/chown/truncate, confined in the Gofer.
     pub async fn setattr_path(&mut self, path: &str, a: &PathSetattr) -> io::Result<()> {
-        match self.transact(&TMessage::SetattrPath {
-            path: path.into(),
-            nofollow: u8::from(a.nofollow),
-            mask: a.mask,
-            mode: a.mode,
-            uid: a.uid,
-            gid: a.gid,
-            size: a.size,
-        }).await? {
+        match self
+            .transact(&TMessage::SetattrPath {
+                path: path.into(),
+                nofollow: u8::from(a.nofollow),
+                mask: a.mask,
+                mode: a.mode,
+                uid: a.uid,
+                gid: a.gid,
+                size: a.size,
+            })
+            .await?
+        {
             RMessage::SetattrPath => Ok(()),
-            other => Err(io::Error::other(format!("bad setattr-path reply: {other:?}"))),
+            other => Err(io::Error::other(format!(
+                "bad setattr-path reply: {other:?}"
+            ))),
         }
     }
 
     /// `Tfsync` on an open fid (`datasync` selects fdatasync).
     pub async fn fsync(&mut self, fid: u32, datasync: bool) -> io::Result<()> {
-        match self.transact(&TMessage::Fsync { fid, datasync: u8::from(datasync) }).await? {
+        match self
+            .transact(&TMessage::Fsync {
+                fid,
+                datasync: u8::from(datasync),
+            })
+            .await?
+        {
             RMessage::Fsync => Ok(()),
             other => Err(io::Error::other(format!("bad fsync reply: {other:?}"))),
         }
@@ -487,11 +590,14 @@ impl P9Client {
 
     /// `Trename`: `renameat2(2)` between two root-relative paths.
     pub async fn rename(&mut self, old: &str, new: &str, flags: u32) -> io::Result<()> {
-        match self.transact(&TMessage::Rename {
-            old: old.into(),
-            new: new.into(),
-            flags,
-        }).await? {
+        match self
+            .transact(&TMessage::Rename {
+                old: old.into(),
+                new: new.into(),
+                flags,
+            })
+            .await?
+        {
             RMessage::Rename => Ok(()),
             other => Err(io::Error::other(format!("bad rename reply: {other:?}"))),
         }
@@ -499,7 +605,13 @@ impl P9Client {
 
     /// `Tlink`: hard link `old` to `new`, both root-relative.
     pub async fn link(&mut self, old: &str, new: &str) -> io::Result<()> {
-        match self.transact(&TMessage::Link { old: old.into(), new: new.into() }).await? {
+        match self
+            .transact(&TMessage::Link {
+                old: old.into(),
+                new: new.into(),
+            })
+            .await?
+        {
             RMessage::Link => Ok(()),
             other => Err(io::Error::other(format!("bad link reply: {other:?}"))),
         }
@@ -575,7 +687,11 @@ impl Drop for P9Client {
 /// (root-relative "") travels as "." — the Gofer's open_confined maps "." to
 /// the root itself.
 fn root_wart(path: &str) -> String {
-    if path.is_empty() { ".".into() } else { path.into() }
+    if path.is_empty() {
+        ".".into()
+    } else {
+        path.into()
+    }
 }
 
 /// Read one response frame on the blocking wire: returns (type, tag, body).

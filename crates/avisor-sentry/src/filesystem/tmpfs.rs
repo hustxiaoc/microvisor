@@ -248,7 +248,11 @@ impl Tmpfs {
         let TmpfsKind::Dir(nchildren) = &nparent.kind else {
             return Err(errno::ENOTDIR);
         };
-        let node = ochildren.lock().unwrap().remove(&oname).ok_or(errno::ENOENT)?;
+        let node = ochildren
+            .lock()
+            .unwrap()
+            .remove(&oname)
+            .ok_or(errno::ENOENT)?;
         nchildren.lock().unwrap().insert(nname, node);
         Ok(())
     }
@@ -299,7 +303,7 @@ impl Default for Tmpfs {
 
 use crate::child_mem;
 use crate::fs::FdEntry;
-use crate::handlers::{errno_of, Kernel};
+use crate::handlers::{Kernel, errno_of};
 use crate::seccomp::Response;
 use crate::task::Task;
 
@@ -323,22 +327,21 @@ pub fn stat_of(node: &TmpfsNode) -> Vec<u8> {
     }
     // SAFETY: reading the bytes of a valid struct stat.
     unsafe {
-        std::slice::from_raw_parts(&st as *const libc::stat as *const u8, size_of::<libc::stat>())
+        std::slice::from_raw_parts(
+            &st as *const libc::stat as *const u8,
+            size_of::<libc::stat>(),
+        )
     }
     .to_vec()
 }
 
 /// `openat` landing in a tmpfs: create-or-open a file, or open a directory.
-pub fn open(
-    _k: &Kernel,
-    t: &Task,
-    fs: Arc<Tmpfs>,
-    rel: &str,
-    flags: u32,
-    mode: u32,
-) -> Response {
+pub fn open(_k: &Kernel, t: &Task, fs: Arc<Tmpfs>, rel: &str, flags: u32, mode: u32) -> Response {
     let cloexec = flags & avisor_abi::poll::O_CLOEXEC != 0;
-    let status = flags & (avisor_abi::poll::O_NONBLOCK | avisor_abi::poll::O_APPEND);
+    // F_GETFL reports the immutable access mode together with mutable status
+    // flags. Keep all three even though tmpfs performs access checks itself.
+    let status = flags
+        & (libc::O_ACCMODE as u32 | avisor_abi::poll::O_NONBLOCK | avisor_abi::poll::O_APPEND);
     let accmode = flags & 0o3;
     let node = match fs.lookup(rel) {
         Ok(Some(n)) => n,
@@ -365,7 +368,11 @@ pub fn open(
                 return Response::ReturnErrno(errno::EISDIR);
             }
             let fd = t.proc_.files.lock().unwrap().install_flags(
-                FdEntry::TmpfsDir { fs_id: fs.id, node, desc: Arc::new(Mutex::new(0)) },
+                FdEntry::TmpfsDir {
+                    fs_id: fs.id,
+                    node,
+                    desc: Arc::new(Mutex::new(0)),
+                },
                 cloexec,
                 status,
             );
@@ -376,7 +383,11 @@ pub fn open(
                 content.lock().unwrap().clear();
             }
             let fd = t.proc_.files.lock().unwrap().install_flags(
-                FdEntry::TmpfsFile { fs_id: fs.id, node, desc: Arc::new(Mutex::new(0)) },
+                FdEntry::TmpfsFile {
+                    fs_id: fs.id,
+                    node,
+                    desc: Arc::new(Mutex::new(0)),
+                },
                 cloexec,
                 status,
             );

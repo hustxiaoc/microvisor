@@ -29,6 +29,10 @@
 
 /// `Rlerror`: the universal failure response (`linux/9p.h: P9_RLERROR`).
 pub const R_LERROR: u8 = 7;
+/// `Tstatfs`/`Rstatfs` use their 9P2000.L message numbers. This teaching
+/// protocol additionally permits a confined path when no fid is available.
+pub const T_STATFS: u8 = 8;
+pub const R_STATFS: u8 = 9;
 pub const T_GETATTR: u8 = 24;
 pub const R_GETATTR: u8 = 25;
 pub const T_READLINK: u8 = 22;
@@ -98,15 +102,31 @@ pub enum TMessage {
     /// Attach `fid` to the sandbox root.
     Attach { fid: u32 },
     /// Open (or create) a root-relative path; binds the result to `fid`.
-    Lopen { fid: u32, path: String, flags: u32, mode: u32 },
+    Lopen {
+        fid: u32,
+        path: String,
+        flags: u32,
+        mode: u32,
+    },
     /// Positioned read.
     Read { fid: u32, offset: u64, count: u32 },
     /// Positioned write.
-    Write { fid: u32, offset: u64, data: Vec<u8> },
+    Write {
+        fid: u32,
+        offset: u64,
+        data: Vec<u8>,
+    },
     /// Drop a fid (close).
     Clunk { fid: u32 },
     /// Stat: by fid when `path` is empty, else by root-relative path.
-    Getattr { fid: u32, path: String, nofollow: bool },
+    Getattr {
+        fid: u32,
+        path: String,
+        nofollow: bool,
+    },
+    /// Filesystem statistics: by fid when `path` is empty, otherwise by a
+    /// confined root-relative path.
+    Statfs { fid: u32, path: String },
     /// Directory read: host `getdents64` records starting at cookie `offset`.
     Readdir { fid: u32, offset: u64, count: u32 },
     /// Read a symlink's target by root-relative path.
@@ -125,15 +145,34 @@ pub enum TMessage {
     /// `AT_EMPTY_PATH` variants that accept them (mode changes on O_PATH
     /// fds are unsupported by the kernel before 6.6 — path-based callers
     /// use [`TMessage::SetattrPath`]).
-    Setattr { fid: u32, mask: u32, mode: u32, uid: u32, gid: u32, size: u64 },
+    Setattr {
+        fid: u32,
+        mask: u32,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        size: u64,
+    },
     /// Path-based `fchmodat`/`fchownat`/`truncate` confined to the root:
     /// the Gofer opens the parent and applies the change (`nofollow` selects
     /// `AT_SYMLINK_NOFOLLOW`; `size` opens the object writable instead).
-    SetattrPath { path: String, nofollow: u8, mask: u32, mode: u32, uid: u32, gid: u32, size: u64 },
+    SetattrPath {
+        path: String,
+        nofollow: u8,
+        mask: u32,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        size: u64,
+    },
     /// `fsync`/`fdatasync` on an open fid (`datasync` selects the syscall).
     Fsync { fid: u32, datasync: u8 },
     /// `renameat2(2)` between two root-relative paths (`flags`: RENAME_*).
-    Rename { old: String, new: String, flags: u32 },
+    Rename {
+        old: String,
+        new: String,
+        flags: u32,
+    },
     /// `linkat(2)`: hard link `old` (existing) to `new`, both root-relative.
     Link { old: String, new: String },
 }
@@ -147,17 +186,39 @@ pub const SETATTR_SIZE: u32 = 0x8;
 /// Responses (Gofer → Sentry). Failures are [`RMessage::LError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RMessage {
-    Version { msize: u32, version: String },
-    Attach { qid: Qid },
-    Lopen { qid: Qid, iounit: u32 },
-    Read { data: Vec<u8> },
-    Write { count: u32 },
+    Version {
+        msize: u32,
+        version: String,
+    },
+    Attach {
+        qid: Qid,
+    },
+    Lopen {
+        qid: Qid,
+        iounit: u32,
+    },
+    Read {
+        data: Vec<u8>,
+    },
+    Write {
+        count: u32,
+    },
     Clunk,
     /// The raw 144-byte x86_64 `struct stat`.
-    Getattr { stat: Vec<u8> },
+    Getattr {
+        stat: Vec<u8>,
+    },
+    /// The raw x86_64 `struct statfs`.
+    Statfs {
+        statfs: Vec<u8>,
+    },
     /// Raw host `getdents64` records (possibly empty at end of directory).
-    Readdir { data: Vec<u8> },
-    Readlink { target: String },
+    Readdir {
+        data: Vec<u8>,
+    },
+    Readlink {
+        target: String,
+    },
     Access,
     Mkdir,
     Unlinkat,
@@ -168,7 +229,9 @@ pub enum RMessage {
     Rename,
     Link,
     /// Failure with a positive errno.
-    LError { errno: u32 },
+    LError {
+        errno: u32,
+    },
 }
 
 /// Codec errors: malformed frames are protocol violations and kill the
@@ -337,7 +400,12 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             e.u32(*fid);
             T_ATTACH
         }
-        TMessage::Lopen { fid, path, flags, mode } => {
+        TMessage::Lopen {
+            fid,
+            path,
+            flags,
+            mode,
+        } => {
             e.u32(*fid);
             e.string(path);
             e.u32(*flags);
@@ -361,11 +429,20 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             e.u32(*fid);
             T_CLUNK
         }
-        TMessage::Getattr { fid, path, nofollow } => {
+        TMessage::Getattr {
+            fid,
+            path,
+            nofollow,
+        } => {
             e.u32(*fid);
             e.u8(u8::from(*nofollow));
             e.string(path);
             T_GETATTR
+        }
+        TMessage::Statfs { fid, path } => {
+            e.u32(*fid);
+            e.string(path);
+            T_STATFS
         }
         TMessage::Readdir { fid, offset, count } => {
             e.u32(*fid);
@@ -397,7 +474,14 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             e.string(path);
             T_SYMLINK
         }
-        TMessage::Setattr { fid, mask, mode, uid, gid, size } => {
+        TMessage::Setattr {
+            fid,
+            mask,
+            mode,
+            uid,
+            gid,
+            size,
+        } => {
             e.u32(*fid);
             e.u32(*mask);
             e.u32(*mode);
@@ -406,7 +490,15 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             e.u64(*size);
             T_SETATTR
         }
-        TMessage::SetattrPath { path, nofollow, mask, mode, uid, gid, size } => {
+        TMessage::SetattrPath {
+            path,
+            nofollow,
+            mask,
+            mode,
+            uid,
+            gid,
+            size,
+        } => {
             e.string(path);
             e.u8(*nofollow);
             e.u32(*mask);
@@ -471,6 +563,10 @@ pub fn decode_t(msg_type: u8, body: &[u8]) -> Result<TMessage, P9Error> {
         T_GETATTR => TMessage::Getattr {
             fid: d.u32()?,
             nofollow: d.u8()? != 0,
+            path: d.string()?,
+        },
+        T_STATFS => TMessage::Statfs {
+            fid: d.u32()?,
             path: d.string()?,
         },
         T_READDIR => TMessage::Readdir {
@@ -561,6 +657,10 @@ pub fn encode_r(tag: u16, msg: &RMessage) -> Vec<u8> {
             e.bytes(stat);
             R_GETATTR
         }
+        RMessage::Statfs { statfs } => {
+            e.bytes(statfs);
+            R_STATFS
+        }
         RMessage::Readdir { data } => {
             e.u32(data.len() as u32);
             e.bytes(data);
@@ -612,6 +712,7 @@ pub fn decode_r(msg_type: u8, body: &[u8]) -> Result<RMessage, P9Error> {
         R_WRITE => RMessage::Write { count: d.u32()? },
         R_CLUNK => RMessage::Clunk,
         R_GETATTR => RMessage::Getattr { stat: d.rest() },
+        R_STATFS => RMessage::Statfs { statfs: d.rest() },
         R_READDIR => {
             let len = d.u32()? as usize;
             let mut data = d.rest();
@@ -677,6 +778,10 @@ mod tests {
             path: "etc".into(),
             nofollow: true,
         });
+        roundtrip_t(TMessage::Statfs {
+            fid: u32::MAX,
+            path: "var/cache/apt".into(),
+        });
         roundtrip_t(TMessage::Unlinkat {
             path: "tmp/x".into(),
             flags: 0x200,
@@ -693,7 +798,10 @@ mod tests {
             gid: 1000,
             size: 4096,
         });
-        roundtrip_t(TMessage::Fsync { fid: 9, datasync: 1 });
+        roundtrip_t(TMessage::Fsync {
+            fid: 9,
+            datasync: 1,
+        });
         roundtrip_t(TMessage::SetattrPath {
             path: "etc/motd".into(),
             nofollow: 0,
@@ -731,6 +839,9 @@ mod tests {
             },
             RMessage::Read {
                 data: b"data".to_vec(),
+            },
+            RMessage::Statfs {
+                statfs: vec![0; 120],
             },
             RMessage::LError { errno: 2 },
         ] {

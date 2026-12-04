@@ -94,6 +94,13 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   confinement pattern as Stage 2's `mkdir`/`unlink`.
 - **`statx` reports `STATX_BASIC_STATS` only** — no birth time, no
   attributes (several real filesystems do the same).
+- **`statfs` and `fstatfs` preserve the Sentry/Gofer boundary.** The Gofer
+  resolves pathname requests with a confined `O_PATH` handle and calls
+  `fstatfs(2)`; fid requests operate on the Gofer's existing open file.
+  Synthetic mounts and in-Sentry files currently report the container root
+  filesystem because those teaching implementations enforce no independent
+  block quota. This intentionally differs from Linux tmpfs, which reports
+  mount-specific capacity and a tmpfs magic value.
 - **Advisory locking is a stub.** `flock` and the `fcntl` lock commands
   succeed without locking (carried over from Stage 4, now explicit).
 - **`chmod` never applies the umask** (matching Linux); `mkdir`/`open` with
@@ -151,9 +158,13 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   read/write/`ftruncate` work, dup/fork share content; `MFD_HUGETLB` and
   seals are refused (`F_ADD_SEALS` → `EINVAL`), matching a memfd without
   `MFD_ALLOW_SEALING` closely enough for glibc's probes.
-- **`mremap` is arena-only**: shrink frees the tail, grow takes the adjacent
-  free range when possible, `MREMAP_MAYMOVE` relocates via a child-memory
-  copy; `MREMAP_FIXED` is refused.
+- **`mremap` is private-arena-only**: shrink frees the tail. Growth first
+  reserves adjacent virtual space, removes the loader's host-side arena
+  reservation for that tail, and executes a real in-place host `mremap`.
+  `MREMAP_MAYMOVE` uses a trusted child-side fixed relocation only when the
+  adjacent virtual range is occupied. Both paths preserve VMA contents and
+  protections and create a zero-filled extension. Guest-requested
+  `MREMAP_FIXED` is refused.
 - **`select`/`pselect6` share the pollfd readiness core**; the except set is
   never reported (no OOB data exists), and `pselect6`'s sigmask is swapped
   and restored per the Stage 24 protocol.

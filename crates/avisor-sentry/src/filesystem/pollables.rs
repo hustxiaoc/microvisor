@@ -27,11 +27,11 @@ use avisor_netstack::NetStack;
 use crate::child_mem;
 use crate::fs::{
     EpollInterest, EpollState, EventFdState, Expiry, FdEntry, FdSlot, FdTable, MemFileState,
-    SignalFdState, TimerFdState, UnixAncillary, UnixCredentials, UnixDatagramEndpoint,
-    UnixDatagramPacket, UnixDatagramQueue, UnixStreamEndpoint, PIPE_CAPACITY,
-    UNIX_DATAGRAM_CAPACITY, UNIX_STREAM_CAPACITY,
+    PIPE_CAPACITY, SignalFdState, TimerFdState, UNIX_DATAGRAM_CAPACITY, UNIX_STREAM_CAPACITY,
+    UnixAncillary, UnixCredentials, UnixDatagramEndpoint, UnixDatagramPacket, UnixDatagramQueue,
+    UnixStreamEndpoint,
 };
-use crate::handlers::{errno_of, Kernel};
+use crate::handlers::{Kernel, errno_of};
 use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
 use crate::signal::WaitMaskSwap;
@@ -180,21 +180,13 @@ impl PendingPipeRead {
     /// Buffered data and EOF win over a simultaneously pending signal.
     /// `EINTR` is returned only while the queue is empty and writers remain.
     pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
-        match pipe_read_snapshot(
-            &self.task,
-            self.fd,
-            &self.endpoint,
-            &self.output,
-        ) {
-            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+        match pipe_read_snapshot(&self.task, self.fd, &self.endpoint, &self.output) {
+            PipeSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(
-                    &self.task,
-                    Response::ReturnErrno(errno::EINTR),
-                ).await,
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR))
+                    .await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -238,10 +230,9 @@ impl PendingPipeWrite {
             (snapshot, *written)
         };
         match snapshot {
-            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+            PipeSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => {
                 let response = if written > 0 {
                     Response::ReturnValue(written as i64)
@@ -288,15 +279,12 @@ impl PendingPollableRead {
     /// selected by signalfd is readiness, not a deliverable interruption.
     pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match pollable_read_snapshot(&self.task, self.fd, &self.state, &self.output) {
-            PollableSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+            PollableSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PollableSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(
-                    &self.task,
-                    Response::ReturnErrno(errno::EINTR),
-                ).await,
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR))
+                    .await,
             ),
             PollableSnapshot::Pending => None,
         }
@@ -342,15 +330,12 @@ impl PendingUnixStreamRead {
             &self.output,
             self.message.as_ref(),
         ) {
-            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+            PipeSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(
-                    &self.task,
-                    Response::ReturnErrno(errno::EINTR),
-                ).await,
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR))
+                    .await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -400,15 +385,12 @@ impl PendingUnixDatagramRead {
             self.source_output,
             self.message.as_ref(),
         ) {
-            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+            PipeSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(
-                    &self.task,
-                    Response::ReturnErrno(errno::EINTR),
-                ).await,
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR))
+                    .await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -444,15 +426,12 @@ impl PendingUnixDatagramWrite {
             &self.data,
             &self.ancillary,
         ) {
-            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+            PipeSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(
-                    &self.task,
-                    Response::ReturnErrno(errno::EINTR),
-                ).await,
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR))
+                    .await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -474,15 +453,12 @@ impl PendingUnixStreamWrite {
             &self.data,
             self.ancillary.as_ref(),
         ) {
-            PipeSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+            PipeSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PipeSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(
-                    &self.task,
-                    Response::ReturnErrno(errno::EINTR),
-                ).await,
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR))
+                    .await,
             ),
             PipeSnapshot::Pending => None,
         }
@@ -498,15 +474,12 @@ impl PendingEventFdWrite {
     /// Attempt one eventfd counter addition without sleeping.
     pub async fn poll(&self, _kernel: &Kernel) -> Option<Response> {
         match eventfd_write_snapshot(&self.task, self.fd, &self.state, self.add) {
-            PollableSnapshot::Complete(response) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                response,
-            ).await),
+            PollableSnapshot::Complete(response) => {
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             PollableSnapshot::Pending if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(
-                    &self.task,
-                    Response::ReturnErrno(errno::EINTR),
-                ).await,
+                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR))
+                    .await,
             ),
             PollableSnapshot::Pending => None,
         }
@@ -596,7 +569,11 @@ impl PendingPoll {
             Ok(_) if crate::signal::deliverable_pending(&self.task) => match &self.mask_swap {
                 Some(swap) => swap.interrupt().await,
                 None => Some(
-                    crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
+                    crate::signal::deliver_on_answer(
+                        &self.task,
+                        Response::ReturnErrno(errno::EINTR),
+                    )
+                    .await,
                 ),
             },
             Ok(_) if deadline_expired(self.deadline) => {
@@ -702,14 +679,16 @@ impl PendingEpollWait {
             Ok(None) if crate::signal::deliverable_pending(&self.task) => match &self.mask_swap {
                 Some(swap) => swap.interrupt().await,
                 None => Some(
-                    crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
+                    crate::signal::deliver_on_answer(
+                        &self.task,
+                        Response::ReturnErrno(errno::EINTR),
+                    )
+                    .await,
                 ),
             },
             Ok(None) if deadline_expired(self.deadline) => {
                 self.restore_mask();
-                Some(
-                    crate::signal::deliver_on_answer(&self.task, Response::ReturnValue(0)).await,
-                )
+                Some(crate::signal::deliver_on_answer(&self.task, Response::ReturnValue(0)).await)
             }
             Ok(None) => None,
         }
@@ -1033,66 +1012,62 @@ pub async fn read_fd(_k: &Kernel, t: &Task, fd: i32, buf: u64, count: u64) -> Re
                 }
             }
         }
-        ReadTarget::EventFd(state, nonblock) => {
-            loop {
-                let value = {
-                    let mut e = state.lock().unwrap();
-                    if e.counter > 0 {
-                        Some(if e.semaphore {
-                            e.counter -= 1;
-                            1
-                        } else {
-                            std::mem::take(&mut e.counter)
-                        })
+        ReadTarget::EventFd(state, nonblock) => loop {
+            let value = {
+                let mut e = state.lock().unwrap();
+                if e.counter > 0 {
+                    Some(if e.semaphore {
+                        e.counter -= 1;
+                        1
                     } else {
-                        None
+                        std::mem::take(&mut e.counter)
+                    })
+                } else {
+                    None
+                }
+            };
+            match value {
+                Some(value) => {
+                    return match child_mem::write(t.mem_pid(), buf, &value.to_le_bytes()) {
+                        Ok(()) => Response::ReturnValue(8),
+                        Err(err) => Response::ReturnErrno(errno_of(&err)),
+                    };
+                }
+                None => {
+                    if nonblock {
+                        return Response::ReturnErrno(errno::EAGAIN);
                     }
-                };
-                match value {
-                    Some(value) => {
-                        return match child_mem::write(t.mem_pid(), buf, &value.to_le_bytes()) {
-                            Ok(()) => Response::ReturnValue(8),
-                            Err(err) => Response::ReturnErrno(errno_of(&err)),
-                        };
-                    }
-                    None => {
-                        if nonblock {
-                            return Response::ReturnErrno(errno::EAGAIN);
-                        }
-                        tokio::time::sleep(BLOCK_TICK).await;
-                    }
+                    tokio::time::sleep(BLOCK_TICK).await;
                 }
             }
-        }
-        ReadTarget::TimerFd(state, nonblock) => {
-            loop {
-                let expirations = {
-                    let mut timer = state.lock().unwrap();
-                    timer.fire_due();
-                    if timer.expirations > 0 {
-                        let n = timer.expirations;
-                        timer.expirations = 0;
-                        Some(n)
-                    } else {
-                        None
+        },
+        ReadTarget::TimerFd(state, nonblock) => loop {
+            let expirations = {
+                let mut timer = state.lock().unwrap();
+                timer.fire_due();
+                if timer.expirations > 0 {
+                    let n = timer.expirations;
+                    timer.expirations = 0;
+                    Some(n)
+                } else {
+                    None
+                }
+            };
+            match expirations {
+                Some(n) => {
+                    return match child_mem::write(t.mem_pid(), buf, &n.to_le_bytes()) {
+                        Ok(()) => Response::ReturnValue(8),
+                        Err(err) => Response::ReturnErrno(errno_of(&err)),
+                    };
+                }
+                None => {
+                    if nonblock {
+                        return Response::ReturnErrno(errno::EAGAIN);
                     }
-                };
-                match expirations {
-                    Some(n) => {
-                        return match child_mem::write(t.mem_pid(), buf, &n.to_le_bytes()) {
-                            Ok(()) => Response::ReturnValue(8),
-                            Err(err) => Response::ReturnErrno(errno_of(&err)),
-                        };
-                    }
-                    None => {
-                        if nonblock {
-                            return Response::ReturnErrno(errno::EAGAIN);
-                        }
-                        tokio::time::sleep(BLOCK_TICK).await;
-                    }
+                    tokio::time::sleep(BLOCK_TICK).await;
                 }
             }
-        }
+        },
         ReadTarget::SignalFd(state, nonblock) => {
             if count < 128 {
                 return Response::ReturnErrno(errno::EINVAL);
@@ -1203,9 +1178,7 @@ pub fn pollable_readv(
             Some(FdEntry::EventFd(_)) => {}
             // Timerfd and signalfd implement vectored reads through a scalar
             // fixed-record helper: the complete record must fit in iovec 0.
-            Some(FdEntry::TimerFd(_))
-                if iovecs.first().is_none_or(|&(_, length)| length < 8) =>
-            {
+            Some(FdEntry::TimerFd(_)) if iovecs.first().is_none_or(|&(_, length)| length < 8) => {
                 return Ok(Response::ReturnErrno(errno::EINVAL));
             }
             Some(FdEntry::SignalFd(_))
@@ -1239,15 +1212,9 @@ fn pollable_read_output(
             .slot(fd)
             .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
         let (state, record_size) = match files.get(fd) {
-            Some(FdEntry::EventFd(state)) => {
-                (PollableReadState::Counter(Arc::clone(state)), 8)
-            }
-            Some(FdEntry::TimerFd(state)) => {
-                (PollableReadState::Timer(Arc::clone(state)), 8)
-            }
-            Some(FdEntry::SignalFd(state)) => {
-                (PollableReadState::Signal(Arc::clone(state)), 128)
-            }
+            Some(FdEntry::EventFd(state)) => (PollableReadState::Counter(Arc::clone(state)), 8),
+            Some(FdEntry::TimerFd(state)) => (PollableReadState::Timer(Arc::clone(state)), 8),
+            Some(FdEntry::SignalFd(state)) => (PollableReadState::Signal(Arc::clone(state)), 128),
             Some(_) | None => return Ok(Response::ReturnErrno(errno::EBADF)),
         };
         (state, nonblocking, record_size)
@@ -1272,11 +1239,7 @@ fn pollable_read_output(
 /// The first eight guest bytes are copied before suspension. `u64::MAX` is
 /// invalid; an addition above the current counter capacity waits unless the
 /// descriptor is nonblocking.
-pub fn eventfd_write(
-    task: Arc<Task>,
-    fd: i32,
-    data: &[u8],
-) -> Result<Response, PendingSyscall> {
+pub fn eventfd_write(task: Arc<Task>, fd: i32, data: &[u8]) -> Result<Response, PendingSyscall> {
     if data.len() < 8 {
         return Ok(Response::ReturnErrno(errno::EINVAL));
     }
@@ -1435,12 +1398,7 @@ fn eventfd_write_snapshot(
 ///
 /// A zero-length read completes immediately. Empty blocking pipes transfer
 /// notification ownership to the reactor; nonblocking pipes return `EAGAIN`.
-pub fn pipe_read(
-    t: Arc<Task>,
-    fd: i32,
-    buf: u64,
-    count: u64,
-) -> Result<Response, PendingSyscall> {
+pub fn pipe_read(t: Arc<Task>, fd: i32, buf: u64, count: u64) -> Result<Response, PendingSyscall> {
     let count = usize::try_from(count).unwrap_or(usize::MAX);
     pipe_read_output(
         t,
@@ -1473,19 +1431,11 @@ pub fn pipe_readv(
             _ => return Ok(Response::ReturnErrno(errno::EINVAL)),
         };
     }
-    pipe_read_output(
-        t,
-        fd,
-        ReadOutput::Vector { iovecs, capacity },
-    )
+    pipe_read_output(t, fd, ReadOutput::Vector { iovecs, capacity })
 }
 
 /// Shared immediate-or-pending path for flat and vectored pipe reads.
-fn pipe_read_output(
-    t: Arc<Task>,
-    fd: i32,
-    output: ReadOutput,
-) -> Result<Response, PendingSyscall> {
+fn pipe_read_output(t: Arc<Task>, fd: i32, output: ReadOutput) -> Result<Response, PendingSyscall> {
     if output.capacity() == 0 {
         return Ok(Response::ReturnValue(0));
     }
@@ -1518,11 +1468,7 @@ fn pipe_read_output(
 ///
 /// The payload is copied before this function is called. Small writes wait
 /// for `PIPE_BUF` atomic capacity; large writes retain committed progress.
-pub fn pipe_write(
-    t: Arc<Task>,
-    fd: i32,
-    data: Vec<u8>,
-) -> Result<Response, PendingSyscall> {
+pub fn pipe_write(t: Arc<Task>, fd: i32, data: Vec<u8>) -> Result<Response, PendingSyscall> {
     if data.is_empty() {
         return Ok(Response::ReturnValue(0));
     }
@@ -1648,7 +1594,9 @@ pub fn unix_stream_recvmsg(
         Err(response) => return Ok(response),
     };
     let capacity = iovecs.iter().try_fold(0usize, |total, &(_, length)| {
-        total.checked_add(length).filter(|sum| *sum <= isize::MAX as usize)
+        total
+            .checked_add(length)
+            .filter(|sum| *sum <= isize::MAX as usize)
     });
     let Some(capacity) = capacity else {
         return Ok(Response::ReturnErrno(errno::EINVAL));
@@ -1737,15 +1685,13 @@ pub fn unix_stream_write(
     match unix_stream_write_snapshot(&task, fd, &endpoint, &data, None) {
         PipeSnapshot::Complete(response) => Ok(response),
         PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
-        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(
-            PendingUnixStreamWrite {
-                task,
-                fd,
-                endpoint,
-                data,
-                ancillary: None,
-            },
-        )),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(PendingUnixStreamWrite {
+            task,
+            fd,
+            endpoint,
+            data,
+            ancillary: None,
+        })),
     }
 }
 
@@ -1780,15 +1726,13 @@ pub fn unix_stream_sendmsg(
     match unix_stream_write_snapshot(&task, fd, &endpoint, &data, Some(&ancillary)) {
         PipeSnapshot::Complete(response) => Ok(response),
         PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
-        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(
-            PendingUnixStreamWrite {
-                task,
-                fd,
-                endpoint,
-                data,
-                ancillary: Some(ancillary),
-            },
-        )),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixStreamWrite(PendingUnixStreamWrite {
+            task,
+            fd,
+            endpoint,
+            data,
+            ancillary: Some(ancillary),
+        })),
     }
 }
 
@@ -1899,7 +1843,9 @@ pub fn unix_datagram_recvmsg(
         Err(response) => return Ok(response),
     };
     let capacity = iovecs.iter().try_fold(0usize, |total, &(_, length)| {
-        total.checked_add(length).filter(|sum| *sum <= isize::MAX as usize)
+        total
+            .checked_add(length)
+            .filter(|sum| *sum <= isize::MAX as usize)
     });
     let Some(capacity) = capacity else {
         return Ok(Response::ReturnErrno(errno::EINVAL));
@@ -1917,26 +1863,18 @@ pub fn unix_datagram_recvmsg(
             .is_some_and(|slot| slot.status & O_NONBLOCK != 0);
         (endpoint, nonblocking)
     };
-    match unix_datagram_read_snapshot(
-        &task,
-        fd,
-        &endpoint,
-        &output,
-        source_output,
-        Some(&message),
-    ) {
+    match unix_datagram_read_snapshot(&task, fd, &endpoint, &output, source_output, Some(&message))
+    {
         PipeSnapshot::Complete(response) => Ok(response),
         PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
-        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramRead(
-            PendingUnixDatagramRead {
-                task,
-                fd,
-                endpoint,
-                output,
-                source_output,
-                message: Some(message),
-            },
-        )),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramRead(PendingUnixDatagramRead {
+            task,
+            fd,
+            endpoint,
+            output,
+            source_output,
+            message: Some(message),
+        })),
     }
 }
 
@@ -1961,16 +1899,14 @@ fn unix_datagram_read_output(
     match unix_datagram_read_snapshot(&task, fd, &endpoint, &output, source_output, None) {
         PipeSnapshot::Complete(response) => Ok(response),
         PipeSnapshot::Pending if nonblocking => Ok(Response::ReturnErrno(errno::EAGAIN)),
-        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramRead(
-            PendingUnixDatagramRead {
-                task,
-                fd,
-                endpoint,
-                output,
-                source_output,
-                message: None,
-            },
-        )),
+        PipeSnapshot::Pending => Err(PendingSyscall::UnixDatagramRead(PendingUnixDatagramRead {
+            task,
+            fd,
+            endpoint,
+            output,
+            source_output,
+            message: None,
+        })),
     }
 }
 
@@ -2116,8 +2052,7 @@ fn read_guest_iovecs(
     for entry in raw.chunks_exact(16) {
         let address = u64::from_le_bytes(entry[0..8].try_into().unwrap());
         let length = u64::from_le_bytes(entry[8..16].try_into().unwrap());
-        let length = usize::try_from(length)
-            .map_err(|_| Response::ReturnErrno(errno::EINVAL))?;
+        let length = usize::try_from(length).map_err(|_| Response::ReturnErrno(errno::EINVAL))?;
         iovecs.push((address, length));
     }
     Ok(iovecs)
@@ -2692,12 +2627,12 @@ pub fn sys_pipe(_k: &Kernel, t: &Task, fds_ptr: u64, flags: i32) -> Response {
     let r = files.install_slot(FdSlot {
         entry: FdEntry::PipeRead { inner: reader },
         cloexec,
-        status,
+        status: status | libc::O_RDONLY as u32,
     });
     let w = files.install_slot(FdSlot {
         entry: FdEntry::PipeWrite { inner: writer },
         cloexec,
-        status,
+        status: status | libc::O_WRONLY as u32,
     });
     drop(files);
     let bytes = [r.to_le_bytes(), w.to_le_bytes()].concat();
@@ -2831,7 +2766,8 @@ pub fn sys_fcntl(k: &Kernel, t: &Task, fd: u64, cmd: i32, arg: u64) -> Response 
                             return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
                         }
                     }
-                    s.status = (s.status & !(O_APPEND | O_NONBLOCK)) | (status & (O_APPEND | O_NONBLOCK));
+                    s.status =
+                        (s.status & !(O_APPEND | O_NONBLOCK)) | (status & (O_APPEND | O_NONBLOCK));
                     if let FdEntry::Socket(sock) = &mut s.entry {
                         sock.nonblocking = status & O_NONBLOCK != 0;
                     }
@@ -2879,13 +2815,19 @@ pub fn sys_fcntl(k: &Kernel, t: &Task, fd: u64, cmd: i32, arg: u64) -> Response 
 /// `chdir(path)` — validates the directory through the Gofer, then updates
 /// the virtual cwd.
 pub async fn sys_chdir(k: &Kernel, t: &Task, path: u64) -> Response {
-    let resolved = match k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path).await {
+    let resolved = match k
+        .resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
     let stat = k.gofer.lock().await.getattr_path(&resolved, false).await;
     match stat {
-        Ok(stat) if u32::from_le_bytes(stat[24..28].try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR => {
+        Ok(stat)
+            if u32::from_le_bytes(stat[24..28].try_into().unwrap()) & libc::S_IFMT
+                == libc::S_IFDIR =>
+        {
             t.proc_.files.lock().unwrap().set_cwd(resolved);
             Response::ReturnValue(0)
         }
@@ -2977,7 +2919,8 @@ pub fn sys_memfd_create(_k: &Kernel, t: &Task, _name: u64, flags: i32) -> Respon
 }
 
 /// `eventfd2(initval, flags)` — `man 2 eventfd`.
-pub fn sys_eventfd2(_k: &Kernel, t: &Task, initval: u64, flags: i32) -> Response {    let state = Arc::new(Mutex::new(EventFdState {
+pub fn sys_eventfd2(_k: &Kernel, t: &Task, initval: u64, flags: i32) -> Response {
+    let state = Arc::new(Mutex::new(EventFdState {
         counter: initval,
         semaphore: flags & EFD_SEMAPHORE != 0,
         max: EFD_COUNTER_MAX,
@@ -2998,7 +2941,11 @@ pub fn sys_eventfd2(_k: &Kernel, t: &Task, initval: u64, flags: i32) -> Response
 pub fn sys_timerfd_create(_k: &Kernel, t: &Task, clockid: i32, flags: i32) -> Response {
     if !matches!(
         clockid,
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM
+        CLOCK_REALTIME
+            | CLOCK_MONOTONIC
+            | CLOCK_BOOTTIME
+            | CLOCK_REALTIME_ALARM
+            | CLOCK_BOOTTIME_ALARM
     ) {
         return Response::ReturnErrno(errno::EINVAL);
     }
@@ -3048,7 +2995,11 @@ pub fn sys_timerfd_settime(
     }
     let files = t.proc_.files.lock().unwrap();
     let Some(FdEntry::TimerFd(state)) = files.get(fd) else {
-        return Response::ReturnErrno(if files.contains(fd) { errno::EINVAL } else { errno::EBADF });
+        return Response::ReturnErrno(if files.contains(fd) {
+            errno::EINVAL
+        } else {
+            errno::EBADF
+        });
     };
     let state = Arc::clone(state);
     drop(files);
@@ -3082,9 +3033,7 @@ pub fn sys_timerfd_settime(
             Some(Expiry::Mono(at)) => at
                 .checked_duration_since(Instant::now())
                 .unwrap_or_default(),
-            Some(Expiry::Real(at)) => at
-                .duration_since(SystemTime::now())
-                .unwrap_or_default(),
+            Some(Expiry::Real(at)) => at.duration_since(SystemTime::now()).unwrap_or_default(),
             None => Duration::ZERO,
         };
         let old = Itimerspec {
@@ -3094,7 +3043,8 @@ pub fn sys_timerfd_settime(
             value_nsec: remaining.subsec_nanos() as i64,
         };
         // SAFETY: Itimerspec is a plain 32-byte repr(C) struct.
-        let bytes = unsafe { std::slice::from_raw_parts(&old as *const Itimerspec as *const u8, 32) };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(&old as *const Itimerspec as *const u8, 32) };
         if let Err(e) = child_mem::write(t.mem_pid(), old_ptr, bytes) {
             return Response::ReturnErrno(errno_of(&e));
         }
@@ -3119,7 +3069,11 @@ fn clock_anchor(clockid: i32) -> Duration {
     } else {
         let uptime = std::fs::read_to_string("/proc/uptime")
             .ok()
-            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .and_then(|s| {
+                s.split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
             .unwrap_or(0.0);
         Duration::from_secs_f64(uptime)
     }
@@ -3130,14 +3084,20 @@ pub fn sys_timerfd_gettime(_k: &Kernel, t: &Task, fd: u64, cur_ptr: u64) -> Resp
     let fd = fd as u32 as i32;
     let files = t.proc_.files.lock().unwrap();
     let Some(FdEntry::TimerFd(state)) = files.get(fd) else {
-        return Response::ReturnErrno(if files.contains(fd) { errno::EINVAL } else { errno::EBADF });
+        return Response::ReturnErrno(if files.contains(fd) {
+            errno::EINVAL
+        } else {
+            errno::EBADF
+        });
     };
     let state = Arc::clone(state);
     drop(files);
     let mut timer = state.lock().unwrap();
     timer.fire_due();
     let remaining = match timer.next {
-        Some(Expiry::Mono(at)) => at.checked_duration_since(Instant::now()).unwrap_or_default(),
+        Some(Expiry::Mono(at)) => at
+            .checked_duration_since(Instant::now())
+            .unwrap_or_default(),
         Some(Expiry::Real(at)) => at.duration_since(SystemTime::now()).unwrap_or_default(),
         None => Duration::ZERO,
     };
@@ -3204,13 +3164,24 @@ pub fn sys_epoll_create1(_k: &Kernel, t: &Task, flags: i32) -> Response {
 }
 
 /// `epoll_ctl(epfd, op, fd, event)` — add/modify/delete an interest.
-pub fn sys_epoll_ctl(k: &Kernel, t: &Task, epfd: u64, op: i32, fd: u64, event_ptr: u64) -> Response {
+pub fn sys_epoll_ctl(
+    k: &Kernel,
+    t: &Task,
+    epfd: u64,
+    op: i32,
+    fd: u64,
+    event_ptr: u64,
+) -> Response {
     let _ = k;
     let epfd = epfd as u32 as i32;
     let fd = fd as u32 as i32;
     let files = t.proc_.files.lock().unwrap();
     let Some(FdEntry::EpollFd(state)) = files.get(epfd) else {
-        return Response::ReturnErrno(if files.contains(epfd) { errno::EINVAL } else { errno::EBADF });
+        return Response::ReturnErrno(if files.contains(epfd) {
+            errno::EINVAL
+        } else {
+            errno::EBADF
+        });
     };
     let state = Arc::clone(state);
     let target_ok = files.contains(fd);
@@ -3312,7 +3283,15 @@ pub fn sys_epoll_pwait(
     timeout_ms: i32,
     sigmask: crate::signal::SigmaskArg,
 ) -> Result<Response, PendingSyscall> {
-    epoll_wait_core(k, t, epfd, events_ptr, maxevents, ms_deadline(timeout_ms), sigmask)
+    epoll_wait_core(
+        k,
+        t,
+        epfd,
+        events_ptr,
+        maxevents,
+        ms_deadline(timeout_ms),
+        sigmask,
+    )
 }
 
 /// `epoll_pwait2(epfd, events, maxevents, timeout_ts, sigmask, sigsetsize)` —
@@ -3459,11 +3438,7 @@ fn epoll_snapshot(
             // SAFETY: `host_waits` owns a valid contiguous pollfd array, and
             // the zero timeout makes this a nonblocking readiness snapshot.
             unsafe {
-                libc::poll(
-                    host_waits.as_mut_ptr(),
-                    host_waits.len() as libc::nfds_t,
-                    0,
-                );
+                libc::poll(host_waits.as_mut_ptr(), host_waits.len() as libc::nfds_t, 0);
             }
         }
         for fd in fds {
@@ -3520,8 +3495,10 @@ fn epoll_snapshot(
     for event in &ready {
         bytes.extend_from_slice(&event.to_bytes());
     }
-    Ok(Some(match child_mem::write(t.mem_pid(), events_ptr, &bytes) {
-        Ok(()) => Response::ReturnValue(ready.len() as i64),
-        Err(error) => Response::ReturnErrno(errno_of(&error)),
-    }))
+    Ok(Some(
+        match child_mem::write(t.mem_pid(), events_ptr, &bytes) {
+            Ok(()) => Response::ReturnValue(ready.len() as i64),
+            Err(error) => Response::ReturnErrno(errno_of(&error)),
+        },
+    ))
 }

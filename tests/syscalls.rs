@@ -2503,7 +2503,8 @@ fn stage5_ioctl_per_fd_dispatch() {
 
 /// Stage 5: the mutating file surface — chmod/chown/truncate/rename/symlink/
 /// fsync through the Gofer (9P Tsetattr/Trename/Tsymlink/Tfsync extensions),
-/// plus statx. The sandbox writes into a --root the host can then verify.
+/// plus statx, statfs/fstatfs, and native `readlink` EINVAL for regular
+/// files. The sandbox writes into a --root the host can then verify.
 #[test]
 fn stage5_mutating_file_surface() {
     use std::os::unix::fs::PermissionsExt;
@@ -2552,6 +2553,30 @@ fn stage5_misc_sweep() {
     std::fs::remove_dir_all(&root).ok();
     assert_eq!(code, 0, "misc fixture failed: {err}");
     assert!(out.contains("misc ok"), "unexpected stdout: {out}");
+}
+
+/// Stage 5 regression: a large `MREMAP_MAYMOVE` relocation must execute in
+/// the guest address space so contents, protections, and the new tail remain
+/// valid. This matches the mapping growth used while APT parses its caches.
+#[test]
+fn stage5_mremap_relocates_large_mapping() {
+    let Some(binary) = build_fixture("mremap_move") else {
+        return;
+    };
+    assert_eq!(run_in_sandbox(&binary), run_natively(&binary));
+}
+
+/// Stage 5 regression: when the virtual arena tail is free, mremap growth
+/// must retain the source address while preserving data and zero-filling the
+/// extension. This is the path APT uses for its package-cache mapping.
+#[test]
+fn stage5_mremap_grows_in_place() {
+    let Some(binary) = build_fixture("mremap_in_place") else {
+        return;
+    };
+    let (output, code) = run_in_sandbox(&binary);
+    assert_eq!(code, 0, "in-place mremap fixture failed: {output}");
+    assert_eq!(output, "mremap in place ok\n");
 }
 
 /// Locate a statically linked busybox for the smoke suite:

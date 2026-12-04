@@ -52,7 +52,9 @@ enum ExitAction {
     },
     PidResult,
     Wait4,
-    WaitId { info: u64 },
+    WaitId {
+        info: u64,
+    },
     Error(i32),
     Plain,
 }
@@ -122,6 +124,15 @@ impl LifecycleTracer {
             // host child PID with the reserved virtual PID.
             ptrace(libc::PTRACE_SYSCALL, tid, 0, 0)?;
             return Ok(true);
+        }
+        if matches!(signal, libc::SIGSEGV | libc::SIGBUS | libc::SIGILL) {
+            // Lifecycle tracing already receives fatal signal-delivery stops.
+            // Record the kernel-provided fault address and instruction state
+            // before forwarding the signal unchanged. This is observational:
+            // unlike a debugger, Avisor neither suppresses the signal nor
+            // modifies registers, but the trace gives compatibility work the
+            // same first diagnostic that native core dumps provide.
+            trace_fatal_signal(tid, signal);
         }
         // Suppress the synthetic initial SIGSTOP for auto-attached children;
         // forward real guest signals unchanged.
@@ -506,6 +517,49 @@ fn event_message(tid: i32) -> io::Result<u64> {
         &mut message as *mut u64 as usize,
     )?;
     Ok(message)
+}
+
+/// Emit the machine state attached to a fatal synchronous signal.
+///
+/// Failure to read diagnostic state must never change signal delivery, so
+/// ptrace errors are logged and otherwise ignored.
+fn trace_fatal_signal(tid: i32, signal: i32) {
+    // SAFETY: zero is a valid initial byte pattern for the kernel siginfo
+    // output record, and PTRACE_GETSIGINFO fills it for this signal stop.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let info_result = ptrace(
+        libc::PTRACE_GETSIGINFO,
+        tid,
+        0,
+        (&raw mut info).cast::<libc::c_void>() as usize,
+    );
+    let regs = get_regs(tid);
+    match (info_result, regs) {
+        (Ok(()), Ok(regs)) => {
+            // SAFETY: SIGSEGV/SIGBUS/SIGILL use the sigfault union member,
+            // whose first pointer is exposed by libc's si_addr accessor.
+            let address = unsafe { info.si_addr() } as usize;
+            trace!(
+                "fatal signal {signal} for tid {tid}: si_code={}, \
+                 si_addr={address:#x}, rip={:#x}, rsp={:#x}, rax={:#x}, \
+                 rdi={:#x}, rbx={:#x}, r12={:#x}, eflags={:#x}",
+                info.si_code,
+                regs.rip,
+                regs.rsp,
+                regs.rax,
+                regs.rdi,
+                regs.rbx,
+                regs.r12,
+                regs.eflags
+            );
+        }
+        (info, regs) => {
+            trace!(
+                "fatal signal {signal} for tid {tid}: \
+                 PTRACE_GETSIGINFO={info:?}, PTRACE_GETREGS={regs:?}"
+            );
+        }
+    }
 }
 
 fn ptrace(request: u32, tid: i32, address: usize, data: usize) -> io::Result<()> {

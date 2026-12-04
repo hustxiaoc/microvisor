@@ -80,7 +80,7 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use avisor_abi::errno;
 
 use crate::child_mem;
-use crate::handlers::{errno_of, Kernel};
+use crate::handlers::{Kernel, errno_of};
 use crate::loader;
 use crate::seccomp::Response;
 use crate::shebang::{self, Inspection};
@@ -113,6 +113,8 @@ pub(crate) enum StagingKind {
     /// One `mprotect(2)` on an existing mapping (Stage 11 shared arena:
     /// the pages are already MAP_SHARED, only the protection changes).
     MprotectOnly = 4,
+    /// One fixed `mremap(2)` relocation inside the private mmap arena.
+    Mremap = 5,
 }
 
 fn staging_owner() -> &'static AtomicI32 {
@@ -149,6 +151,12 @@ const MM_LEN: usize = 3;
 const MM_PROT: usize = 4;
 const MM_DATA_OFF: usize = 5;
 const MM_DATA_LEN: usize = 6;
+// Mremap payload. The trampoline asks the host kernel to move the source VMA
+// to the Sentry-selected destination and patches the interrupted result.
+const MR_OLD_ADDR: usize = 2;
+const MR_OLD_LEN: usize = 3;
+const MR_NEW_ADDR: usize = 4;
+const MR_NEW_LEN: usize = 5;
 // One mapping record = 6 words: map_vaddr, map_len, prot, data_off,
 // copy_dst, copy_len. Map ranges are page-aligned (MAP_FIXED demands it);
 // the copy may start mid-page at the segment's raw vaddr.
@@ -203,9 +211,9 @@ pub fn install_trampoline() -> io::Result<()> {
     const SA_NODEFER: u64 = 0x4000_0000;
     // Cast through the fn-item's pointer type to keep the address-of-code
     // explicit (direct fn-item-as-usize casts are flagged by the compiler).
-    let trampoline_addr =
-        exec_trampoline as unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::ucontext_t)
-            as usize;
+    let trampoline_addr = exec_trampoline
+        as unsafe extern "C" fn(i32, *mut libc::siginfo_t, *mut libc::ucontext_t)
+        as usize;
     let restorer_addr = restorer_stub as extern "C" fn() -> ! as usize;
     let act = KernelSigAction {
         handler: trampoline_addr as u64,
@@ -265,11 +273,16 @@ unsafe extern "C" fn exec_trampoline(
         // SAFETY: the published exec payload belongs to this trampoline.
         kind if kind == StagingKind::Exec as u64 => unsafe { trampoline_exec(hdr) },
         // SAFETY: pointers were supplied by the kernel for this signal frame.
-        kind if kind == StagingKind::Signal as u64 => unsafe { crate::signal::trampoline_deliver(info, uctx) },
+        kind if kind == StagingKind::Signal as u64 => unsafe {
+            crate::signal::trampoline_deliver(info, uctx)
+        },
         // SAFETY: the published mapping payload and ucontext belong to this
         // interrupted mmap syscall.
         kind if kind == StagingKind::FileMmap as u64 => unsafe { trampoline_file_mmap(hdr, uctx) },
-        kind if kind == StagingKind::MprotectOnly as u64 => unsafe { trampoline_mprotect_only(hdr, uctx) },
+        kind if kind == StagingKind::MprotectOnly as u64 => unsafe {
+            trampoline_mprotect_only(hdr, uctx)
+        },
+        kind if kind == StagingKind::Mremap as u64 => unsafe { trampoline_mremap(hdr, uctx) },
         _ => {
             // Stale/unknown payload: cannot happen (the Sentry only signals
             // with a fresh payload); die rather than run the wrong program.
@@ -420,10 +433,7 @@ unsafe fn trampoline_exec(hdr: *const u64) -> ! {
             mmap_base as *mut libc::c_void,
             mmap_len as usize,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE
-                | libc::MAP_ANONYMOUS
-                | libc::MAP_FIXED
-                | libc::MAP_NORESERVE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED | libc::MAP_NORESERVE,
             -1,
             0,
         );
@@ -449,7 +459,11 @@ unsafe fn trampoline_exec(hdr: *const u64) -> ! {
     // SAFETY: base..base+blob_len is inside the fresh stack; the source is
     // the staged blob.
     unsafe {
-        std::ptr::copy_nonoverlapping((STAGING_BASE + blob_off) as *const u8, base as *mut u8, blob_len);
+        std::ptr::copy_nonoverlapping(
+            (STAGING_BASE + blob_off) as *const u8,
+            base as *mut u8,
+            blob_len,
+        );
     }
     let n_relocs = unsafe { *hdr.add(E_N_RELOCS) } as usize;
     let relocs_off = unsafe { *hdr.add(E_RELOCS_OFF) } as usize;
@@ -500,8 +514,16 @@ pub async fn sys_execve(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr
 }
 
 /// Prepare the image, then reserve and publish its staging payload.
-async fn exec_staged(k: &Kernel, t: &Task, path: u64, argv_ptr: u64, envp_ptr: u64) -> Result<(), i32> {
-    let resolved = k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path).await?;
+async fn exec_staged(
+    k: &Kernel,
+    t: &Task,
+    path: u64,
+    argv_ptr: u64,
+    envp_ptr: u64,
+) -> Result<(), i32> {
+    let resolved = k
+        .resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path)
+        .await?;
     let argv = read_strvec(t, argv_ptr)
         .inspect_err(|err| trace!("execve({resolved}): argv errno {err}"))?;
     let envp = read_strvec(t, envp_ptr)
@@ -525,15 +547,7 @@ pub async fn stage_external_exec(
     creds: crate::task::Creds,
 ) -> Result<(), i32> {
     let resolved = crate::fs::normalize(program);
-    stage_image(
-        kernel,
-        task,
-        &resolved,
-        argv,
-        envp,
-        Some((files, creds)),
-    )
-    .await
+    stage_image(kernel, task, &resolved, argv, envp, Some((files, creds))).await
 }
 
 /// Read, plan, and publish one executable image.
@@ -572,8 +586,7 @@ async fn stage_image(
                     return Err(errno::ELOOP);
                 }
                 argv = shebang::rewrite_argv(&argument_path, argv, &directive);
-                executable_path =
-                    interpreter_lookup_path(&directive.interpreter, &interpreter_cwd);
+                executable_path = interpreter_lookup_path(&directive.interpreter, &interpreter_cwd);
                 // Linux preserves the interpreter spelling from the
                 // directive in argv[0], including a relative path. If that
                 // interpreter is another script, it becomes the script-path
@@ -677,7 +690,8 @@ async fn stage_image(
             m.add(idx).write(map_start);
             m.add(idx + 1).write(map_end - map_start);
             m.add(idx + 2).write(seg.prot as u32 as u64);
-            m.add(idx + 3).write(if seg.data.is_empty() { 0 } else { cursor });
+            m.add(idx + 3)
+                .write(if seg.data.is_empty() { 0 } else { cursor });
             m.add(idx + 4).write(seg.vaddr);
             m.add(idx + 5).write(seg.data.len() as u64);
             if !seg.data.is_empty() {
@@ -695,9 +709,7 @@ async fn stage_image(
             image2.blob.len(),
         );
         for (i, r) in image2.relocs.iter().enumerate() {
-            ((STAGING_BASE + relocs_off) as *mut u64)
-                .add(i)
-                .write(*r);
+            ((STAGING_BASE + relocs_off) as *mut u64).add(i).write(*r);
         }
     }
 
@@ -747,7 +759,15 @@ async fn stage_image(
     // 7. Signal + answer EINTR: the trampoline runs on the return path.
     publish_staging(StagingKind::Exec);
     // SAFETY: send the reserved signal to the exact tracked sandbox thread.
-    if unsafe { libc::syscall(libc::SYS_tgkill, t.real_tgid, t.real_tid, avisor_abi::signal::SIGUSR2) } != 0 {
+    if unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            t.real_tgid,
+            t.real_tid,
+            avisor_abi::signal::SIGUSR2,
+        )
+    } != 0
+    {
         let error = errno_of(&io::Error::last_os_error());
         t.trampoline_steps.store(0, Ordering::Release);
         release_staging();
@@ -769,7 +789,11 @@ async fn read_via_gofer(k: &Kernel, resolved: &str) -> io::Result<Vec<u8>> {
     // in the 128 MiB transaction. The precise staged-size check in
     // `stage_image` remains authoritative and returns E2BIG when the selected
     // segments, stack image, and relocation table do not fit.
-    k.gofer.lock().await.read_whole_file(resolved, STAGING_LEN).await
+    k.gofer
+        .lock()
+        .await
+        .read_whole_file(resolved, STAGING_LEN)
+        .await
 }
 
 /// Convert a root-relative Gofer key back to the absolute path Linux exposes
@@ -916,10 +940,79 @@ unsafe fn trampoline_mprotect_only(hdr: *const u64, uctx: *mut libc::ucontext_t)
     let length = unsafe { *hdr.add(MM_LEN) } as usize;
     let protection = unsafe { *hdr.add(MM_PROT) } as i32;
     // SAFETY: the range is inside the pre-mapped shared arena.
-    let result = if unsafe { libc::mprotect(address as *mut libc::c_void, length, protection) } != 0 {
+    let result = if unsafe { libc::mprotect(address as *mut libc::c_void, length, protection) } != 0
+    {
         -(libc::EACCES as i64)
     } else {
         address as i64
+    };
+    // SAFETY: REG_RAX is an in-bounds x86_64 general-register index.
+    unsafe {
+        (*uctx).uc_mcontext.gregs[libc::REG_RAX as usize] = result;
+    }
+    release_staging();
+}
+
+/// Grow or relocate one private arena mapping in the target address space.
+///
+/// For in-place growth, the Sentry reserves the adjacent virtual range and
+/// this trampoline first turns the loader's pre-mapped reservation into a
+/// real VMA hole. For relocation, the Sentry chooses a nonoverlapping
+/// destination. The target thread executes the real kernel operation so VMA
+/// protections and resident pages remain kernel-managed.
+///
+/// # Safety
+/// `hdr` and `uctx` are the staging payload and live signal context selected
+/// by [`StagingKind::Mremap`]. Both ranges were validated against the private
+/// arena before publication, and the destination was reserved exclusively.
+unsafe fn trampoline_mremap(hdr: *const u64, uctx: *mut libc::ucontext_t) {
+    // SAFETY: fixed header words were published before the signal.
+    let old_address = unsafe { *hdr.add(MR_OLD_ADDR) };
+    let old_length = unsafe { *hdr.add(MR_OLD_LEN) } as usize;
+    let new_address = unsafe { *hdr.add(MR_NEW_ADDR) };
+    let new_length = unsafe { *hdr.add(MR_NEW_LEN) } as usize;
+    let in_place = old_address == new_address;
+    let tail_result = if in_place {
+        // The private arena was pre-mapped at process creation. Linux can
+        // extend a VMA only into an actual hole, so remove precisely the
+        // allocator-reserved tail before invoking mremap.
+        let tail_address = old_address + old_length as u64;
+        let tail_length = new_length - old_length;
+        // SAFETY: the tail is page-aligned, lies inside the private arena,
+        // and was reserved exclusively by the Sentry before publication.
+        unsafe { libc::munmap(tail_address as *mut libc::c_void, tail_length) }
+    } else {
+        0
+    };
+    // SAFETY: the source is a live private-arena mapping. The in-place tail
+    // is now a hole; the relocation destination is a nonoverlapping range
+    // reserved by the Sentry allocator.
+    let moved = unsafe {
+        if in_place {
+            libc::mremap(
+                old_address as *mut libc::c_void,
+                old_length,
+                new_length,
+                libc::MREMAP_MAYMOVE,
+            )
+        } else {
+            libc::mremap(
+                old_address as *mut libc::c_void,
+                old_length,
+                new_length,
+                libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                new_address as *mut libc::c_void,
+            )
+        }
+    };
+    let result = if tail_result != 0 || moved == libc::MAP_FAILED {
+        -i64::from(
+            io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ENOMEM),
+        )
+    } else {
+        moved as i64
     };
     // SAFETY: REG_RAX is an in-bounds x86_64 general-register index.
     unsafe {
@@ -932,7 +1025,12 @@ unsafe fn trampoline_mprotect_only(hdr: *const u64, uctx: *mut libc::ucontext_t)
 /// already exist MAP_SHARED; the child just applies the protection. The
 /// original trapped syscall is answered EINTR; the trampoline replaces the
 /// saved result with the address (or a negative errno).
-pub(crate) async fn stage_mprotect(task: &Task, address: u64, length: u64, protection: u32) -> Response {
+pub(crate) async fn stage_mprotect(
+    task: &Task,
+    address: u64,
+    length: u64,
+    protection: u32,
+) -> Response {
     reserve_staging(task.real_tgid).await;
     // SAFETY: staging is writable for STAGING_LEN.
     unsafe {
@@ -958,6 +1056,56 @@ pub(crate) async fn stage_mprotect(task: &Task, address: u64, length: u64, prote
         release_staging();
         return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
     }
+    Response::ReturnErrno(errno::EINTR)
+}
+
+/// Stage one private-arena `mremap(2)` growth or relocation.
+///
+/// The interrupted guest syscall is answered with `EINTR`; the trusted
+/// child-side trampoline performs the real operation and replaces saved
+/// `RAX` with the resulting address or negative host errno. Equal old/new
+/// addresses request in-place growth and consume a preliminary `munmap(2)`
+/// trampoline syscall for the arena tail.
+pub(crate) async fn stage_mremap(
+    task: &Task,
+    old_address: u64,
+    old_length: u64,
+    new_address: u64,
+    new_length: u64,
+) -> Response {
+    reserve_staging(task.real_tgid).await;
+    // SAFETY: staging is writable for STAGING_LEN and these fixed words are
+    // disjoint from the owner/kind atomics.
+    unsafe {
+        let header = STAGING_BASE as *mut u64;
+        header.add(MR_OLD_ADDR).write(old_address);
+        header.add(MR_OLD_LEN).write(old_length);
+        header.add(MR_NEW_ADDR).write(new_address);
+        header.add(MR_NEW_LEN).write(new_length);
+    }
+    task.trampoline_steps.store(
+        if old_address == new_address { 2 } else { 1 },
+        Ordering::Release,
+    );
+    publish_staging(StagingKind::Mremap);
+    // SAFETY: send the reserved signal to this exact sandbox thread.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            task.real_tgid,
+            task.real_tid,
+            avisor_abi::signal::SIGUSR2,
+        )
+    } != 0
+    {
+        task.trampoline_steps.store(0, Ordering::Release);
+        release_staging();
+        return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+    }
+    trace!(
+        "mremap staged: old={old_address:#x}/{old_length:#x}, \
+         new={new_address:#x}/{new_length:#x}"
+    );
     Response::ReturnErrno(errno::EINTR)
 }
 
