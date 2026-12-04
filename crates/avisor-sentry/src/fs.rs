@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use avisor_abi::errno;
 use avisor_abi::signal::SigSet;
-use avisor_abi::socket::SockAddrIn;
+use avisor_abi::socket::SockAddrInet;
 use avisor_netstack::SocketHandle;
 
 /// Pipe buffer capacity (Linux default is 64 KiB).
@@ -90,10 +90,12 @@ pub struct SocketEntry {
     pub handle: SocketHandle,
     /// TCP, UDP, or an IPv4 ICMP ping socket.
     pub kind: SockKind,
+    /// Immutable Internet address family (`AF_INET` or `AF_INET6`).
+    pub family: u16,
     /// Syscall-level lifecycle.
     pub state: SockState,
     /// UDP `connect()`ed peer (UDP connect is local bookkeeping only).
-    pub peer: Option<SockAddrIn>,
+    pub peer: Option<SockAddrInet>,
     /// Pending `SO_ERROR` value (e.g. async connect refusal).
     pub pending_error: i32,
     /// `SOCK_NONBLOCK` was requested.

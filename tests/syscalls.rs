@@ -493,6 +493,85 @@ impl Drop for VethPair {
     }
 }
 
+/// An IPv6 veth pair: the host owns `prefix::1/64` and smoltcp owns
+/// `prefix::2/64` on the otherwise unconfigured peer.
+struct Ipv6VethPair {
+    host: String,
+    sandbox: String,
+    prefix: String,
+}
+
+impl Ipv6VethPair {
+    /// Create one IPv6-only test link.
+    ///
+    /// Returns `None` when passwordless sudo or iproute2 is unavailable.
+    fn setup(tag: &str, prefix: &str) -> Option<Self> {
+        if !run_ok("sudo", &["-n", "true"]) || !run_ok("ip", &["-V"]) {
+            eprintln!("SKIP: IPv6 network tests need passwordless sudo and iproute2");
+            return None;
+        }
+        let base = format!("m6{:x}{tag}", std::process::id() & 0xffff);
+        let pair = Self {
+            host: format!("{base}h"),
+            sandbox: format!("{base}s"),
+            prefix: prefix.to_string(),
+        };
+        let host_address = format!("{prefix}::1/64");
+        let ok = run_ok(
+            "sudo",
+            &[
+                "-n",
+                "ip",
+                "link",
+                "add",
+                &pair.host,
+                "type",
+                "veth",
+                "peer",
+                "name",
+                &pair.sandbox,
+            ],
+        ) && run_ok("sudo", &["-n", "ip", "link", "set", &pair.host, "up"])
+            && run_ok("sudo", &["-n", "ip", "link", "set", &pair.sandbox, "up"])
+            && run_ok(
+                "sudo",
+                &[
+                    "-n",
+                    "ip",
+                    "-6",
+                    "addr",
+                    "add",
+                    &host_address,
+                    "dev",
+                    &pair.host,
+                    "nodad",
+                ],
+            );
+        if !ok {
+            eprintln!("SKIP: IPv6 veth setup failed");
+            let _ = run_ok("sudo", &["-n", "ip", "link", "del", &pair.host]);
+            return None;
+        }
+        Some(pair)
+    }
+
+    /// Return the sandbox-side IPv6 network specification.
+    fn net_spec(&self) -> String {
+        format!("{}={}::2/64", self.sandbox, self.prefix)
+    }
+
+    /// Return the host endpoint's IPv6 address.
+    fn host_ip(&self) -> String {
+        format!("{}::1", self.prefix)
+    }
+}
+
+impl Drop for Ipv6VethPair {
+    fn drop(&mut self) {
+        let _ = run_ok("sudo", &["-n", "ip", "link", "del", &self.host]);
+    }
+}
+
 /// A host-side server process, killed on Drop.
 struct ServerGuard(std::process::Child);
 
@@ -556,6 +635,35 @@ fn run_mv_net_root(
         .expect("spawn avisor");
 
     collect_sandbox(child, Duration::from_secs(30))
+}
+
+/// Run Avisor with multiple addresses on one network attachment.
+fn run_mv_net_specs(
+    binary: &Path,
+    net_specs: &[&str],
+    args: &[&str],
+    use_sudo: bool,
+) -> (String, String, i32) {
+    let avisor = env!("CARGO_BIN_EXE_avisor");
+    let mut command = if use_sudo {
+        let mut command = Command::new("sudo");
+        command.arg("-n").arg(avisor);
+        command
+    } else {
+        Command::new(avisor)
+    };
+    command.arg("run");
+    for spec in net_specs {
+        command.arg("--net").arg(spec);
+    }
+    command
+        .arg(binary)
+        .args(args)
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command.spawn().expect("spawn dual-stack avisor");
+    collect_sandbox(child, Duration::from_secs(20))
 }
 
 // ---------------------------------------------------------------------------
@@ -1215,6 +1323,173 @@ fn udp_echo_through_netstack() {
     assert_eq!(code, 0, "udp fixture failed; stderr:\n{err}");
     assert!(out.contains("ping"), "unexpected reply: {out}");
     assert!(out.contains("10.200.1.1:19099"), "wrong source: {out}");
+}
+
+/// IPv6 TCP and UDP use the same smoltcp transport paths as IPv4 while
+/// preserving 28-byte `sockaddr_in6` values at every syscall boundary.
+#[test]
+fn ipv6_tcp_udp_through_netstack() {
+    let Some(binary) = build_fixture("ipv6_tcp_udp") else {
+        return;
+    };
+    let Some(veth) = Ipv6VethPair::setup("n", "fd42:6176:6973:6f72") else {
+        return;
+    };
+    let host_ip = veth.host_ip();
+    let sandbox_ip = format!("{}::2", veth.prefix);
+    let tcp_port = 28181;
+    let udp_port = 28182;
+    let listen_port = 28183;
+    let bind_port = 28184;
+    let tcp_listener = std::net::TcpListener::bind((host_ip.as_str(), tcp_port))
+        .expect("bind IPv6 TCP server");
+    tcp_listener
+        .set_nonblocking(true)
+        .expect("make IPv6 listener nonblocking");
+    let tcp_server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (mut stream, _) = loop {
+            match tcp_listener.accept() {
+                Ok(connection) => break connection,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "IPv6 TCP accept timed out");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("IPv6 TCP accept failed: {error}"),
+            }
+        };
+        let mut request = [0u8; 4];
+        stream
+            .read_exact(&mut request)
+            .expect("read IPv6 TCP request");
+        assert_eq!(&request, b"tcp6");
+        stream.write_all(b"tcp6!").expect("write IPv6 TCP reply");
+    });
+    let udp = std::net::UdpSocket::bind((host_ip.as_str(), udp_port))
+        .expect("bind IPv6 UDP server");
+    udp.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set IPv6 UDP timeout");
+    let udp_server = std::thread::spawn(move || {
+        let mut request = [0u8; 32];
+        let (count, peer) = udp.recv_from(&mut request).expect("receive IPv6 UDP request");
+        udp.send_to(&request[..count], peer)
+            .expect("echo IPv6 UDP request");
+    });
+    let tcp_target = format!("[{sandbox_ip}]:{listen_port}");
+    let inbound_tcp = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match std::net::TcpStream::connect(&tcp_target) {
+                Ok(stream) => break stream,
+                Err(_) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "connect to sandbox IPv6 TCP listener timed out"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        stream
+            .write_all(b"host6")
+            .expect("write sandbox IPv6 TCP request");
+        let mut reply = [0u8; 6];
+        stream
+            .read_exact(&mut reply)
+            .expect("read sandbox IPv6 TCP reply");
+        assert_eq!(&reply, b"host6!");
+    });
+    let udp_source = format!("[{host_ip}]:0");
+    let udp_target = format!("[{sandbox_ip}]:{bind_port}");
+    let inbound_udp = std::thread::spawn(move || {
+        let socket = std::net::UdpSocket::bind(&udp_source)
+            .expect("bind host IPv6 UDP client");
+        socket
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .expect("set host IPv6 UDP client timeout");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut reply = [0u8; 5];
+        loop {
+            socket
+                .send_to(b"hostu", &udp_target)
+                .expect("send sandbox IPv6 UDP request");
+            match socket.recv_from(&mut reply) {
+                Ok((count, _)) => {
+                    assert_eq!(count, reply.len());
+                    assert_eq!(&reply, b"hostu");
+                    break;
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::TimedOut =>
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "sandbox IPv6 UDP echo timed out"
+                    );
+                }
+                Err(error) => panic!("sandbox IPv6 UDP receive failed: {error}"),
+            }
+        }
+    });
+
+    let tcp_port = tcp_port.to_string();
+    let udp_port = udp_port.to_string();
+    let listen_port = listen_port.to_string();
+    let bind_port = bind_port.to_string();
+    let (out, err, code) = run_mv_net(
+        &binary,
+        &veth.net_spec(),
+        &[
+            &host_ip,
+            &tcp_port,
+            &udp_port,
+            &sandbox_ip,
+            &listen_port,
+            &bind_port,
+        ],
+    );
+    assert_eq!(code, 0, "IPv6 fixture failed: {err}\n{out}");
+    assert_eq!(out, "ipv6 tcp udp ok\n");
+    tcp_server.join().expect("join IPv6 TCP server");
+    udp_server.join().expect("join IPv6 UDP server");
+    inbound_tcp.join().expect("join IPv6 TCP client");
+    inbound_udp.join().expect("join IPv6 UDP client");
+}
+
+/// Repeated `--net` options for one interface merge into one smoltcp device.
+/// This matches Redis's IPv6-then-IPv4 wildcard-listener startup pattern.
+#[test]
+fn dual_stack_same_interface_supports_both_listener_families() {
+    let Some(binary) = build_fixture("dual_stack_bind") else {
+        return;
+    };
+    let Some(veth) = VethPair::setup("d", "10.219.0") else {
+        return;
+    };
+    assert!(
+        run_ok(
+            "sudo",
+            &[
+                "-n",
+                "ip",
+                "-6",
+                "addr",
+                "add",
+                "fd42:6176:6973:6f72::1/64",
+                "dev",
+                &veth.host,
+                "nodad",
+            ],
+        ),
+        "configure dual-stack host veth"
+    );
+    let ipv4 = veth.net_spec();
+    let ipv6 = format!("{}=fd42:6176:6973:6f72::2/64", veth.sandbox);
+    let (out, err, code) =
+        run_mv_net_specs(&binary, &[&ipv4, &ipv6], &[], true);
+    assert_eq!(code, 0, "dual-stack fixture failed: {err}\n{out}");
+    assert_eq!(out, "dual stack bind ok\n");
 }
 
 /// UDP connect performs the native implicit bind and exposes the selected

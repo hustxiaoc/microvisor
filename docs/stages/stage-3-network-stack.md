@@ -137,7 +137,8 @@ gateway: `--net eth0=192.168.1.99/24,192.168.1.1` (the same no-RST property hold
 
 ## 5. Known limitations (full list in `docs/syscalls.md`)
 
-- IPv4 only; one pending connection per listener; `setsockopt` is a no-op;
+- IPv4 only at Stage 3 (IPv6 arrives in Stage 22); one pending connection per
+  listener; `setsockopt` is a no-op;
   no ancillary data in `sendmsg`/`recvmsg`.
 - The stack is driven lazily (from syscalls): packets arriving while the sandbox
   computes sit in the kernel's packet-socket queue until the next socket call.

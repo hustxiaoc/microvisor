@@ -1,7 +1,6 @@
-//! Socket ABI: address families, socket types, `sockaddr_in` wire format,
-//! and the `pollfd` structure — the pieces the socket syscalls exchange with
-//! the sandbox. Stage 15 adds `AF_UNIX` for Sentry-resident local socket
-//! pairs; pathname addresses arrive in a later increment.
+//! Socket ABI: address families, IPv4/IPv6 socket-address wire formats, and
+//! the `pollfd` structure — the pieces socket syscalls exchange with the
+//! sandbox. Stage 15 adds `AF_UNIX` for Sentry-resident local socket pairs.
 //!
 //! `struct sockaddr_in` (`uapi/linux/in.h`) is 16 bytes:
 //! `[family u16 LE][port u16 BE][addr u32 BE][zero u64]`. Ports and
@@ -13,7 +12,7 @@
 pub const AF_UNIX: u16 = 1;
 /// `AF_INET` (`uapi/linux/socket.h`).
 pub const AF_INET: u16 = 2;
-/// `AF_INET6` — recognized so we can refuse it precisely (`EAFNOSUPPORT`).
+/// `AF_INET6` (`uapi/linux/socket.h`).
 pub const AF_INET6: u16 = 10;
 /// `SOCK_STREAM` (TCP).
 pub const SOCK_STREAM: i32 = 1;
@@ -41,6 +40,22 @@ pub struct SockAddrIn {
     pub ip: std::net::Ipv4Addr,
     /// Port, host byte order.
     pub port: u16,
+}
+
+/// One parsed Internet socket address.
+///
+/// IPv4 addresses use Linux's 16-byte `sockaddr_in`; IPv6 addresses use the
+/// 28-byte `sockaddr_in6`, including flow-label and scope metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SockAddrInet {
+    /// IPv4 or IPv6 address in host representation.
+    pub ip: std::net::IpAddr,
+    /// Transport port in host byte order.
+    pub port: u16,
+    /// IPv6 flow information in host byte order; zero for IPv4.
+    pub flowinfo: u32,
+    /// IPv6 interface scope identifier; zero for IPv4/global addresses.
+    pub scope_id: u32,
 }
 
 /// Errors from parsing a sandbox-provided sockaddr.
@@ -74,6 +89,72 @@ pub fn serialize_sockaddr_in(addr: &SockAddrIn) -> [u8; 16] {
     out[2..4].copy_from_slice(&addr.port.to_be_bytes());
     out[4..8].copy_from_slice(&addr.ip.octets());
     out
+}
+
+/// Parse either Linux `sockaddr_in` or `sockaddr_in6`.
+///
+/// # Errors
+/// Returns [`SockAddrError::TooShort`] when the family-specific structure is
+/// truncated, or [`SockAddrError::UnsupportedFamily`] for a non-Internet
+/// family.
+pub fn parse_sockaddr_inet(bytes: &[u8]) -> Result<SockAddrInet, SockAddrError> {
+    if bytes.len() < 2 {
+        return Err(SockAddrError::TooShort);
+    }
+    let family = u16::from_le_bytes([bytes[0], bytes[1]]);
+    match family {
+        AF_INET => {
+            let address = parse_sockaddr_in(bytes)?;
+            Ok(SockAddrInet {
+                ip: std::net::IpAddr::V4(address.ip),
+                port: address.port,
+                flowinfo: 0,
+                scope_id: 0,
+            })
+        }
+        AF_INET6 => {
+            if bytes.len() < 28 {
+                return Err(SockAddrError::TooShort);
+            }
+            let port = u16::from_be_bytes([bytes[2], bytes[3]]);
+            let flowinfo = u32::from_be_bytes(bytes[4..8].try_into().expect("four flow bytes"));
+            let ip = std::net::Ipv6Addr::from(
+                <[u8; 16]>::try_from(&bytes[8..24]).expect("sixteen address bytes"),
+            );
+            let scope_id = u32::from_ne_bytes(
+                bytes[24..28]
+                    .try_into()
+                    .expect("four native-endian scope bytes"),
+            );
+            Ok(SockAddrInet {
+                ip: std::net::IpAddr::V6(ip),
+                port,
+                flowinfo,
+                scope_id,
+            })
+        }
+        family => Err(SockAddrError::UnsupportedFamily(family)),
+    }
+}
+
+/// Serialize one Internet address using its Linux family-specific structure.
+pub fn serialize_sockaddr_inet(addr: &SockAddrInet) -> Vec<u8> {
+    match addr.ip {
+        std::net::IpAddr::V4(ip) => serialize_sockaddr_in(&SockAddrIn {
+            ip,
+            port: addr.port,
+        })
+        .to_vec(),
+        std::net::IpAddr::V6(ip) => {
+            let mut out = vec![0u8; 28];
+            out[0..2].copy_from_slice(&AF_INET6.to_le_bytes());
+            out[2..4].copy_from_slice(&addr.port.to_be_bytes());
+            out[4..8].copy_from_slice(&addr.flowinfo.to_be_bytes());
+            out[8..24].copy_from_slice(&ip.octets());
+            out[24..28].copy_from_slice(&addr.scope_id.to_ne_bytes());
+            out
+        }
+    }
 }
 
 /// One `struct pollfd` (8 bytes): `[fd i32][events i16][revents i16]`.
@@ -135,6 +216,20 @@ mod tests {
             parse_sockaddr_in(&b).unwrap_err(),
             SockAddrError::UnsupportedFamily(AF_INET6)
         );
+    }
+
+    #[test]
+    fn sockaddr_in6_roundtrip() {
+        let address = SockAddrInet {
+            ip: "2001:db8::42".parse().unwrap(),
+            port: 443,
+            flowinfo: 0x12345,
+            scope_id: 7,
+        };
+        let bytes = serialize_sockaddr_inet(&address);
+        assert_eq!(bytes.len(), 28);
+        assert_eq!(&bytes[2..4], &443u16.to_be_bytes());
+        assert_eq!(parse_sockaddr_inet(&bytes).unwrap(), address);
     }
 
     #[test]

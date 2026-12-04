@@ -78,7 +78,8 @@ fn print_usage() {
          \n\
          RUNTIME FLAGS:\n\
          \x20   --net I=C[,GW]      bridge IFACE; sandbox address CIDR\n\
-         \x20                       (e.g. --net mv1=10.0.0.2/30,10.0.0.1;\n\
+         \x20                       (IPv4: mv1=10.0.0.2/30,10.0.0.1;\n\
+         \x20                       IPv6: mv1=fd00::2/64,fd00::1;\n\
          \x20                       requires CAP_NET_RAW, or tap:IFACE=... for a\n\
          \x20                       sudo-less persistent tap)\n\
          \x20   --trace-log FILE    write Sentry+Gofer trace lines to FILE\n\
@@ -89,7 +90,9 @@ fn print_usage() {
     );
 }
 
-/// Parse `--net [tap:]IFACE=CIDR[,GW]` into a NetConfig. The `tap:` prefix
+/// Parse `--net [tap:]IFACE=CIDR[,GW]` into a NetConfig. IPv6 addresses use
+/// their ordinary colon notation because `/` and `,` delimit the fields.
+/// The `tap:` prefix
 /// selects the sudo-less TUN/TAP backend (a persistent tap owned by the
 /// current user, created once by root); the default is AF_PACKET, which
 /// needs CAP_NET_RAW.
@@ -106,17 +109,35 @@ fn parse_net(spec: &str) -> Result<avisor_netstack::NetConfig, String> {
         None => (rest, None),
     };
     let (ip, prefix) = cidr
-        .split_once('/')
+        .rsplit_once('/')
         .ok_or_else(|| format!("--net CIDR needs a prefix length, got {cidr:?}"))?;
+    let ip: std::net::IpAddr = ip.parse().map_err(|_| format!("bad IP {ip:?}"))?;
+    let gateway = match gw {
+        Some(value) => Some(
+            value
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| format!("bad gateway {value:?}"))?,
+        ),
+        None => None,
+    };
+    if gateway.is_some_and(|value| value.is_ipv4() != ip.is_ipv4()) {
+        return Err("sandbox address and gateway must use the same IP family".to_string());
+    }
+    let prefix: u8 = prefix
+        .parse()
+        .map_err(|_| format!("bad prefix {prefix:?}"))?;
+    let maximum = if ip.is_ipv4() { 32 } else { 128 };
+    if prefix > maximum {
+        return Err(format!("prefix {prefix} exceeds {maximum} for {ip}"));
+    }
     Ok(avisor_netstack::NetConfig {
         backend,
         iface: iface.to_string(),
-        ip: ip.parse().map_err(|_| format!("bad IP {ip:?}"))?,
-        prefix: prefix.parse().map_err(|_| format!("bad prefix {prefix:?}"))?,
-        gateway: match gw {
-            Some(g) => Some(g.parse().map_err(|_| format!("bad gateway {g:?}"))?),
-            None => None,
-        },
+        addresses: vec![avisor_netstack::NetAddress {
+            ip,
+            prefix,
+            gateway,
+        }],
     })
 }
 
@@ -212,7 +233,43 @@ fn parse_container_args(args: &[String]) -> io::Result<ParsedContainer> {
             }
             Some("--net") => {
                 match parse_net(value!(args)) {
-                    Ok(cfg) => spec.net = Some(cfg),
+                    Ok(cfg) => {
+                        if let Some(existing) = spec.net.as_mut() {
+                            if existing.backend != cfg.backend || existing.iface != cfg.iface {
+                                let message = format!(
+                                    "all --net values must use the same backend and interface; \
+                                     got {:?}:{} and {:?}:{}",
+                                    existing.backend,
+                                    existing.iface,
+                                    cfg.backend,
+                                    cfg.iface
+                                );
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    message,
+                                ));
+                            }
+                            for address in cfg.addresses {
+                                if existing
+                                    .addresses
+                                    .iter()
+                                    .any(|current| current.ip.is_ipv4() == address.ip.is_ipv4())
+                                {
+                                    let message = format!(
+                                        "--net configures more than one {} address",
+                                        if address.ip.is_ipv4() { "IPv4" } else { "IPv6" }
+                                    );
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidInput,
+                                        message,
+                                    ));
+                                }
+                                existing.addresses.push(address);
+                            }
+                        } else {
+                            spec.net = Some(cfg);
+                        }
+                    }
                     Err(msg) => {
                         eprintln!("avisor: {msg}");
                         return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));

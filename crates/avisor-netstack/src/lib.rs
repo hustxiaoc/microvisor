@@ -7,13 +7,15 @@
 //! netstack also owns — the *host bridge* and the *socket API surface*:
 //!
 //! - [`device`]: an `AF_PACKET`-based `smoltcp::phy::Device`. Frames the
-//!   sandbox sends leave through a real host interface; frames arriving for
-//!   the sandbox's MAC are fed to smoltcp. Traffic never touches the Gofer
+//!   sandbox sends leave through a real host interface; IPv4 ARP and IPv6
+//!   Neighbor Discovery resolve peers before frames reach smoltcp. Traffic
+//!   never touches the Gofer
 //!   (files) or the host kernel's TCP/IP stack (which silently drops the
 //!   sandbox's packets because their destination IP is not a local address —
 //!   the same reason there are no stray RSTs).
-//! - [`stack`]: the `NetStack` — interface configuration (sandbox IP, MAC,
-//!   optional gateway), the smoltcp socket set, and *driving*: blocking
+//! - [`stack`]: the `NetStack` — IPv4 or IPv6 interface configuration
+//!   (sandbox IP, MAC, optional same-family gateway), the smoltcp socket set,
+//!   and *driving*: blocking
 //!   socket operations loop `iface.poll()` and sleep on the packet fd until
 //!   the operation completes or its deadline passes.
 //!
@@ -25,7 +27,7 @@ pub mod device;
 pub mod stack;
 
 pub use device::{Backend, HostDevice};
-pub use stack::{NetConfig, NetStack, TcpRecv};
+pub use stack::{NetAddress, NetConfig, NetStack, TcpRecv};
 
 /// smoltcp socket handle, re-exported so the Sentry can name fd entries.
 pub use smoltcp::iface::SocketHandle;

@@ -29,7 +29,9 @@ use std::time::{Duration, Instant as StdInstant};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{icmp, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address};
+use smoltcp::wire::{
+    EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address,
+};
 
 use crate::device::{Backend, HostDevice};
 
@@ -40,14 +42,19 @@ pub struct NetConfig {
     pub backend: Backend,
     /// Host interface to bridge (e.g. `mv1`, `eth0`, or the tap name).
     pub iface: String,
-    /// The sandbox's IPv4 address (must not be assigned to any kernel
-    /// interface — the kernel silently dropping "foreign" packets is what
-    /// keeps it from interfering).
-    pub ip: std::net::Ipv4Addr,
-    /// Prefix length for the sandbox address (e.g. 30 for a /30 veth pair).
+    /// IPv4 and/or IPv6 addresses installed on the one smoltcp interface.
+    pub addresses: Vec<NetAddress>,
+}
+
+/// One statically configured address and optional same-family default gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetAddress {
+    /// The sandbox address, which must not also be assigned to the host.
+    pub ip: std::net::IpAddr,
+    /// CIDR prefix length: at most 32 for IPv4 or 128 for IPv6.
     pub prefix: u8,
-    /// Optional default gateway (for off-link destinations).
-    pub gateway: Option<std::net::Ipv4Addr>,
+    /// Optional same-family gateway used for the default route.
+    pub gateway: Option<std::net::IpAddr>,
 }
 
 /// An IP endpoint in std types (address, port).
@@ -66,12 +73,14 @@ pub struct NetStack {
     device: HostDevice,
     iface: Interface,
     sockets: SocketSet<'static>,
-    /// IPv4 address configured for this sandbox interface.
+    /// IPv4 address configured for this sandbox interface, when present.
     ///
     /// smoltcp keeps this address inside [`Interface`], but socket-facing
     /// Linux APIs such as `getsockname(2)` also need it when a connected UDP
     /// socket asks which source address routing selected.
-    local_ipv4: std::net::Ipv4Addr,
+    local_ipv4: Option<std::net::Ipv4Addr>,
+    /// IPv6 address configured for this sandbox interface, when present.
+    local_ipv6: Option<std::net::Ipv6Addr>,
     /// Next ephemeral port candidate (49152..=65535, wrapping).
     next_ephemeral: u16,
 }
@@ -96,21 +105,41 @@ impl NetStack {
             &mut device,
             now(),
         );
-        let ip = IpCidr::new(IpAddress::from(config.ip), config.prefix);
         iface.update_ip_addrs(|addrs| {
-            addrs.push(ip).expect("one address always fits");
+            for address in &config.addresses {
+                addrs
+                    .push(IpCidr::new(IpAddress::from(address.ip), address.prefix))
+                    .expect("the fixed smoltcp address table has room for dual stack");
+            }
         });
-        if let Some(gw) = config.gateway {
-            iface
-                .routes_mut()
-                .add_default_ipv4_route(Ipv4Address::from(gw))
-                .map_err(|_| io::Error::other("failed to install default route"))?;
+        for address in &config.addresses {
+            if let Some(gateway) = address.gateway {
+                match gateway {
+                    std::net::IpAddr::V4(gateway) => iface
+                        .routes_mut()
+                        .add_default_ipv4_route(Ipv4Address::from(gateway))
+                        .map_err(|_| io::Error::other("failed to install default IPv4 route"))?,
+                    std::net::IpAddr::V6(gateway) => iface
+                        .routes_mut()
+                        .add_default_ipv6_route(Ipv6Address::from(gateway))
+                        .map_err(|_| io::Error::other("failed to install default IPv6 route"))?,
+                };
+            }
         }
+        let local_ipv4 = config.addresses.iter().find_map(|address| match address.ip {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        });
+        let local_ipv6 = config.addresses.iter().find_map(|address| match address.ip {
+            std::net::IpAddr::V4(_) => None,
+            std::net::IpAddr::V6(ip) => Some(ip),
+        });
         Ok(Self {
             device,
             iface,
             sockets: SocketSet::new(vec![]),
-            local_ipv4: config.ip,
+            local_ipv4,
+            local_ipv6,
             next_ephemeral: 49152,
         })
     }
@@ -118,6 +147,36 @@ impl NetStack {
     /// The packet fd, for poll()-based waiting.
     pub fn raw_fd(&self) -> RawFd {
         self.device.raw_fd()
+    }
+
+    /// Return whether this stack is configured for the requested IP family.
+    ///
+    /// One Avisor network attachment currently carries one configured
+    /// address. Supporting both families simultaneously will require the CLI
+    /// to accept multiple addresses; until then sockets of the other family
+    /// fail at `socket(2)` rather than becoming permanently unrouteable.
+    pub fn supports_family(&self, ipv6: bool) -> bool {
+        if ipv6 {
+            self.local_ipv6.is_some()
+        } else {
+            self.local_ipv4.is_some()
+        }
+    }
+
+    /// Return the configured local address for one Internet family.
+    ///
+    /// # Errors
+    /// Returns `EAFNOSUPPORT` when that family was not configured.
+    pub fn local_ip(&self, ipv6: bool) -> Result<std::net::IpAddr, i32> {
+        if ipv6 {
+            self.local_ipv6
+                .map(std::net::IpAddr::V6)
+                .ok_or(libc::EAFNOSUPPORT)
+        } else {
+            self.local_ipv4
+                .map(std::net::IpAddr::V4)
+                .ok_or(libc::EAFNOSUPPORT)
+        }
     }
 
     /// One non-blocking pass of the state machines.
@@ -181,10 +240,11 @@ impl NetStack {
     }
 
     /// `listen(port)`: passively open on a local port.
-    pub fn tcp_listen(&mut self, h: SocketHandle, port: u16) -> Result<(), i32> {
+    pub fn tcp_listen(&mut self, h: SocketHandle, port: u16, ipv6: bool) -> Result<(), i32> {
+        let local_ip = self.local_ip(ipv6)?;
         self.sockets
             .get_mut::<tcp::Socket>(h)
-            .listen(port)
+            .listen((IpAddress::from(local_ip), port))
             .map_err(|_| libc::EADDRINUSE)?;
         self.poll_once();
         Ok(())
@@ -195,7 +255,7 @@ impl NetStack {
     pub fn tcp_connect_start(
         &mut self,
         h: SocketHandle,
-        ip: std::net::Ipv4Addr,
+        ip: std::net::IpAddr,
         port: u16,
     ) -> Result<(), i32> {
         let local_port = self.ephemeral_port();
@@ -245,7 +305,7 @@ impl NetStack {
     pub fn tcp_connect(
         &mut self,
         h: SocketHandle,
-        ip: std::net::Ipv4Addr,
+        ip: std::net::IpAddr,
         port: u16,
         deadline: Option<StdInstant>,
     ) -> Result<(), i32> {
@@ -399,8 +459,7 @@ impl NetStack {
         let conv = |e: smoltcp::wire::IpEndpoint| {
             let ip = match e.addr {
                 IpAddress::Ipv4(v4) => std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4)),
-                #[allow(unreachable_patterns)]
-                _ => std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                IpAddress::Ipv6(v6) => std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6)),
             };
             (ip, e.port)
         };
@@ -424,11 +483,12 @@ impl NetStack {
     }
 
     /// `bind(port)`; port 0 picks an ephemeral port.
-    pub fn udp_bind(&mut self, h: SocketHandle, port: u16) -> Result<u16, i32> {
+    pub fn udp_bind(&mut self, h: SocketHandle, port: u16, ipv6: bool) -> Result<u16, i32> {
         let port = if port == 0 { self.ephemeral_port() } else { port };
+        let local_ip = self.local_ip(ipv6)?;
         self.sockets
             .get_mut::<udp::Socket>(h)
-            .bind(port)
+            .bind((IpAddress::from(local_ip), port))
             .map_err(|_| libc::EADDRINUSE)?;
         Ok(port)
     }
@@ -440,25 +500,18 @@ impl NetStack {
         (ep.port != 0).then_some(ep.port)
     }
 
-    /// The IPv4 source address configured for outbound packets.
-    ///
-    /// A connected UDP socket reports this address from `getsockname(2)`;
-    /// unconnected wildcard-bound sockets continue to report `0.0.0.0`.
-    pub fn local_ipv4(&self) -> std::net::Ipv4Addr {
-        self.local_ipv4
-    }
-
     /// `sendto`: one datagram to (ip, port). Auto-binds an ephemeral port if
     /// the socket was never bound (UDP semantics).
     pub fn udp_send_to(
         &mut self,
         h: SocketHandle,
         data: &[u8],
-        ip: std::net::Ipv4Addr,
+        ip: std::net::IpAddr,
         port: u16,
+        ipv6: bool,
     ) -> Result<usize, i32> {
         loop {
-            if let Some(sent) = self.udp_send_to_once(h, data, ip, port)? {
+            if let Some(sent) = self.udp_send_to_once(h, data, ip, port, ipv6)? {
                 return Ok(sent);
             }
             self.wait_io(None)?;
@@ -474,11 +527,12 @@ impl NetStack {
         &mut self,
         h: SocketHandle,
         data: &[u8],
-        ip: std::net::Ipv4Addr,
+        ip: std::net::IpAddr,
         port: u16,
+        ipv6: bool,
     ) -> Result<Option<usize>, i32> {
         if self.udp_local_port(h).is_none() {
-            self.udp_bind(h, 0)?;
+            self.udp_bind(h, 0, ipv6)?;
         }
         self.poll_once();
         let socket = self.sockets.get_mut::<udp::Socket>(h);
@@ -500,7 +554,7 @@ impl NetStack {
         h: SocketHandle,
         max: usize,
         deadline: Option<StdInstant>,
-    ) -> Result<(Vec<u8>, std::net::Ipv4Addr, u16), i32> {
+    ) -> Result<(Vec<u8>, std::net::IpAddr, u16), i32> {
         loop {
             if let Some(received) = self.udp_recv_from_once(h, max)? {
                 return Ok(received);
@@ -517,7 +571,7 @@ impl NetStack {
         &mut self,
         h: SocketHandle,
         max: usize,
-    ) -> Result<Option<(Vec<u8>, std::net::Ipv4Addr, u16)>, i32> {
+    ) -> Result<Option<(Vec<u8>, std::net::IpAddr, u16)>, i32> {
         self.poll_once();
         let socket = self.sockets.get_mut::<udp::Socket>(h);
         match socket.recv() {
@@ -526,9 +580,12 @@ impl NetStack {
                 let out = data[..n].to_vec();
                 let src = match meta.endpoint.addr {
                     // smoltcp's wire types convert to core::net's.
-                    IpAddress::Ipv4(v4) => std::net::Ipv4Addr::from(v4),
-                    #[allow(unreachable_patterns)]
-                    _ => std::net::Ipv4Addr::UNSPECIFIED,
+                    IpAddress::Ipv4(v4) => {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4))
+                    }
+                    IpAddress::Ipv6(v6) => {
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6))
+                    }
                 };
                 Ok(Some((out, src, meta.endpoint.port)))
             }

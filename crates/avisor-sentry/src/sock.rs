@@ -26,8 +26,8 @@ use std::time::{Duration, Instant};
 
 use avisor_abi::errno;
 use avisor_abi::socket::{
-    self, AF_INET, AF_UNIX, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM, SOCK_STREAM,
-    SOCK_TYPE_MASK, SockAddrIn,
+    self, AF_INET, AF_INET6, AF_UNIX, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, SOCK_DGRAM,
+    SOCK_STREAM, SOCK_TYPE_MASK, SockAddrInet,
 };
 use avisor_netstack::{NetStack, TcpRecv};
 
@@ -276,6 +276,14 @@ pub struct PendingRecv {
     output: RecvOutput,
 }
 
+/// Immutable identity used to revalidate an Internet socket across retries.
+#[derive(Clone, Copy)]
+struct SocketIdentity {
+    handle: avisor_netstack::SocketHandle,
+    kind: SockKind,
+    family: u16,
+}
+
 /// Deferred state for a blocking socket send operation.
 ///
 /// Payload and destination metadata are copied before suspension because the
@@ -284,10 +292,9 @@ pub struct PendingRecv {
 pub struct PendingSend {
     task: std::sync::Arc<Task>,
     fd: i32,
-    handle: avisor_netstack::SocketHandle,
-    kind: SockKind,
+    identity: SocketIdentity,
     data: Vec<u8>,
-    destination: Option<SockAddrIn>,
+    destination: Option<SockAddrInet>,
 }
 
 impl PendingSend {
@@ -305,8 +312,7 @@ impl PendingSend {
         match kernel.send_snapshot(
             &self.task,
             self.fd,
-            self.handle,
-            self.kind,
+            self.identity,
             &self.data,
             self.destination,
         ) {
@@ -782,14 +788,25 @@ impl Kernel {
             trace!("socket(AF_UNIX, type={}) -> fd {fd}", ty & SOCK_TYPE_MASK);
             return Response::ReturnValue(i64::from(fd));
         }
-        if domain as u32 as u16 != AF_INET {
+        let family = domain as u32 as u16;
+        if family != AF_INET && family != AF_INET6 {
             trace!("socket(domain={domain}) -> EAFNOSUPPORT");
             return Response::ReturnErrno(errno::EAFNOSUPPORT);
         }
         let nonblocking = ty & SOCK_NONBLOCK != 0;
+        let family_supported: Result<bool, i32> = with_net!(self, |ns: &mut NetStack| {
+            Ok(ns.supports_family(family == AF_INET6))
+        });
+        match family_supported {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return Response::ReturnErrno(errno::EAFNOSUPPORT),
+        }
         let kind = match (ty & SOCK_TYPE_MASK, protocol) {
             (SOCK_STREAM, 0 | IPPROTO_TCP) => SockKind::Tcp,
-            (SOCK_DGRAM, IPPROTO_ICMP) => SockKind::Icmp,
+            (SOCK_DGRAM, IPPROTO_ICMP) if family == AF_INET => SockKind::Icmp,
+            (SOCK_DGRAM, IPPROTO_ICMP) => {
+                return Response::ReturnErrno(libc::EPROTONOSUPPORT);
+            }
             (SOCK_DGRAM, 0 | IPPROTO_UDP) => SockKind::Udp,
             (SOCK_STREAM | SOCK_DGRAM, _) => {
                 return Response::ReturnErrno(libc::EPROTONOSUPPORT);
@@ -810,6 +827,7 @@ impl Kernel {
         let fd = t.proc_.files.lock().unwrap().install(FdEntry::Socket(SocketEntry {
             handle,
             kind,
+            family,
             state: SockState::Fresh,
             peer: None,
             pending_error: 0,
@@ -1053,7 +1071,11 @@ impl Kernel {
             *endpoint.local_name.lock().unwrap() = Some(address.sun_path_bytes());
             return Response::ReturnValue(0);
         }
-        let sa = match self.read_sockaddr(t, addr, len) {
+        let family = match self.socket_family(t, fd) {
+            Ok(family) => family,
+            Err(error) => return Response::ReturnErrno(error),
+        };
+        let sa = match self.read_sockaddr(t, addr, len, family) {
             Ok(sa) => sa,
             Err(e) => return Response::ReturnErrno(e),
         };
@@ -1070,9 +1092,10 @@ impl Kernel {
             }
             SockKind::Udp => {
                 let handle = entry.handle;
+                let ipv6 = entry.family == AF_INET6;
                 drop(fs);
                 let r = with_net!(self, |ns: &mut NetStack| ns
-                    .udp_bind(handle, sa.port)
+                    .udp_bind(handle, sa.port, ipv6)
                     .map(|_| ()));
                 if let Err(e) = r {
                     return Response::ReturnErrno(e);
@@ -1136,6 +1159,7 @@ impl Kernel {
             _ => return Response::ReturnErrno(errno::EINVAL),
         };
         let handle = entry.handle;
+        let ipv6 = entry.family == AF_INET6;
         drop(fs);
         let r = with_net!(self, |ns: &mut NetStack| {
             if port == 0 {
@@ -1143,9 +1167,9 @@ impl Kernel {
                 // throwaway... simpler: netstack listens on an ephemeral port
                 // we choose here.
                 let p = 49152 + (std::process::id() % 1000) as u16;
-                ns.tcp_listen(handle, p)
+                ns.tcp_listen(handle, p, ipv6)
             } else {
-                ns.tcp_listen(handle, port)
+                ns.tcp_listen(handle, port, ipv6)
             }
         });
         if let Err(e) = r {
@@ -1267,7 +1291,11 @@ impl Kernel {
             *endpoint.peer_name.lock().unwrap() = Some(address.sun_path_bytes());
             return Ok(Response::ReturnValue(0));
         }
-        let sa = match self.read_sockaddr(&t, addr, len) {
+        let family = match self.socket_family(&t, fd) {
+            Ok(family) => family,
+            Err(error) => return Ok(Response::ReturnErrno(error)),
+        };
+        let sa = match self.read_sockaddr(&t, addr, len, family) {
             Ok(sa) => sa,
             Err(e) => return Ok(Response::ReturnErrno(e)),
         };
@@ -1277,7 +1305,12 @@ impl Kernel {
             Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
             None => return Ok(Response::ReturnErrno(errno::EBADF)),
         };
-        let (handle, kind, nonblocking) = (entry.handle, entry.kind, entry.nonblocking);
+        let (handle, kind, ipv6, nonblocking) = (
+            entry.handle,
+            entry.kind,
+            entry.family == AF_INET6,
+            entry.nonblocking,
+        );
         match kind {
             SockKind::Udp => {
                 // Linux implicitly binds a fresh UDP socket during connect,
@@ -1289,7 +1322,7 @@ impl Kernel {
                     return Ok(Response::ReturnErrno(errno::EAFNOSUPPORT));
                 };
                 if ns.udp_local_port(handle).is_none()
-                    && let Err(error) = ns.udp_bind(handle, 0)
+                    && let Err(error) = ns.udp_bind(handle, 0, ipv6)
                 {
                     return Ok(Response::ReturnErrno(error));
                 }
@@ -1503,11 +1536,11 @@ impl Kernel {
             trace!("accept(AF_UNIX, fd={fd}) -> fd {conn_fd}");
             return AcceptSnapshot::Complete(Response::ReturnValue(i64::from(conn_fd)));
         }
-        let handle = match fs.get(fd) {
+        let (handle, family) = match fs.get(fd) {
             Some(FdEntry::Socket(entry))
                 if entry.kind == SockKind::Tcp && entry.state == SockState::Listening =>
             {
-                entry.handle
+                (entry.handle, entry.family)
             }
             Some(FdEntry::Socket(_)) => {
                 return AcceptSnapshot::Complete(Response::ReturnErrno(errno::EINVAL));
@@ -1529,7 +1562,7 @@ impl Kernel {
         let (local, remote) = ns.tcp_endpoints(handle);
         let local_port = local.map(|(_, p)| p).unwrap_or(0);
         let new_listener = ns.tcp_open();
-        if let Err(e) = ns.tcp_listen(new_listener, local_port) {
+        if let Err(e) = ns.tcp_listen(new_listener, local_port, family == AF_INET6) {
             ns.remove(new_listener);
             return AcceptSnapshot::Complete(Response::ReturnErrno(e));
         }
@@ -1546,7 +1579,7 @@ impl Kernel {
         // fd; if either faults, abort the consumed connection while leaving
         // the replacement listener usable.
         if addr != 0
-            && let Some((std::net::IpAddr::V4(v4), port)) = remote
+            && let Some((ip, port)) = remote
         {
             let capacity = match child_mem::read(t.mem_pid(), addr_len, 4) {
                 Ok(bytes) => u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize,
@@ -1556,7 +1589,12 @@ impl Kernel {
                     return AcceptSnapshot::Complete(Response::ReturnErrno(errno_of(&error)));
                 }
             };
-            let bytes = socket::serialize_sockaddr_in(&SockAddrIn { ip: v4, port });
+            let bytes = socket::serialize_sockaddr_inet(&SockAddrInet {
+                ip,
+                port,
+                flowinfo: 0,
+                scope_id: 0,
+            });
             let copied = capacity.min(bytes.len());
             if let Err(error) = child_mem::write(t.mem_pid(), addr, &bytes[..copied]) {
                 ns.tcp_abort(handle);
@@ -1577,6 +1615,7 @@ impl Kernel {
             FdEntry::Socket(SocketEntry {
                 handle,
                 kind: SockKind::Tcp,
+                family,
                 state: SockState::Connected,
                 peer: None,
                 pending_error: 0,
@@ -1614,7 +1653,11 @@ impl Kernel {
             Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
         };
         let dest = if dest != 0 {
-            match self.read_sockaddr(&t, dest, destlen) {
+            let family = match self.socket_family(&t, fd) {
+                Ok(family) => family,
+                Err(error) => return Ok(Response::ReturnErrno(error)),
+            };
+            match self.read_sockaddr(&t, dest, destlen, family) {
                 Ok(sa) => Some(sa),
                 Err(e) => return Ok(Response::ReturnErrno(e)),
             }
@@ -1797,7 +1840,11 @@ impl Kernel {
             return Ok(Response::ReturnErrno(errno::EOPNOTSUPP));
         }
         let destination = if name != 0 {
-            match self.read_sockaddr(&t, name, namelen) {
+            let family = match self.socket_family(&t, fd) {
+                Ok(family) => family,
+                Err(error) => return Ok(Response::ReturnErrno(error)),
+            };
+            match self.read_sockaddr(&t, name, namelen, family) {
                 Ok(address) => Some(address),
                 Err(error) => return Ok(Response::ReturnErrno(error)),
             }
@@ -2074,7 +2121,15 @@ impl Kernel {
             },
             SockKind::Udp => match ns.udp_recv_from_once(expected_handle, output.capacity()) {
                 Ok(Some((data, ip, port))) => {
-                    Some((data, Some(SockAddrIn { ip, port })))
+                    Some((
+                        data,
+                        Some(SockAddrInet {
+                            ip,
+                            port,
+                            flowinfo: 0,
+                            scope_id: 0,
+                        }),
+                    ))
                 }
                 Ok(None) => None,
                 Err(error) => {
@@ -2082,7 +2137,15 @@ impl Kernel {
                 }
             },
             SockKind::Icmp => match ns.icmp_recv_from_once(expected_handle, output.capacity()) {
-                Ok(Some((data, ip))) => Some((data, Some(SockAddrIn { ip, port: 0 }))),
+                Ok(Some((data, ip))) => Some((
+                    data,
+                    Some(SockAddrInet {
+                        ip: std::net::IpAddr::V4(ip),
+                        port: 0,
+                        flowinfo: 0,
+                        scope_id: 0,
+                    }),
+                )),
                 Ok(None) => None,
                 Err(error) => {
                     return RecvSnapshot::Complete(Response::ReturnErrno(error));
@@ -2104,19 +2167,27 @@ impl Kernel {
         fd: i32,
         data: Vec<u8>,
         flags: i32,
-        destination: Option<SockAddrIn>,
+        destination: Option<SockAddrInet>,
     ) -> Result<Response, PendingSyscall> {
-        let (handle, kind, peer, nonblocking) = {
+        let (identity, peer, nonblocking) = {
             let fs = t.proc_.files.lock().unwrap();
             match fs.get(fd) {
                 Some(FdEntry::Socket(entry)) => {
-                    (entry.handle, entry.kind, entry.peer, entry.nonblocking)
+                    (
+                        SocketIdentity {
+                            handle: entry.handle,
+                            kind: entry.kind,
+                            family: entry.family,
+                        },
+                        entry.peer,
+                        entry.nonblocking,
+                    )
                 }
                 Some(_) => return Ok(Response::ReturnErrno(errno::ENOTSOCK)),
                 None => return Ok(Response::ReturnErrno(errno::EBADF)),
             }
         };
-        let destination = match kind {
+        let destination = match identity.kind {
             SockKind::Tcp if destination.is_some() => {
                 return Ok(Response::ReturnErrno(errno::EISCONN));
             }
@@ -2130,7 +2201,13 @@ impl Kernel {
                 None => return Ok(Response::ReturnErrno(libc::EDESTADDRREQ)),
             },
         };
-        match self.send_snapshot(&t, fd, handle, kind, &data, destination) {
+        match self.send_snapshot(
+            &t,
+            fd,
+            identity,
+            &data,
+            destination,
+        ) {
             SendSnapshot::Complete(response) => Ok(response),
             SendSnapshot::Pending
                 if nonblocking || flags & MSG_DONTWAIT != 0 =>
@@ -2140,8 +2217,7 @@ impl Kernel {
             SendSnapshot::Pending => Err(PendingSyscall::Send(PendingSend {
                 task: t,
                 fd,
-                handle,
-                kind,
+                identity,
                 data,
                 destination,
             })),
@@ -2157,15 +2233,16 @@ impl Kernel {
         &self,
         t: &Task,
         fd: i32,
-        expected_handle: avisor_netstack::SocketHandle,
-        expected_kind: SockKind,
+        identity: SocketIdentity,
         data: &[u8],
-        destination: Option<SockAddrIn>,
+        destination: Option<SockAddrInet>,
     ) -> SendSnapshot {
         let fs = t.proc_.files.lock().unwrap();
         match fs.get(fd) {
             Some(FdEntry::Socket(entry))
-                if entry.handle == expected_handle && entry.kind == expected_kind => {}
+                if entry.handle == identity.handle
+                    && entry.kind == identity.kind
+                    && entry.family == identity.family => {}
             Some(FdEntry::Socket(_)) => {
                 return SendSnapshot::Complete(Response::ReturnErrno(errno::EINVAL));
             }
@@ -2176,24 +2253,28 @@ impl Kernel {
         let Some(ns) = net.as_mut() else {
             return SendSnapshot::Complete(Response::ReturnErrno(errno::EAFNOSUPPORT));
         };
-        let result = match expected_kind {
-            SockKind::Tcp => ns.tcp_send_once(expected_handle, data),
+        let result = match identity.kind {
+            SockKind::Tcp => ns.tcp_send_once(identity.handle, data),
             SockKind::Udp => {
                 let Some(destination) = destination else {
                     return SendSnapshot::Complete(Response::ReturnErrno(errno::ENOTCONN));
                 };
                 ns.udp_send_to_once(
-                    expected_handle,
+                    identity.handle,
                     data,
                     destination.ip,
                     destination.port,
+                    identity.family == AF_INET6,
                 )
             }
             SockKind::Icmp => {
                 let Some(destination) = destination else {
                     return SendSnapshot::Complete(Response::ReturnErrno(libc::EDESTADDRREQ));
                 };
-                ns.icmp_send_to_once(expected_handle, data, destination.ip)
+                let std::net::IpAddr::V4(ip) = destination.ip else {
+                    return SendSnapshot::Complete(Response::ReturnErrno(errno::EAFNOSUPPORT));
+                };
+                ns.icmp_send_to_once(identity.handle, data, ip)
             }
         };
         match result {
@@ -2280,10 +2361,16 @@ impl Kernel {
         }
         let mut fs = t.proc_.files.lock().unwrap();
         let entry = socket_entry!(fs, fd);
-        let (handle, kind, state, stored_peer) = (entry.handle, entry.kind, entry.state, entry.peer);
+        let (handle, kind, family, state, stored_peer) = (
+            entry.handle,
+            entry.kind,
+            entry.family,
+            entry.state,
+            entry.peer,
+        );
         drop(fs);
 
-        let result: Option<SockAddrIn> = match kind {
+        let result: Option<SockAddrInet> = match kind {
             SockKind::Udp => {
                 if peer {
                     stored_peer
@@ -2293,16 +2380,21 @@ impl Kernel {
                         return Response::ReturnErrno(errno::EAFNOSUPPORT);
                     };
                     let port = ns.udp_local_port(handle).unwrap_or(0);
-                    Some(SockAddrIn {
+                    Some(SockAddrInet {
                         // A connected wildcard socket reports the concrete
                         // route-selected source. Before connect, Linux keeps
                         // reporting the wildcard address.
                         ip: if state == SockState::Connected {
-                            ns.local_ipv4()
+                            match ns.local_ip(family == AF_INET6) {
+                                Ok(ip) => ip,
+                                Err(error) => return Response::ReturnErrno(error),
+                            }
                         } else {
-                            std::net::Ipv4Addr::UNSPECIFIED
+                            unspecified_for_family(family)
                         },
                         port,
+                        flowinfo: 0,
+                        scope_id: 0,
                     })
                 }
             }
@@ -2314,13 +2406,18 @@ impl Kernel {
                     let Some(ns) = net.as_ref() else {
                         return Response::ReturnErrno(errno::EAFNOSUPPORT);
                     };
-                    Some(SockAddrIn {
+                    Some(SockAddrInet {
                         ip: if state == SockState::Connected {
-                            ns.local_ipv4()
+                            match ns.local_ip(false) {
+                                Ok(ip) => ip,
+                                Err(error) => return Response::ReturnErrno(error),
+                            }
                         } else {
-                            std::net::Ipv4Addr::UNSPECIFIED
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
                         },
                         port: 0,
+                        flowinfo: 0,
+                        scope_id: 0,
                     })
                 }
             }
@@ -2331,16 +2428,20 @@ impl Kernel {
                 };
                 let (local, remote) = ns.tcp_endpoints(handle);
                 let ep = if peer { remote } else { local };
-                ep.and_then(|(ip, port)| match ip {
-                    std::net::IpAddr::V4(v4) => Some(SockAddrIn { ip: v4, port }),
-                    _ => None,
+                ep.map(|(ip, port)| SockAddrInet {
+                    ip,
+                    port,
+                    flowinfo: 0,
+                    scope_id: 0,
                 })
                 .or(if peer || state == SockState::Fresh {
                     None
                 } else {
-                    Some(SockAddrIn {
-                        ip: std::net::Ipv4Addr::UNSPECIFIED,
+                    Some(SockAddrInet {
+                        ip: unspecified_for_family(family),
                         port: 0,
+                        flowinfo: 0,
+                        scope_id: 0,
                     })
                 })
             }
@@ -2349,17 +2450,21 @@ impl Kernel {
             Some(sa) => sa,
             None => return Response::ReturnErrno(errno::ENOTCONN),
         };
-        let bytes = socket::serialize_sockaddr_in(&sa);
-        // Read the caller's buffer size, write min(len, 16), store back 16.
+        let bytes = socket::serialize_sockaddr_inet(&sa);
+        // Write the family-specific full size back through socklen_t.
         let cap = match child_mem::read(t.mem_pid(), len_ptr, 4) {
             Ok(b) => u32::from_le_bytes(b[0..4].try_into().unwrap()) as usize,
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         };
-        let n = cap.min(16);
+        let n = cap.min(bytes.len());
         if let Err(e) = child_mem::write(t.mem_pid(), addr, &bytes[..n]) {
             return Response::ReturnErrno(errno_of(&e));
         }
-        let _ = child_mem::write(t.mem_pid(), len_ptr, &16u32.to_le_bytes());
+        let _ = child_mem::write(
+            t.mem_pid(),
+            len_ptr,
+            &(bytes.len() as u32).to_le_bytes(),
+        );
         Response::ReturnValue(0)
     }
 
@@ -2724,14 +2829,36 @@ impl Kernel {
         }
     }
 
-    /// Read and parse a `sockaddr_in` from the child.
-    fn read_sockaddr(&self, t: &Task, addr: u64, len: u64) -> Result<SockAddrIn, i32> {
+    /// Return the immutable address family of one Internet socket fd.
+    fn socket_family(&self, t: &Task, fd: i32) -> Result<u16, i32> {
+        let files = t.proc_.files.lock().unwrap();
+        match files.get(fd) {
+            Some(FdEntry::Socket(entry)) => Ok(entry.family),
+            Some(_) => Err(errno::ENOTSOCK),
+            None => Err(errno::EBADF),
+        }
+    }
+
+    /// Read and parse a family-matched Internet sockaddr from the child.
+    fn read_sockaddr(
+        &self,
+        t: &Task,
+        addr: u64,
+        len: u64,
+        expected_family: u16,
+    ) -> Result<SockAddrInet, i32> {
         if !(16..=128).contains(&len) {
             return Err(errno::EINVAL);
         }
         let bytes = child_mem::read(t.mem_pid(), addr, len).map_err(|e| errno_of(&e))?;
-        match socket::parse_sockaddr_in(&bytes) {
-            Ok(sa) => Ok(sa),
+        match socket::parse_sockaddr_inet(&bytes) {
+            Ok(sa)
+                if (expected_family == AF_INET && sa.ip.is_ipv4())
+                    || (expected_family == AF_INET6 && sa.ip.is_ipv6()) =>
+            {
+                Ok(sa)
+            }
+            Ok(_) => Err(errno::EAFNOSUPPORT),
             Err(socket::SockAddrError::TooShort) => Err(errno::EINVAL),
             Err(socket::SockAddrError::UnsupportedFamily(fam)) => {
                 trace!("sockaddr family {fam} -> EAFNOSUPPORT");
@@ -2773,7 +2900,7 @@ fn complete_recv_output(
     t: &Task,
     output: &RecvOutput,
     data: &[u8],
-    source: Option<SockAddrIn>,
+    source: Option<SockAddrInet>,
 ) -> Response {
     match output {
         RecvOutput::Flat {
@@ -2792,7 +2919,7 @@ fn complete_recv_output(
                     Ok(bytes) => u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize,
                     Err(error) => return Response::ReturnErrno(errno_of(&error)),
                 };
-                let bytes = socket::serialize_sockaddr_in(&source);
+                let bytes = socket::serialize_sockaddr_inet(&source);
                 let copied = capacity.min(bytes.len());
                 if let Err(error) = child_mem::write(t.mem_pid(), *src, &bytes[..copied]) {
                     return Response::ReturnErrno(errno_of(&error));
@@ -2828,7 +2955,7 @@ fn complete_recv_output(
             if *name != 0
                 && let Some(source) = source
             {
-                let bytes = socket::serialize_sockaddr_in(&source);
+                let bytes = socket::serialize_sockaddr_inet(&source);
                 let copied = (*name_len).min(bytes.len());
                 if let Err(error) = child_mem::write(t.mem_pid(), *name, &bytes[..copied]) {
                     return Response::ReturnErrno(errno_of(&error));
@@ -2926,6 +3053,15 @@ fn read_fds_set(t: &Task, ptr: u64, nbytes: usize) -> Result<Vec<u64>, i32> {
         set[i] = u64::from_le_bytes(chunk.try_into().unwrap());
     }
     Ok(set)
+}
+
+/// Return the wildcard address associated with one Internet socket family.
+fn unspecified_for_family(family: u16) -> std::net::IpAddr {
+    if family == AF_INET6 {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    } else {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    }
 }
 
 /// Compute the select deadline from a timeval (`select`) or timespec

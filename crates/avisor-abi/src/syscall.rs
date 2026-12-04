@@ -52,7 +52,7 @@ pub const SYS_GETITIMER: i32 = 36;
 pub const SYS_SETITIMER: i32 = 38;
 /// `getpid()`
 pub const SYS_GETPID: i32 = 39;
-/// `socket(domain, type, protocol)` — Stage 3: AF_INET only, via the netstack.
+/// `socket(domain, type, protocol)` — Internet families use the netstack.
 pub const SYS_SOCKET: i32 = 41;
 /// `socketpair(2)` on Linux x86_64.
 pub const SYS_SOCKETPAIR: i32 = 53;
