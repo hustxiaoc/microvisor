@@ -164,4 +164,5 @@ cc -static -O2 -o /tmp/wait_sigmask tests/programs/wait_sigmask.c
 
 The detailed rationale is in
 [`docs/design/stage-24-signal-aware-waits.md`](../design/stage-24-signal-aware-waits.md).
-The commit link is added after this stage is committed.
+The implementation landed in
+[commit `4ce2a15`](https://github.com/provon/avisor/commit/4ce2a15).

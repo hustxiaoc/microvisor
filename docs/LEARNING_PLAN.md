@@ -1069,6 +1069,7 @@ image.
 > [`docs/stages/stage-24-signal-aware-waits.md`](stages/stage-24-signal-aware-waits.md);
 > design record:
 > [`docs/design/stage-24-signal-aware-waits.md`](design/stage-24-signal-aware-waits.md).
+> ([commit `4ce2a15`](https://github.com/provon/avisor/commit/4ce2a15))
 
 Complete the Post-Stage-14 roadmap's "temporary wait masks" item: the
 `p*` wait syscalls now install the caller's sigmask for the duration of the
