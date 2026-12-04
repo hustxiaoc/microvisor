@@ -1,0 +1,206 @@
+# HTTPS Egress Mediation and Credential Injection
+
+**Status:** Milestone 1 implemented (Stage 26). This document records the
+design; the "Implementation record" section below lists the concrete
+decisions taken. Milestone 2 remains proposed follow-up work.
+
+## Problem
+
+Let a sandboxed application call an approved HTTPS API without giving the
+application the upstream credential. The proxy should either replace an opaque
+credential placeholder supplied by an SDK or add a configured header when the
+application supplies none. Preserve the original API URL for clients that
+support a forward proxy; tackle clients that cannot configure one separately.
+
+TCP mediation and HTTP inspection are different operations. A TCP proxy can
+carry TLS ciphertext but cannot edit a header inside it. An ordinary HTTP
+`CONNECT` tunnel does not change this. Header injection requires the client to
+trust a proxy certificate, the proxy to terminate client TLS, and the proxy to
+establish a separate, verified TLS connection to the upstream.
+
+## Reference: OpenShell
+
+OpenShell checkout `22c8e35` has both an explicit proxy entry point and a
+transparent path. In its seccomp-broker path:
+
+1. Policy DNS gives the workload a synthetic IP for an approved hostname and
+   records the mapping. DNS preserves the name for later policy evaluation; it
+   does not itself redirect a TCP stream.
+2. The broker intercepts the workload's `connect(2)` and sends its destination
+   and process identity to the Supervisor. After admission, the broker connects
+   the workload socket to a local relay. It hands the relay stream to the
+   Supervisor while preserving the original destination as metadata.
+3. The Supervisor recovers the hostname and feeds the stream into its internal
+   `CONNECT` pipeline. It can present a hostname certificate signed by a CA
+   trusted by the sandbox, inspect the decrypted request, and establish a
+   separate TLS session to the real server.
+4. Provider policies bind static placeholder replacement and dynamic token
+   grants to approved destinations. A raw TLS tunnel cannot inject a header.
+
+Source entry points in OpenShell: `connect_socket` and `establish_relay` in
+`crates/openshell-sandbox/src/network_broker.rs`, `handle_mediated_connection`
+in `crates/openshell-supervisor-network/src/proxy.rs`, and the TLS and token
+grant modules under `crates/openshell-supervisor-network/src/l7/`.
+
+## Avisor Architecture
+
+Avisor already intercepts network syscalls, but Internet sockets are
+`smoltcp` objects, not native TCP file descriptors. Its Sentry network handlers
+are in [`network/sock.rs`](../../crates/avisor-sentry/src/network/sock.rs), and
+its container setup supplies an injected resolver configuration through
+[`container.rs`](../../crates/avisor-sentry/src/container/container.rs).
+Do not copy OpenShell's retained-host-socket relay into Avisor. Keep guest TCP
+in `smoltcp` and run TLS, HTTP parsing, and secret loading in a separate
+host-side gateway reachable over TAP. The Gofer does not handle network
+traffic or credentials. The Sentry does not read gateway secret files or
+perform TLS inspection.
+
+```text
+Guest application       Host-side gateway                  Upstream API
+      |                         |                                |
+      |-- CONNECT api:443 ----->|  authenticate + authorize      |
+      |== TLS for api =========>|                                |
+      |-- HTTP request in TLS ->|  check route + inject header   |
+      |                         |== verified TLS for api =======>|
+      |<--------- response -----|<--------- response ------------|
+```
+
+### Milestone 1: Explicit Inspection Proxy
+
+- Run the gateway as an opt-in companion process. Reuse TAP networking and
+  the existing `--env` option for clients that honor `HTTPS_PROXY`, and
+  provision the gateway CA's public certificate through the workload's normal
+  trust configuration. Do not put the CA private key or upstream token in the
+  rootfs, guest environment, or CLI arguments.
+- Admit one exact hostname and port initially. Use configured upstream
+  identities rather than a caller-selected dial target. Check the tunnel
+  authority and TLS name, then validate HTTP request authority, method, and
+  path before injection on **each** request, including on reused connections.
+  Reject inconsistent authorities. Validate the resolved upstream address
+  against deployment policy and verify its TLS certificate for the configured
+  hostname. Do not follow redirects in the gateway.
+- Authenticate the sandbox before permitting a credentialed route. Do not
+  assume a TAP source IP is a trustworthy identity on a shared network. For
+  the first dedicated TAP deployment, use a per-sandbox gateway listener with
+  host-enforced isolation, or require separate proxy authentication. A proxy
+  login identifies the sandbox; the upstream Token is a separate credential.
+- Start with one host-managed static token source. Support a route-level
+  **inject** mode that removes all existing copies of the configured header
+  before setting it, and optionally a **replace** mode that requires a known,
+  sandbox-scoped placeholder in the configured header. A placeholder is a
+  reference, not proof of sandbox identity. Reject unknown or out-of-scope
+  placeholders rather than forwarding them. OAuth grants, caching, and
+  rotation are follow-up work, not prerequisites for automatic injection.
+- If mediation is mandatory, enforce a default-deny guest egress policy on
+  the workload-side boundary, allowing only the gateway and required
+  infrastructure such as the approved resolver. Cover IPv4 and IPv6 and
+  deny direct TCP, UDP/QUIC, and alternate resolver paths where not required.
+  Keep gateway-originated upstream traffic separate. Proxy variables alone
+  are configuration, not enforcement.
+
+### Milestone 2: Transparent Mediation
+
+Pursue this only for clients that cannot configure a proxy. Introduce a
+policy DNS resolver and a per-sandbox mapping from synthetic addresses to
+approved names. Supply its address via the existing resolver-config seam.
+When a guest makes a TCP connection to a mapped address, the preferred design
+is to route the synthetic address range over TAP to dedicated gateway ingress
+and preserve the original destination there. The DNS service and gateway must
+share the sandbox's mapping scope, lifetime, and policy generation. Never
+authorize or inject a credential based solely on untrusted SNI or HTTP Host.
+Reject a missing or stale mapping unless it can be refreshed and reauthorized
+for the same name. Do not recycle an address to another name within the
+sandbox lifetime.
+
+If the network backend cannot preserve a reliable destination identity at
+gateway ingress, evaluate a narrow Sentry `connect(2)` routing hook instead.
+It would map the logical guest destination to gateway ingress while retaining
+the original peer for guest-visible socket queries and passing trustworthy
+destination metadata to the gateway. It must preserve blocking and nonblocking
+connect, `EINPROGRESS`, `SO_ERROR`, and poll/epoll readiness through the existing
+reactor. Do not introduce guest host-socket descriptors or a second Sentry
+runtime. Neither transparent option removes the need for a trusted client CA.
+
+## Limits and Verification
+
+Start with inspectable HTTP/1.1 over TLS. Certificate pinning, client-held
+upstream mTLS keys, HTTP/3, and arbitrary TCP protocols are not supported for
+credential injection in this milestone. If an opaque passthrough route is
+added later, make it explicit, separately authorized, and never credentialed.
+Inspection or policy failure on a credentialed route must not fall back to
+passthrough. Bound request headers, connection lifetimes, and concurrent
+connections. Do not log tokens, placeholders, or raw authorization headers.
+
+Verify with a sandboxed client, a local TLS upstream, and a synthetic test
+token; no real provider account is required:
+
+- The client keeps its original API URL, trusts the configured CA, and can
+  call the allowed route without the upstream token. The upstream sees
+  exactly one injected header, even if the client supplied duplicates.
+- Wrong sandbox identity, disallowed host or path, mismatched authority,
+  untrusted upstream certificate, or unavailable credentials fail without a
+  credential-bearing upstream request. An upstream redirect does not trigger
+  a second gateway request carrying the credential.
+- Removing proxy settings does not permit direct egress in mandatory mode.
+  Guest-visible environment, responses from the controlled upstream, and
+  gateway logs do not contain the test token. Real upstreams must be trusted
+  not to reflect credentials in responses; this is not a response-redaction
+  or data-loss-prevention system.
+- The transparent milestone adds a no-proxy-environment test, mapping
+  isolation and policy reload checks, and native comparisons for socket
+  completion and error semantics. Ordinary `avisor run` behavior without
+  mediation remains unchanged.
+
+## Implementation Record (Milestone 1, Stage 26)
+
+The concrete decisions taken, beyond what the sections above prescribe:
+
+- **Gateway process.** A new crate, `avisor-egress`, forked by the CLI
+  before container preparation (the Gofer pattern: socketpair + fork, child
+  calls `avisor_egress::serve`). The fork happens while the CLI is still
+  single-threaded; the gateway then runs blocking `std::net` with one
+  thread per connection (cap 64) — no async runtime, matching the Gofer's
+  discipline. Teardown is EOF-driven: dropping the supervisor's socket end
+  makes the gateway's watchdog exit the process.
+- **TLS stack.** rustls (ring provider) for both directions; rcgen for the
+  CA and per-host leaf issuance. New dependencies, approved for this stage.
+- **CA provisioning.** The CA is generated inside the gateway at startup
+  (ephemeral; a pinned CA may be configured) and the private key never
+  leaves the process. The public certificate crosses the socketpair
+  handshake, and the CLI injects it into the guest at
+  `/etc/ssl/certs/avisor-egress-ca.pem` via the Stage 16 `BindFile`
+  mechanism. Clients use it through their normal trust configuration
+  (`SSL_CERT_FILE` / `--cacert` in the test).
+- **Sandbox authentication.** Listener isolation, the design's first
+  option: the gateway binds the host side of the dedicated per-sandbox
+  veth pair, so only that sandbox can reach it. Proxy authentication
+  remains follow-up work for shared-network deployments.
+- **Route model.** Exact `host:port` authorities; per-route upstream dial
+  target, upstream TLS verification name (`upstream_name`, which may
+  differ from the CONNECT host), pinned upstream CA roots (no system-root
+  dependency), optional `path_prefix`, and an `allow_addr` CIDR list that
+  resolved upstream addresses must satisfy (mandatory for hostname
+  upstreams — the SSRF guard). Configuration is a hand-rolled line format
+  (`--egress FILE`); unknown keys are fatal.
+- **Injection.** `inject` strips every existing copy of the configured
+  header and sets exactly one; `replace` requires every copy to carry the
+  configured placeholder and substitutes it, rejecting anything else with
+  403 before any upstream traffic. The token comes from a host-side file
+  and is never logged.
+- **Egress enforcement.** `EgressPolicy` in the Sentry
+  (`kernel/egress.rs`): with `--egress`, `connect(2)` permits only the
+  gateway's address and all datagram sends fail with `EPERM`; without it,
+  behavior is unchanged. The check sits at the syscall boundary (the
+  workload-side boundary), not in smoltcp.
+- **HTTP scope.** Hand-rolled bounded HTTP/1.1 (16 KiB heads, obs-fold
+  refused, Content-Length+Transfer-Encoding refused per RFC 9112 §6.1);
+  bodies stream verbatim by framing; keep-alive validated per request;
+  redirects relayed, never followed.
+- **Managed mode.** `avisor create` does not yet spawn the gateway; the
+  same three-line pattern in `run_shim` is follow-up work.
+- **Verification.** `tests/syscalls.rs::stage26_egress_gateway_injects_and_denies`
+  covers the Milestone-1 checklist with a local python TLS upstream and a
+  synthetic token: single injected header despite client duplicates,
+  replace-mode placeholder rules, 403 for unconfigured authorities,
+  relayed-not-followed redirects, EPERM for direct egress, and token
+  absence from the guest environment and gateway logs.

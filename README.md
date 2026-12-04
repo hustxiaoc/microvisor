@@ -184,6 +184,7 @@ avisor/
 │   ├── avisor-sentry/    # user-space kernel, physically grouped by subsystem
 │   ├── avisor-gofer/     # 9P2000.L file server over Unix socket
 │   ├── avisor-netstack/  # smoltcp bridge + AF_PACKET host access
+│   ├── avisor-egress/    # HTTPS egress gateway: TLS-terminating forward proxy
 │   └── avisor-cli/       # `avisor run <binary> [args...]`
 ├── tests/
 │   ├── syscalls/             # per-syscall integration tests

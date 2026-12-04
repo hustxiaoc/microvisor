@@ -1,0 +1,419 @@
+//! Gateway configuration: a small line-based format, parsed once at startup.
+//!
+//! The format is deliberately hand-rolled (no serde/toml dependency) and
+//! strict: unknown keys, missing required keys, and malformed values are
+//! fatal startup errors, because a silently misread credential route is a
+//! security bug, not a convenience issue. Example:
+//!
+//! ```text
+//! listen = 10.0.0.1:8443
+//! ca_cert = /run/avisor/egress-ca.pem      # optional; ephemeral if absent
+//! ca_key = /run/avisor/egress-ca-key.pem   # required with ca_cert
+//!
+//! [[route]]
+//! host = api.example.com
+//! port = 443
+//! upstream = 203.0.113.10:443
+//! upstream_name = api.example.com
+//! upstream_ca = /run/avisor/upstream-roots.pem
+//! header = Authorization
+//! mode = inject
+//! token_file = /run/avisor/api-token
+//! path_prefix = /v1/
+//! allow_addr = 203.0.113.0/24
+//! ```
+//!
+//! Every route is an exact `host:port` authority the proxy will admit; the
+//! upstream dial target and verification name come from the config, never
+//! from the caller-selected CONNECT target beyond that admission check —
+//! the design doc's "configured upstream identities, not a caller-selected
+//! dial target" rule.
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
+
+/// A parsed gateway configuration.
+pub struct Config {
+    /// Host-side address the proxy listens on (the veth/tap host address).
+    pub listen: SocketAddr,
+    /// CA provisioning: ephemeral per-run, or loaded from files.
+    pub ca: CaSource,
+    /// Admitted routes; at least one is required.
+    pub routes: Vec<Route>,
+}
+
+/// Where the TLS-interception CA comes from.
+pub enum CaSource {
+    /// Generate a fresh CA at startup; the public half is handed to the
+    /// supervisor for guest trust provisioning. The default: no long-lived
+    /// private key ever exists on disk.
+    Ephemeral,
+    /// Load a PEM certificate and PKCS#8 private key from host paths.
+    Files { cert: PathBuf, key: PathBuf },
+}
+
+/// One admitted `host:port` and its credential-injection policy.
+pub struct Route {
+    /// CONNECT authority host, matched case-insensitively and exactly.
+    pub host: String,
+    /// CONNECT authority port.
+    pub port: u16,
+    /// Dial target (`host:port`, hostname or IP literal) for upstream TLS.
+    pub upstream: String,
+    /// Name the upstream certificate must be valid for (SNI + verification).
+    pub upstream_name: String,
+    /// PEM file with the root certificate(s) trusted for upstream TLS.
+    pub upstream_ca: PathBuf,
+    /// The credential header this route manages.
+    pub header: String,
+    /// Injection behavior for `header`.
+    pub mode: Mode,
+    /// Only request targets starting with this prefix are admitted.
+    pub path_prefix: String,
+    /// Deployment-policy CIDRs the resolved upstream addresses must match.
+    /// When empty, an IP-literal upstream is its own policy and a hostname
+    /// upstream is refused (resolution without a policy is SSRF bait).
+    pub allow_addr: Vec<IpNet>,
+}
+
+/// Route-level credential behavior (design doc: inject and replace modes).
+pub enum Mode {
+    /// Remove every existing copy of the header, then set exactly one with
+    /// the token loaded from `token_file`.
+    Inject { token_file: PathBuf },
+    /// Require every copy of the header to carry `placeholder`, and replace
+    /// each placeholder occurrence with the token loaded from `token_file`;
+    /// reject the request otherwise.
+    Replace {
+        placeholder: String,
+        token_file: PathBuf,
+    },
+}
+
+/// A tiny CIDR block (address + prefix length) for `allow_addr` matching.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IpNet {
+    /// Network address (host bits masked off at parse time).
+    pub addr: IpAddr,
+    /// Prefix length in bits.
+    pub prefix: u8,
+}
+
+impl IpNet {
+    /// Does `ip` fall inside this block?
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let (a, b) = (ip_to_u128(ip), ip_to_u128(self.addr));
+        let bits = match (ip, self.addr) {
+            (IpAddr::V4(_), IpAddr::V4(_)) => 32,
+            (IpAddr::V6(_), IpAddr::V6(_)) => 128,
+            _ => return false,
+        };
+        let shift = bits - self.prefix as u32;
+        (a >> shift) == (b >> shift)
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let (addr, prefix) = text
+            .split_once('/')
+            .ok_or_else(|| format!("allow_addr {text:?}: expected CIDR a.b.c.d/len"))?;
+        let addr: IpAddr = addr
+            .parse()
+            .map_err(|e| format!("allow_addr {text:?}: bad address: {e}"))?;
+        let prefix: u8 = prefix
+            .parse()
+            .map_err(|e| format!("allow_addr {text:?}: bad prefix: {e}"))?;
+        let max = match addr {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max {
+            return Err(format!("allow_addr {text:?}: prefix exceeds {max}"));
+        }
+        // Mask host bits so `contains` compares networks, not literals.
+        let bits = max as u32;
+        let masked = (ip_to_u128(addr) >> (bits - prefix as u32)) << (bits - prefix as u32);
+        let addr = if matches!(addr, IpAddr::V4(_)) {
+            IpAddr::V4(std::net::Ipv4Addr::from(masked as u32))
+        } else {
+            IpAddr::V6(std::net::Ipv6Addr::from(masked))
+        };
+        Ok(Self { addr, prefix })
+    }
+}
+
+/// Widen an IP address to a comparable integer (v4 in the low 32 bits).
+fn ip_to_u128(ip: IpAddr) -> u128 {
+    match ip {
+        IpAddr::V4(v4) => u32::from(v4) as u128,
+        IpAddr::V6(v6) => u128::from(v6),
+    }
+}
+
+impl Config {
+    /// Parse and validate the whole configuration; every error is fatal.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut listen: Option<SocketAddr> = None;
+        let mut ca_cert: Option<PathBuf> = None;
+        let mut ca_key: Option<PathBuf> = None;
+        let mut routes: Vec<RouteBuilder> = Vec::new();
+        let mut current: Option<RouteBuilder> = None;
+
+        for (lineno, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let err = |msg: String| format!("line {}: {msg}", lineno + 1);
+            if line == "[[route]]" {
+                if let Some(done) = current.take() {
+                    routes.push(done);
+                }
+                current = Some(RouteBuilder::default());
+                continue;
+            }
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| err(format!("expected `key = value`, got {line:?}")))?;
+            let (key, value) = (key.trim(), value.trim());
+            if let Some(route) = current.as_mut() {
+                route.set(key, value).map_err(err)?;
+            } else {
+                match key {
+                    "listen" => {
+                        listen = Some(
+                            value
+                                .parse()
+                                .map_err(|e| err(format!("listen {value:?}: {e}")))?,
+                        );
+                    }
+                    "ca_cert" => ca_cert = Some(PathBuf::from(value)),
+                    "ca_key" => ca_key = Some(PathBuf::from(value)),
+                    other => return Err(err(format!("unknown key {other:?}"))),
+                }
+            }
+        }
+        if let Some(done) = current.take() {
+            routes.push(done);
+        }
+
+        let listen = listen.ok_or_else(|| "missing `listen`".to_string())?;
+        let ca = match (ca_cert, ca_key) {
+            (None, None) => CaSource::Ephemeral,
+            (Some(cert), Some(key)) => CaSource::Files { cert, key },
+            _ => return Err("ca_cert and ca_key must be set together".into()),
+        };
+        if routes.is_empty() {
+            return Err("at least one [[route]] is required".into());
+        }
+        let routes = routes
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| r.finish(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self { listen, ca, routes })
+    }
+
+    /// Find the route admitting exactly `host:port` (host case-insensitive).
+    pub fn route_for(&self, host: &str, port: u16) -> Option<&Route> {
+        self.routes
+            .iter()
+            .find(|r| r.port == port && r.host.eq_ignore_ascii_case(host))
+    }
+}
+
+/// Accumulator for one `[[route]]` section before validation.
+#[derive(Default)]
+struct RouteBuilder {
+    host: Option<String>,
+    port: Option<u16>,
+    upstream: Option<String>,
+    upstream_name: Option<String>,
+    upstream_ca: Option<PathBuf>,
+    header: Option<String>,
+    mode: Option<String>,
+    token_file: Option<PathBuf>,
+    placeholder: Option<String>,
+    path_prefix: Option<String>,
+    allow_addr: Vec<IpNet>,
+}
+
+impl RouteBuilder {
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        match key {
+            "host" => self.host = Some(value.to_string()),
+            "port" => {
+                self.port = Some(
+                    value
+                        .parse()
+                        .map_err(|e| format!("port {value:?}: {e}"))?,
+                )
+            }
+            "upstream" => self.upstream = Some(value.to_string()),
+            "upstream_name" => self.upstream_name = Some(value.to_string()),
+            "upstream_ca" => self.upstream_ca = Some(PathBuf::from(value)),
+            "header" => self.header = Some(value.to_string()),
+            "mode" => self.mode = Some(value.to_string()),
+            "token_file" => self.token_file = Some(PathBuf::from(value)),
+            "placeholder" => self.placeholder = Some(value.to_string()),
+            "path_prefix" => self.path_prefix = Some(value.to_string()),
+            "allow_addr" => self.allow_addr.push(IpNet::parse(value)?),
+            other => return Err(format!("unknown route key {other:?}")),
+        }
+        Ok(())
+    }
+
+    fn finish(self, index: usize) -> Result<Route, String> {
+        let err = |msg: String| format!("route #{index}: {msg}");
+        let host = self.host.ok_or_else(|| err("missing `host`".into()))?;
+        let port = self.port.ok_or_else(|| err("missing `port`".into()))?;
+        let upstream = self
+            .upstream
+            .ok_or_else(|| err("missing `upstream`".into()))?;
+        // The dial target must parse as host:port; resolution happens per
+        // connection, but a malformed literal is a startup error.
+        if upstream.rsplit_once(':').is_none() {
+            return Err(err(format!("upstream {upstream:?}: expected host:port")));
+        }
+        let upstream_ca = self
+            .upstream_ca
+            .ok_or_else(|| err("missing `upstream_ca`".into()))?;
+        let header = self.header.ok_or_else(|| err("missing `header`".into()))?;
+        if !header
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(err(format!("header {header:?}: invalid name")));
+        }
+        let token_file = self
+            .token_file
+            .ok_or_else(|| err("missing `token_file`".into()))?;
+        let mode = match self.mode.as_deref() {
+            Some("inject") => Mode::Inject { token_file },
+            Some("replace") => {
+                let placeholder = self
+                    .placeholder
+                    .ok_or_else(|| err("replace mode needs `placeholder`".into()))?;
+                if placeholder.is_empty() {
+                    return Err(err("placeholder must not be empty".into()));
+                }
+                Mode::Replace {
+                    placeholder,
+                    token_file,
+                }
+            }
+            other => {
+                return Err(err(format!(
+                    "mode must be inject or replace, got {other:?}"
+                )));
+            }
+        };
+        let path_prefix = self.path_prefix.unwrap_or_else(|| "/".into());
+        if !path_prefix.starts_with('/') {
+            return Err(err(format!("path_prefix {path_prefix:?}: must start with /")));
+        }
+        let upstream_name = self.upstream_name.unwrap_or_else(|| host.clone());
+        // SSRF guard: a hostname upstream without an address policy would
+        // let DNS steer the gateway anywhere; refuse it at startup.
+        let is_ip_literal = upstream
+            .rsplit_once(':')
+            .map(|(h, _)| h.parse::<IpAddr>().is_ok())
+            .unwrap_or(false);
+        if !is_ip_literal && self.allow_addr.is_empty() {
+            return Err(err(format!(
+                "hostname upstream {upstream:?} requires allow_addr"
+            )));
+        }
+        Ok(Route {
+            host,
+            port,
+            upstream,
+            upstream_name,
+            upstream_ca,
+            header,
+            mode,
+            path_prefix,
+            allow_addr: self.allow_addr,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GOOD: &str = "\
+listen = 10.0.0.1:8443
+
+[[route]]
+host = api.example.com
+port = 443
+upstream = 203.0.113.10:443
+upstream_ca = /tmp/roots.pem
+header = Authorization
+mode = inject
+token_file = /tmp/token
+";
+
+    #[test]
+    fn parses_a_minimal_config() {
+        let config = Config::parse(GOOD).expect("parse");
+        assert_eq!(config.listen, "10.0.0.1:8443".parse().unwrap());
+        assert!(matches!(config.ca, CaSource::Ephemeral));
+        assert_eq!(config.routes.len(), 1);
+        let route = &config.routes[0];
+        assert_eq!(route.host, "api.example.com");
+        assert_eq!(route.upstream_name, "api.example.com");
+        assert_eq!(route.path_prefix, "/");
+        assert!(matches!(route.mode, Mode::Inject { .. }));
+    }
+
+    #[test]
+    fn route_lookup_is_exact_and_case_insensitive() {
+        let config = Config::parse(GOOD).expect("parse");
+        assert!(config.route_for("API.example.com", 443).is_some());
+        assert!(config.route_for("api.example.com", 444).is_none());
+        assert!(config.route_for("other.example.com", 443).is_none());
+        assert!(config.route_for("evil-api.example.com", 443).is_none());
+    }
+
+    #[test]
+    fn replace_mode_requires_a_placeholder() {
+        let text = GOOD.replace("mode = inject", "mode = replace");
+        assert!(Config::parse(&text).is_err());
+        let text = format!("{text}placeholder = __TOKEN__\n");
+        let config = Config::parse(&text).expect("parse with placeholder");
+        assert!(matches!(
+            config.routes[0].mode,
+            Mode::Replace { ref placeholder, .. } if placeholder == "__TOKEN__"
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_missing_fields() {
+        assert!(Config::parse("listen = 10.0.0.1:1\nbogus = 1\n[[route]]\n").is_err());
+        assert!(Config::parse("[[route]]\nhost = a\nport = 1\n").is_err());
+        assert!(Config::parse("").is_err());
+    }
+
+    #[test]
+    fn hostname_upstream_requires_an_address_policy() {
+        let text = GOOD.replace("203.0.113.10:443", "api.internal:443");
+        assert!(Config::parse(&text).is_err());
+        let text = format!("{text}allow_addr = 203.0.113.0/24\n");
+        assert!(Config::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn ip_net_matching() {
+        let net = IpNet::parse("203.0.113.0/24").unwrap();
+        assert!(net.contains("203.0.113.10".parse().unwrap()));
+        assert!(!net.contains("203.0.114.10".parse().unwrap()));
+        assert!(!net.contains("::1".parse().unwrap()));
+        let v6 = IpNet::parse("fd00::/64").unwrap();
+        assert!(v6.contains("fd00::2".parse().unwrap()));
+        assert!(!v6.contains("fd01::2".parse().unwrap()));
+        // Host bits are masked off at parse time.
+        let sloppy = IpNet::parse("203.0.113.77/24").unwrap();
+        assert_eq!(sloppy.addr, "203.0.113.0".parse::<IpAddr>().unwrap());
+    }
+}

@@ -127,6 +127,18 @@ pub struct ContainerSpec {
     pub argv: Vec<String>,
     /// Optional network configuration (passed through to the netstack).
     pub net: Option<avisor_netstack::NetConfig>,
+    /// Egress gateway config file (`--egress FILE`, Stage 26). The CLI
+    /// spawns the gateway before `prepare` and fills `trust_ca` and
+    /// `egress_allow` from its handshake; `prepare` itself never reads the
+    /// file (it may name secrets the Sentry must not see).
+    pub egress: Option<PathBuf>,
+    /// Guest path + PEM of the egress CA's public certificate, injected as
+    /// a read-only bind file so the workload trusts the gateway's per-host
+    /// certificates (Stage 26; filled from the gateway handshake).
+    pub trust_ca: Option<(String, Arc<Vec<u8>>)>,
+    /// The gateway's listen address — the only destination the guest's
+    /// egress policy permits (Stage 26; filled from the gateway handshake).
+    pub egress_allow: Option<(std::net::IpAddr, u16)>,
 }
 
 /// The materialized container environment: a validated spec plus everything
@@ -163,6 +175,9 @@ pub struct Prepared {
     pub mounts: Vec<MountPlan>,
     /// Network configuration, passed through.
     pub net: Option<avisor_netstack::NetConfig>,
+    /// The guest egress policy (Stage 26): `Open` unless an egress gateway
+    /// is configured, in which case only the gateway address is reachable.
+    pub egress: crate::egress::EgressPolicy,
 }
 
 /// Validate `spec` and materialize the container environment (kiri-init's
@@ -247,6 +262,15 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         point: "etc/resolv.conf".into(),
         content: resolv_conf(),
     });
+    // Stage 26: the egress gateway's public CA certificate, injected at the
+    // guest trust path the CLI negotiated (the private key never leaves the
+    // gateway process).
+    if let Some((point, content)) = &spec.trust_ca {
+        mounts.push(MountPlan::BindFile {
+            point: normalize_container_path(point, "egress CA")?,
+            content: Arc::clone(content),
+        });
+    }
     for p in &spec.masked {
         // Default to a directory mask; spawn reclassifies to NullMask when
         // the Gofer reports a non-directory (it is the first point with
@@ -279,6 +303,12 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
         home_explicit: spec.env.iter().any(|kv| kv.starts_with("HOME=")),
         mounts,
         net: spec.net.clone(),
+        // Stage 26: with a gateway configured, the guest may reach only the
+        // gateway; without one, egress stays open (pre-Stage-26 behavior).
+        egress: match spec.egress_allow {
+            Some(addr) => crate::egress::EgressPolicy::AllowOnly(vec![addr]),
+            None => crate::egress::EgressPolicy::Open,
+        },
     })
 }
 

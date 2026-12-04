@@ -16,6 +16,8 @@
 
 // Runtime and platform integration: process supervision, seccomp interception,
 // deferred completion, and persistent-container control transport.
+#[path = "runtime/egress.rs"]
+pub mod egress_spawn;
 #[path = "runtime/lifecycle.rs"]
 pub mod lifecycle;
 #[path = "runtime/managed.rs"]
@@ -29,6 +31,8 @@ pub mod supervisor;
 
 // Kernel model and syscall surface: dispatch, task/process identity, signals,
 // time, ioctl routing, and compatibility handlers.
+#[path = "kernel/egress.rs"]
+pub mod egress;
 #[path = "kernel/handlers.rs"]
 pub mod handlers;
 #[path = "kernel/ioctl.rs"]

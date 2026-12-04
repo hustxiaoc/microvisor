@@ -79,6 +79,9 @@ fn print_usage() {
          \x20                       sudo-less persistent tap)\n\
          \x20   --trace-log FILE    write Sentry+Gofer trace lines to FILE\n\
          \x20                       instead of stderr (implies tracing on)\n\
+         \x20   --egress FILE       run the HTTPS egress gateway with FILE's\n\
+         \x20                       routes; the guest trusts its CA and may\n\
+         \x20                       reach only the gateway (Stage 26)\n\
          \n\
          ENVIRONMENT:\n\
          \x20   RUST_LOG=trace      log every intercepted syscall to stderr"
@@ -226,6 +229,10 @@ fn parse_container_args(args: &[String]) -> io::Result<ParsedContainer> {
                 trace_log = Some(std::path::PathBuf::from(value!(args)));
                 args = &args[2..];
             }
+            Some("--egress") => {
+                spec.egress = Some(std::path::PathBuf::from(value!(args)));
+                args = &args[2..];
+            }
             Some("--net") => {
                 match parse_net(value!(args)) {
                     Ok(cfg) => {
@@ -294,9 +301,29 @@ fn run_prepared(parsed: ParsedContainer) -> io::Result<ExitCode> {
         avisor_sentry::set_trace_file(path)?;
     }
 
+    // Stage 26: with `--egress`, fork the gateway companion first — the
+    // container's trust configuration (the CA bind file) and the guest's
+    // egress allow-list both come from its handshake, so it must exist
+    // before `prepare` materializes the environment. The handle is held
+    // until the sandbox exits; dropping it closes the control socket and
+    // the gateway exits (Gofer-style teardown).
+    let mut spec = parsed.spec;
+    let _egress = match &spec.egress {
+        Some(config) => {
+            let handle = avisor_sentry::egress_spawn::spawn(config)?;
+            spec.trust_ca = Some((
+                "/etc/ssl/certs/avisor-egress-ca.pem".to_string(),
+                std::sync::Arc::new(handle.ca_pem.clone()),
+            ));
+            spec.egress_allow = Some((handle.listen.ip(), handle.listen.port()));
+            Some(handle)
+        }
+        None => None,
+    };
+
     // Stage 16: validate and materialize the container environment before
     // any process exists (kiri-init's prepare discipline).
-    let prepared = avisor_sentry::container::prepare(parsed.spec)?;
+    let prepared = avisor_sentry::container::prepare(spec)?;
 
     supervisor::install_shutdown_handlers()?;
     let sandbox = supervisor::spawn(prepared)?;

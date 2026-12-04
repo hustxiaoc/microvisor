@@ -3388,3 +3388,205 @@ fn stage18_vdso_serves_clock_reads_without_trapping() {
     );
     std::fs::remove_file(&trace).ok();
 }
+
+/// Stage 26: the HTTPS egress gateway injects the upstream credential for an
+/// approved route (and only there), while the default-deny egress policy
+/// blocks every path around the gateway. No real provider account is
+/// involved: the upstream is a local python TLS server with a synthetic test
+/// token, per the design doc's verification plan.
+#[test]
+fn stage26_egress_gateway_injects_and_denies() {
+    if !run_ok("sudo", &["-n", "true"])
+        || !run_ok("ip", &["-V"])
+        || !run_ok("curl", &["--version"])
+        || !run_ok("python3", &["--version"])
+        || !run_ok("openssl", &["version"])
+    {
+        eprintln!("SKIP: stage26 needs passwordless sudo, iproute2, curl, python3, openssl");
+        return;
+    }
+    let Some(veth) = VethPair::setup("e", "10.203.0") else {
+        return;
+    };
+    let dir = fixture_dir().join("egress");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path_of = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (ca, ca_key) = (path_of("ca.pem"), path_of("ca-key.pem"));
+    let (up_cert, up_key, csr) = (path_of("upstream.pem"), path_of("upstream-key.pem"), path_of("upstream.csr"));
+    // A throwaway test CA and an upstream certificate for upstream.test.
+    let ok = run_ok("openssl", &["req", "-x509", "-newkey", "rsa:2048", "-keyout", &ca_key, "-out", &ca, "-days", "1", "-nodes", "-subj", "/CN=avisor egress test CA"])
+        && run_ok("openssl", &["req", "-newkey", "rsa:2048", "-keyout", &up_key, "-out", &csr, "-nodes", "-subj", "/CN=upstream.test", "-addext", "subjectAltName=DNS:upstream.test"])
+        && run_ok("openssl", &["x509", "-req", "-in", &csr, "-CA", &ca, "-CAkey", &ca_key, "-CAcreateserial", "-out", &up_cert, "-days", "1", "-copy_extensions", "copy"]);
+    assert!(ok, "openssl certificate generation failed");
+
+    // The synthetic upstream token lives only in this host-side file.
+    let token = "stage26-synthetic-token-7f3d9a";
+    let token_file = path_of("token");
+    std::fs::write(&token_file, format!("{token}\n")).unwrap();
+
+    // The gateway config: an inject route and a replace route, both dialing
+    // the local upstream with its own verification name.
+    let config = path_of("gateway.conf");
+    std::fs::write(
+        &config,
+        format!(
+            "listen = 10.203.0.1:8443\n\n[[route]]\nhost = upstream.test\nport = 9443\nupstream = 127.0.0.1:9443\nupstream_name = upstream.test\nupstream_ca = {ca}\nheader = X-Api-Key\nmode = inject\ntoken_file = {token_file}\nallow_addr = 127.0.0.0/8\n\n[[route]]\nhost = replace.test\nport = 9443\nupstream = 127.0.0.1:9443\nupstream_name = upstream.test\nupstream_ca = {ca}\nheader = X-Api-Key\nmode = replace\nplaceholder = __TOKEN__\ntoken_file = {token_file}\nallow_addr = 127.0.0.0/8\n"
+        ),
+    )
+    .unwrap();
+
+    // The upstream: a TLS server logging one line per request (path, number
+    // of X-Api-Key copies, whether they equal the token exactly once).
+    let upstream_log = path_of("upstream.log");
+    let upstream_py = path_of("upstream.py");
+    std::fs::write(
+        &upstream_py,
+        r#"import http.server, ssl, sys
+LOG, TOKEN, CERT, KEY = sys.argv[1:5]
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        keys = self.headers.get_all("X-Api-Key") or []
+        with open(LOG, "a") as f:
+            f.write("PATH %s COUNT %d TOKEN %d\n" % (self.path, len(keys), int(keys == [TOKEN])))
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", "/v1/data")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = b"replace-marker\n" if self.path == "/v1/replace" else b"upstream-marker\n"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 9443), Handler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(CERT, KEY)
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"#,
+    )
+    .unwrap();
+    let server = Command::new("python3")
+        .arg(&upstream_py)
+        .arg(&upstream_log)
+        .arg(token)
+        .arg(&up_cert)
+        .arg(&up_key)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn upstream");
+    let _server = ServerGuard(server);
+    assert!(wait_for_port("127.0.0.1", 9443), "upstream did not start");
+
+    // Run one guest command with the egress gateway and a configurable
+    // environment (the proxy variables are the client's, per the design).
+    let run_egress = |envs: &[&str], args: &[&str]| -> (String, String, i32) {
+        let avisor = env!("CARGO_BIN_EXE_avisor");
+        let mut cmd = Command::new("sudo");
+        cmd.arg("-n")
+            .arg(avisor)
+            .arg("run")
+            .arg("--net")
+            .arg(veth.net_spec())
+            .arg("--egress")
+            .arg(&config);
+        for env in envs {
+            cmd.arg("--env").arg(env);
+        }
+        cmd.arg(args[0]).args(&args[1..]);
+        let child = cmd
+            .process_group(0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn avisor");
+        collect_sandbox(child, Duration::from_secs(30))
+    };
+    let proxy_env = [
+        "https_proxy=http://10.203.0.1:8443",
+        "SSL_CERT_FILE=/etc/ssl/certs/avisor-egress-ca.pem",
+    ];
+
+    // 1. An upstream redirect is relayed, never followed: the client sees
+    //    the 302 and the upstream log shows exactly one request (with the
+    //    route's credential, as every request on the route carries) and no
+    //    credential-bearing follow-up to the redirect's target.
+    let (out, err, code) = run_egress(
+        &proxy_env,
+        &["/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "https://upstream.test:9443/redirect"],
+    );
+    assert_eq!(code, 0, "redirect run failed; stderr:\n{err}");
+    assert_eq!(out.trim(), "302", "redirect status; stderr:\n{err}");
+    let log = std::fs::read_to_string(&upstream_log).unwrap();
+    assert_eq!(
+        log, "PATH /redirect COUNT 1 TOKEN 1\n",
+        "exactly one credentialed request; the redirect must not be followed"
+    );
+
+    // 2. Inject mode: the upstream sees exactly one credential header even
+    //    though the client sent two, and the body comes back.
+    let (out, err, code) = run_egress(
+        &proxy_env,
+        &["/usr/bin/curl", "-sS", "-H", "X-Api-Key: client-a", "-H", "X-Api-Key: client-b", "https://upstream.test:9443/v1/data"],
+    );
+    assert_eq!(code, 0, "inject run failed; stderr:\n{err}");
+    assert!(out.contains("upstream-marker"), "unexpected body: {out}");
+    let log = std::fs::read_to_string(&upstream_log).unwrap();
+    assert!(
+        log.contains("PATH /v1/data COUNT 1 TOKEN 1"),
+        "upstream must see exactly one injected header: {log}"
+    );
+
+    // 3. Replace mode: a wrong placeholder is refused (no upstream request);
+    //    the known placeholder is substituted.
+    let (out, err, code) = run_egress(
+        &proxy_env,
+        &["/usr/bin/curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-H", "X-Api-Key: wrong", "https://replace.test:9443/v1/replace"],
+    );
+    assert_eq!(code, 0, "replace-reject run failed; stderr:\n{err}");
+    assert_eq!(out.trim(), "403", "wrong placeholder must be refused");
+    let (out, err, code) = run_egress(
+        &proxy_env,
+        &["/usr/bin/curl", "-sS", "-H", "X-Api-Key: __TOKEN__", "https://replace.test:9443/v1/replace"],
+    );
+    assert_eq!(code, 0, "replace run failed; stderr:\n{err}");
+    assert!(out.contains("replace-marker"), "unexpected body: {out}");
+
+    // 4. A CONNECT to an unconfigured authority is refused with 403 and
+    //    produces no upstream request.
+    let (out, err, code) = run_egress(
+        &proxy_env,
+        &["/usr/bin/curl", "-sS", "https://other.test:9443/"],
+    );
+    assert_ne!(code, 0, "unconfigured authority must fail");
+    assert!(err.contains("403"), "expected a proxy 403; stderr:\n{err}");
+    let log = std::fs::read_to_string(&upstream_log).unwrap();
+    assert!(!log.contains("other.test"), "no upstream request for other.test: {log}");
+
+    // 5. Without the proxy variables, direct egress is denied by policy:
+    //    the connect to the upstream's address fails with EPERM (asserted
+    //    via python for the precise errno; curl prints only a generic
+    //    connect failure for it).
+    let (_out, err, code) = run_egress(
+        &[],
+        &["/usr/bin/python3", "-c", "import socket; socket.socket().connect(('10.203.0.1', 9443))"],
+    );
+    assert_ne!(code, 0, "direct egress must fail");
+    assert!(
+        err.contains("PermissionError") || err.contains("Errno 1"),
+        "expected EPERM; stderr:\n{err}"
+    );
+
+    // 6. Hygiene: the token appears neither in the guest's environment nor
+    //    in the gateway's log output.
+    let (out, err, code) = run_egress(&proxy_env, &["/usr/bin/env"]);
+    assert_eq!(code, 0, "env run failed; stderr:\n{err}");
+    assert!(!out.contains(token), "token leaked into the guest environment");
+    assert!(!err.contains(token), "token leaked into the gateway log");
+}

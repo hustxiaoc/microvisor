@@ -1185,6 +1185,69 @@ Linux's unmap-above-the-break behavior, and bookkeeping for every materialized
 
 ---
 
+## Stage 26 — HTTPS Egress Mediation
+
+> ✅ Milestone 1 implemented and verified — design record (with the
+> implementation decisions):
+> [`docs/design/https-egress-mediation.md`](design/https-egress-mediation.md);
+> learning document:
+> [`docs/stages/stage-26-https-egress-mediation.md`](stages/stage-26-https-egress-mediation.md).
+
+Let a sandboxed application call an approved HTTPS API without holding the
+upstream credential: a host-side gateway terminates the guest's proxied TLS,
+validates every request against a configured route, injects or replaces the
+credential header, and forwards over a separately verified TLS connection —
+while the Sentry's default-deny egress policy makes the gateway the only
+reachable peer.
+
+**Concepts to learn**
+- Why TCP mediation and HTTP inspection are different operations: header
+  injection requires the client to trust a proxy CA, the proxy to terminate
+  client TLS, and a second, verified TLS session upstream.
+- The forward-proxy `CONNECT` handshake and per-request authority
+  validation (tunnel authority vs TLS SNI vs HTTP `Host`), including on
+  reused keep-alive connections.
+- Credential-injection patterns: route-level **inject** (strip duplicates,
+  set one) versus **replace** (a sandbox-scoped placeholder the SDK carries
+  instead of the token), and why unknown placeholders must be refused.
+- Default-deny egress as the enforcement half: proxy variables are
+  configuration, not enforcement.
+- Secrets hygiene: the CA private key and upstream token never enter the
+  rootfs, the guest environment, CLI arguments, or logs.
+
+**Implementation tasks**
+- [x] `avisor-egress` crate: config parsing, rcgen CA + per-host leaf
+      issuance, bounded HTTP/1.1 head parsing/rewriting, inject/replace
+      rules, and the CONNECT→TLS→validate→inject→verified-upstream relay
+      (blocking threads, connection/head/lifetime bounds).
+- [x] Supervisor spawn: Gofer-style fork before container preparation, a
+      socketpair handshake carrying only the public CA certificate, and
+      EOF-driven teardown.
+- [x] Container wiring: `--egress FILE`, the CA `BindFile` at
+      `/etc/ssl/certs/avisor-egress-ca.pem`, and the guest egress
+      allow-list from the handshake.
+- [x] `EgressPolicy` in the Sentry: `connect(2)` and datagram sends limited
+      to the gateway address (`EPERM` otherwise); `Open` without `--egress`.
+- [x] End-to-end verification with a local TLS upstream and a synthetic
+      token: injection, replacement, authority refusal, relayed redirects,
+      direct-egress denial, and token hygiene.
+
+**Milestone:** ✅ **PASSED** (2026-12-04) — a sandboxed curl keeps its
+original API URL, trusts the per-run gateway CA, and calls the allowed
+route without the upstream token; the upstream sees exactly one injected
+header even when the client sends duplicates; wrong authorities, wrong
+placeholders, and direct egress fail without a credential-bearing upstream
+request; redirects are relayed, not followed; the token appears in neither
+the guest environment nor the gateway logs.
+
+**Study material**
+- `man 2 connect`, RFC 9112 (HTTP/1.1 messaging), RFC 8446 (TLS 1.3)
+- OpenShell `crates/openshell-supervisor-network/src/l7/` (the reference
+  pipeline) and `docs/design/https-egress-mediation.md`
+- rustls server/client configuration and rcgen certificate issuance
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

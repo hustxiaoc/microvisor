@@ -66,6 +66,12 @@ preference:
   rule by explicit user decision — see `docs/design/stage-21-async-runtime.md`.
 - **Network stack is `smoltcp`** bridged through `AF_PACKET`; do not write a TCP/IP stack
   from scratch and do not proxy network traffic through the Gofer.
+- **HTTPS egress mediation lives in the `avisor-egress` gateway process** (Stage 26): a
+  supervisor-forked companion that terminates guest TLS, injects credentials, and holds
+  all secrets (CA private key, upstream tokens). The Sentry never terminates TLS and
+  never reads gateway secret files; it only enforces the default-deny egress policy at
+  the syscall boundary. The gateway is synchronous blocking I/O like the Gofer, and it
+  is not the Gofer — no file operations, no 9P.
 - Target platform: **Linux x86_64, kernel 5.9+**. aarch64 is a stretch goal only.
 
 ## Learning-First Workflow Rules
@@ -101,8 +107,8 @@ preference:
 - Add tests only under the existing `tests/` structure; do not create scaffolding,
   report, or summary files unless asked.
 - Match the existing crate layout from the README (`avisor-abi`, `avisor-sentry`,
-  `avisor-gofer`, `avisor-netstack`, `avisor-cli`); keep each subsystem
-  independently testable.
+  `avisor-gofer`, `avisor-netstack`, `avisor-egress`, `avisor-cli`); keep each
+  subsystem independently testable.
 - Rust edition 2024, stable toolchain. No nightly features without documenting the reason
   in `AGENTS.md`.
 

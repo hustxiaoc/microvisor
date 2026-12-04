@@ -6,6 +6,7 @@ description = "Avisor's user-space kernel: ELF loader, seccomp-notify supervisio
 
 [dependencies]
 avisor-abi = { path = "../avisor-abi" }
+avisor-egress = { path = "../avisor-egress" }
 avisor-gofer = { path = "../avisor-gofer" }
 avisor-netstack = { path = "../avisor-netstack" }
 libc = "0.2"

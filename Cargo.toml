@@ -4,6 +4,7 @@
 members = [
     ".",
     "crates/avisor-abi",
+    "crates/avisor-egress",
     "crates/avisor-gofer",
     "crates/avisor-netstack",
     "crates/avisor-sentry",

@@ -1383,6 +1383,11 @@ impl Kernel {
         );
         match kind {
             SockKind::Udp => {
+                // Stage 26: default-deny egress — datagram destinations
+                // outside the policy fail before any netstack work.
+                if let Err(e) = self.egress.check_datagram(sa.ip) {
+                    return Ok(Response::ReturnErrno(e));
+                }
                 // Linux implicitly binds a fresh UDP socket during connect,
                 // even before any payload is sent. Programs such as ping use
                 // connect + getsockname to discover the route-selected source
@@ -1401,11 +1406,17 @@ impl Kernel {
                 Ok(Response::ReturnValue(0))
             }
             SockKind::Icmp | SockKind::RawIcmp => {
+                if let Err(e) = self.egress.check_datagram(sa.ip) {
+                    return Ok(Response::ReturnErrno(e));
+                }
                 entry.peer = Some(sa);
                 entry.state = SockState::Connected;
                 Ok(Response::ReturnValue(0))
             }
             SockKind::Tcp => {
+                if let Err(e) = self.egress.check_tcp(sa.ip, sa.port) {
+                    return Ok(Response::ReturnErrno(e));
+                }
                 match entry.state {
                     SockState::Connecting => {
                         return Ok(Response::ReturnErrno(libc::EALREADY));
@@ -2297,6 +2308,14 @@ impl Kernel {
                 None => return Ok(Response::ReturnErrno(libc::EDESTADDRREQ)),
             },
         };
+        // Stage 26: default-deny egress — a datagram send outside the policy
+        // fails before any payload reaches the netstack. TCP sends carry no
+        // destination here (connect-time check covers them).
+        if let Some(dest) = destination
+            && let Err(e) = self.egress.check_datagram(dest.ip)
+        {
+            return Ok(Response::ReturnErrno(e));
+        }
         match self.send_snapshot(
             &t,
             fd,

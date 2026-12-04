@@ -141,6 +141,10 @@ pub struct Kernel {
     /// Stage 25 readiness generation shared by syscall dispatch, signals,
     /// timers, the netstack pump, and the pending-syscall reactor.
     pub(crate) reactor_wake: crate::reactor::ReactorWake,
+    /// Default-deny guest egress (Stage 26): `Open` unless the container
+    /// runs with an egress gateway, in which case only the gateway's
+    /// address is reachable. Checked on `connect(2)` and datagram sends.
+    pub(crate) egress: crate::egress::EgressPolicy,
 }
 
 impl Kernel {
@@ -174,6 +178,7 @@ impl Kernel {
             identity: std::sync::RwLock::new(prepared.identity.clone()),
             awaiting_answer: Mutex::new(std::collections::BTreeSet::new()),
             reactor_wake: crate::reactor::ReactorWake::new(),
+            egress: prepared.egress.clone(),
         }
     }
 

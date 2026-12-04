@@ -14,6 +14,19 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 26 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `connect` | 42 | ✅ | With `--egress`, a default-deny egress policy permits only the gateway's address (`EPERM` otherwise); without it, behavior is unchanged. The policy is enforced at the syscall boundary, not in smoltcp. |
+| UDP/ICMP `sendto`, `sendmsg`, connected sends | 44, 46 | ✅ | Under an active egress policy every datagram send fails with `EPERM` (the gateway is TCP-only); without `--egress`, unchanged. |
+
+Stage 26 also adds the `avisor-egress` gateway process (not a syscall):
+a supervisor-forked companion that terminates proxied guest TLS, validates
+each request against a configured route, injects or replaces a credential
+header, and relays to a verified upstream. See
+[`design/https-egress-mediation.md`](design/https-egress-mediation.md).
+
 ## Stage 24 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
