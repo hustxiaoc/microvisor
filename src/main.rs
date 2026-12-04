@@ -10,9 +10,6 @@
 //! * `exec NAME <binary> [args…]` — create another process in that Sentry
 //!   using the invoking session's stdio descriptors.
 //! * `list` / `delete NAME` — inspect and stop managed shims.
-//! * `demo-getpid` — the Stage 0 milestone, kept as a regression demo: a
-//!   child's `getpid` returns a supervisor-invented value
-//!   (`docs/stages/stage-0-foundations.md`).
 //!
 //! The CLI itself is a thin shell: all mechanism lives in
 //! `avisor-sentry`, all ABI vocabulary in `avisor-abi`.
@@ -34,7 +31,6 @@ fn main() -> ExitCode {
         Some("exec") => exec_command(&args[1..]),
         Some("list") => list_command(&args[1..]),
         Some("delete") => delete_command(&args[1..]),
-        Some("demo-getpid") => supervisor::demo_getpid().map(|()| ExitCode::SUCCESS),
         _ => {
             print_usage();
             return ExitCode::from(2);
@@ -59,7 +55,6 @@ fn print_usage() {
          \x20   avisor exec NAME <binary> [args...]     enter a running managed container\n\
          \x20   avisor list                             list running managed containers\n\
          \x20   avisor delete NAME                      stop a managed container\n\
-         \x20   avisor demo-getpid              run the Stage 0 milestone demo\n\
          \n\
          CONTAINER FLAGS:\n\
          \x20   --root DIR          container rootfs (default /); the binary path\n\

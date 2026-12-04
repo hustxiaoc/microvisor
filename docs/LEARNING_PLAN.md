@@ -35,11 +35,13 @@ Before writing any kernel code, build the mental model.
       → `src/seccomp.rs`, `src/supervisor.rs`
 - [x] Convert the existing `src/main.rs` hello-world into a `avisor-cli` skeleton
       that can spawn a child under a trivial seccomp filter.
-      → `src/main.rs` (`demo-getpid` and `run` subcommands)
+      → `src/main.rs` (`demo-getpid` — retired after Stage 21 — and `run` subcommands)
 
 **Milestone:** ✅ **PASSED** (2026-12-01) — `avisor demo-getpid`: the child's
 `getpid()` returned `4242424` (a value above the kernel's `pid_max` ceiling, chosen by
 the supervisor) while its real pid, shown via unfiltered `gettid`, was different.
+(The `demo-getpid` command was retired after Stage 21; the milestone is preserved
+in git history.)
 
 **Study material**
 - `man 2 syscall`, `man 2 seccomp`

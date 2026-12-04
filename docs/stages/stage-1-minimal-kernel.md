@@ -166,8 +166,8 @@ RUST_LOG=trace cargo run -- run /tmp/hello
 # Compare against native execution
 strace -f /tmp/hello
 
-# Stage 0 regression
-cargo run -- demo-getpid
+# Stage 0 regression: the `demo-getpid` command was retired after Stage 21
+# (see git history).
 ```
 
 The integration suite asserts the sandbox's stdout and exit code are **identical to

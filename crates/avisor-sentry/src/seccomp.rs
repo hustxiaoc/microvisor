@@ -86,9 +86,6 @@ const fn bpf_jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 /// What the filter should do with a syscall that is not in its list.
 #[derive(Clone, Copy)]
 pub enum FilterPolicy<'a> {
-    /// Trap only these syscalls; allow everything else. Used by the Stage 0
-    /// `demo-getpid` milestone.
-    TrapOnly(&'a [i32]),
     /// Trap **everything** except these syscalls. The Stage 1 sandbox policy:
     /// a user-space kernel must observe every syscall to virtualize it. The
     /// allow-list exists only for syscalls the sandboxed child itself needs
@@ -134,9 +131,8 @@ fn build_filter_program(policy: &FilterPolicy) -> Vec<libc::sock_filter> {
         prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF));
         return prog;
     }
-    let (list, trap_when_listed) = match policy {
-        FilterPolicy::TrapOnly(l) => (*l, true),
-        FilterPolicy::TrapAllExcept(l) => (*l, false),
+    let list = match policy {
+        FilterPolicy::TrapAllExcept(l) => *l,
         FilterPolicy::TrapAllExceptWithTrace { .. } => unreachable!("handled above"),
     };
     // BPF jump offsets are a single byte; refuse absurd lists rather than wrap.
@@ -150,21 +146,15 @@ fn build_filter_program(policy: &FilterPolicy) -> Vec<libc::sock_filter> {
     prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS));
 
     // -- Syscall-number comparisons. -----------------------------------------
-    // Listed syscalls jump to the "listed" return; unlisted ones fall through
-    // to the "default" return. For TrapOnly the listed action is USER_NOTIF;
-    // for TrapAllExcept it is ALLOW.
+    // Listed syscalls jump past the default return into the ALLOW return;
+    // unlisted ones fall through to USER_NOTIF (the trap-all sandbox policy).
     prog.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
     for (i, nr) in list.iter().enumerate() {
         let jt = (list.len() - i) as u8; // distance to the "listed" return
         prog.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, *nr as u32, jt, 0));
     }
-    let (default_ret, listed_ret) = if trap_when_listed {
-        (SECCOMP_RET_ALLOW, SECCOMP_RET_USER_NOTIF)
-    } else {
-        (SECCOMP_RET_USER_NOTIF, SECCOMP_RET_ALLOW)
-    };
-    prog.push(bpf_stmt(BPF_RET | BPF_K, default_ret));
-    prog.push(bpf_stmt(BPF_RET | BPF_K, listed_ret));
+    prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF));
+    prog.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
     prog
 }
 

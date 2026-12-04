@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use avisor_abi::syscall::{
-    SYS_CLONE, SYS_FORK, SYS_GETPGID, SYS_GETPGRP, SYS_GETPID, SYS_GETSID, SYS_SETPGID, SYS_SETSID,
+    SYS_CLONE, SYS_FORK, SYS_GETPGID, SYS_GETPGRP, SYS_GETSID, SYS_SETPGID, SYS_SETSID,
     SYS_VFORK, SYS_WAIT4, SYS_WAITID,
 };
 
@@ -1895,92 +1895,4 @@ fn install_die_handler() {
             );
         }
     });
-}
-
-// ---------------------------------------------------------------------------
-// Stage 0 milestone demo (kept green across the restructures)
-// ---------------------------------------------------------------------------
-
-/// The Stage 0 milestone, unchanged in behavior: a child's `getpid` returns
-/// a value the supervisor invented. Uses `FilterPolicy::TrapOnly` — the
-/// parent installs the filter and self-restricts, exactly as documented in
-/// `docs/stages/stage-0-foundations.md`.
-pub fn demo_getpid() -> io::Result<()> {
-    /// x86_64 `__NR_getpid`.
-    const NR_GETPID: i32 = SYS_GETPID;
-    /// Impossible pid (above the kernel's 2^22 pid_max ceiling).
-    const FAKE_PID: i64 = 4_242_424;
-
-    let notify = seccomp::install_filter(FilterPolicy::TrapOnly(&[NR_GETPID]))?;
-    // FROM HERE ON this process is under its own filter: no getpid below.
-    // SAFETY: single-threaded fork; child uses only safe-in-fork calls.
-    let child = unsafe { libc::fork() };
-    if child < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if child == 0 {
-        // SAFETY: valid inherited fd; see stage-0 doc for why we close it.
-        unsafe {
-            libc::close(notify.raw());
-        }
-        // SAFETY: gettid/getpid take no arguments.
-        let real = unsafe { libc::syscall(libc::SYS_gettid) };
-        let faked = unsafe { libc::syscall(libc::SYS_getpid) };
-        let msg = format!(
-            "child:      gettid() = {real} (not filtered: real kernel value)\n\
-             child:      getpid() = {faked} (filtered: value injected by supervisor)\n"
-        );
-        // SAFETY: msg valid for its length; _exit skips libc cleanup.
-        unsafe {
-            libc::write(libc::STDOUT_FILENO, msg.as_ptr().cast(), msg.len());
-            libc::_exit(0);
-        }
-    }
-
-    // Parent: single-threaded supervision loop (pool unnecessary for one call).
-    loop {
-        if let Some(status) = try_reap(child)? {
-            println!("supervisor: child exited ({status:?})");
-            println!();
-            println!(
-                "milestone: the child's getpid() returned {FAKE_PID}, a value the kernel never"
-            );
-            println!("chose — the supervisor intercepted the syscall and wrote the result.");
-            return Ok(());
-        }
-        if !poll_readable(notify.raw(), 100)? {
-            continue;
-        }
-        let notif = match seccomp::recv_notification(notify.raw()) {
-            Ok(n) => n,
-            // Single consumer, so a readable poll guarantees RECV returns;
-            // only EINTR needs a retry.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        if notif.data.nr == NR_GETPID {
-            println!(
-                "supervisor: trapped getpid from pid {} (notification id {}), injecting {FAKE_PID}",
-                notif.pid, notif.id
-            );
-            answer(notify.raw(), notif.id, Response::ReturnValue(FAKE_PID));
-        } else {
-            answer(
-                notify.raw(),
-                notif.id,
-                Response::ReturnErrno(avisor_abi::errno::ENOSYS),
-            );
-        }
-    }
-}
-
-/// Non-blocking reap for the demo loop.
-fn try_reap(pid: libc::pid_t) -> io::Result<Option<ExitStatus>> {
-    let mut status = 0;
-    // SAFETY: `status` valid; WNOHANG returns 0 while the child runs.
-    let ret = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-    if ret < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((ret != 0).then(|| ExitStatus::from_raw(status)))
 }

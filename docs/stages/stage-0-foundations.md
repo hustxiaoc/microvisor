@@ -157,7 +157,8 @@ memory.
 
 ## 4. End-to-end walkthrough of the milestone
 
-`cargo run -- demo-getpid` executes this sequence:
+`cargo run -- demo-getpid` executes this sequence (the command was retired
+after Stage 21; the walkthrough is preserved as written at the time):
 
 1. **Parent** prints an intro, then calls
    `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog)`

@@ -318,9 +318,6 @@ cargo run --release -p avisor-cli -- run \
 cargo run --release -p avisor-cli -- run --root /path/to/rootfs /bin/bash
 # root@avisor:/# id
 # uid=0(root) gid=0(root) groups=0(root)
-
-# Stage 0 milestone demo (faked getpid)
-cargo run --release -p avisor-cli -- demo-getpid
 ```
 
 Dynamic binaries are supported: the loader reads `PT_INTERP` from the
