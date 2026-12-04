@@ -154,4 +154,5 @@ sudo ./target/debug/avisor run --net mvs=10.203.0.2/30 --egress gateway.conf \
 
 The design record, including the implementation decisions, is in
 [`docs/design/https-egress-mediation.md`](../design/https-egress-mediation.md).
-The commit link is added after this stage is committed.
+The implementation landed in
+[commit `5ef2b22`](https://github.com/provon/avisor/commit/5ef2b22).

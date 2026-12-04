@@ -1192,6 +1192,7 @@ Linux's unmap-above-the-break behavior, and bookkeeping for every materialized
 > [`docs/design/https-egress-mediation.md`](design/https-egress-mediation.md);
 > learning document:
 > [`docs/stages/stage-26-https-egress-mediation.md`](stages/stage-26-https-egress-mediation.md).
+> ([commit `5ef2b22`](https://github.com/provon/avisor/commit/5ef2b22))
 
 Let a sandboxed application call an approved HTTPS API without holding the
 upstream credential: a host-side gateway terminates the guest's proxied TLS,
