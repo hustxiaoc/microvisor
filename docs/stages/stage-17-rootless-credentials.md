@@ -16,7 +16,7 @@ showed when the guest's real (host) uid had no `/etc/passwd` entry.
 1. **Virtual credential state.** Linux credentials are per-process state
    (`cred` in `task_struct`): real/effective/saved/fs uid+gid plus
    supplementary groups. The Sentry keeps its own copy
-   (`crates/avisor-sentry/src/task.rs: Creds`, mirroring gVisor's
+   (`crates/avisor-sentry/src/kernel/task.rs: Creds`, mirroring gVisor's
    `pkg/sentry/kernel/auth.Credentials`); `getuid`/`getresuid`/`getgroups`
    report it and the `set*id` family mutates it under the exact permission
    rules of `man 2 setuid`/`setreuid`/`setresuid` — keyed on the *virtual*

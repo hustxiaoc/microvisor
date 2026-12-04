@@ -1,60 +1,94 @@
 //! Avisor's Sentry: the user-space kernel.
 //!
-//! Stage 1 turned the Stage 0 single-syscall demo into a minimal kernel for
-//! static binaries; Stage 6 extends it to dynamic x86_64 programs:
+//! The implementation mirrors the broad subsystem boundaries of gVisor's
+//! [`pkg/sentry`](https://github.com/google/gvisor/tree/master/pkg/sentry):
+//! runtime supervision, kernel/task state, filesystem virtualization, program
+//! loading and memory, networking, and container construction. Avisor keeps
+//! each module public at the crate root for API compatibility, while its source
+//! files are grouped into matching directories so related code is easier to
+//! discover and maintain.
 //!
-//! - [`seccomp`] — the interception layer: a trap-all filter with a tiny
-//!   allow-list, plus the notification-channel wrappers (unchanged in spirit
-//!   from Stage 0). Mirrors gVisor's platform layer.
-//! - [`loader`] — parses an ELF and its optional `PT_INTERP`, then *in the
-//!   child process* maps their segments, builds the initial stack
-//!   (`argv`/`envp`/`auxv`), and jumps to the selected entry point. Mirrors
-//!   `pkg/sentry/loader`.
-//! - [`mem`] — the toy virtual-memory allocator: a free-list over a
-//!   pre-mapped arena, plus a program-break tracker. A first sketch of
-//!   gVisor's `pkg/sentry/mm`.
-//! - [`handlers`] — the syscall dispatch table and Stage 1's handlers.
-//!   Mirrors `pkg/sentry/syscalls/linux`.
-//! - [`supervisor`] — spawns the sandboxed child, receives the notification
-//!   fd over a Unix socket, and runs a worker pool answering notifications.
-//!   Mirrors the Sentry's kernel/dispatch loop.
-//!
-//! Architecture in one paragraph: the CLI process reads the ELF and optional
-//! interpreter, forks, and the child loads them into its own address space,
-//! installs the trap-all filter, publishes its notification-fd number through
-//! a shared page, and jumps to the selected entry point. The parent duplicates
-//! the notification fd with `pidfd_getfd(2)` and runs the worker pool that
-//! answers every syscall the loaded program makes.
+//! This facade intentionally differs from a nested Rust module tree. Paths such
+//! as [`handlers::Kernel`], [`sock`], and [`supervisor`] predate the physical
+//! grouping and are used by sibling crates and integration tests. Explicit
+//! `#[path]` declarations preserve those stable paths without adding forwarding
+//! modules or forcing unrelated import churn.
 
-pub mod child_mem;
-pub mod container;
-pub mod dentry;
-pub mod exec;
-pub mod fs;
-pub mod fsops;
-pub mod handlers;
-pub mod ioctl;
+// Runtime and platform integration: process supervision, seccomp interception,
+// deferred completion, and persistent-container control transport.
+#[path = "runtime/lifecycle.rs"]
 pub mod lifecycle;
-pub mod loader;
+#[path = "runtime/managed.rs"]
 pub mod managed;
-pub mod mem;
-pub mod misc;
-pub mod p9client;
-pub mod pidns;
-pub mod pollables;
-pub mod process;
-pub mod procfs;
+#[path = "runtime/reactor.rs"]
 pub mod reactor;
+#[path = "runtime/seccomp.rs"]
 pub mod seccomp;
-pub mod shared;
-pub mod signal;
-pub mod sock;
+#[path = "runtime/supervisor.rs"]
 pub mod supervisor;
+
+// Kernel model and syscall surface: dispatch, task/process identity, signals,
+// time, ioctl routing, and compatibility handlers.
+#[path = "kernel/handlers.rs"]
+pub mod handlers;
+#[path = "kernel/ioctl.rs"]
+pub mod ioctl;
+#[path = "kernel/misc.rs"]
+pub mod misc;
+#[path = "kernel/pidns.rs"]
+pub mod pidns;
+#[path = "kernel/process.rs"]
+pub mod process;
+#[path = "kernel/signal.rs"]
+pub mod signal;
+#[path = "kernel/task.rs"]
 pub mod task;
+#[path = "kernel/time.rs"]
 pub mod time;
+
+// Filesystem and descriptor virtualization: child-memory copies, VFS/path
+// resolution, 9P transport, synthetic filesystems, and pollable descriptors.
+#[path = "filesystem/child_mem.rs"]
+pub mod child_mem;
+#[path = "filesystem/dentry.rs"]
+pub mod dentry;
+#[path = "filesystem/fs.rs"]
+pub mod fs;
+#[path = "filesystem/fsops.rs"]
+pub mod fsops;
+#[path = "filesystem/p9client.rs"]
+pub mod p9client;
+#[path = "filesystem/pollables.rs"]
+pub mod pollables;
+#[path = "filesystem/procfs.rs"]
+pub mod procfs;
+#[path = "filesystem/shared.rs"]
+pub mod shared;
+#[path = "filesystem/tmpfs.rs"]
 pub mod tmpfs;
-pub mod vdso;
+#[path = "filesystem/vfs.rs"]
 pub mod vfs;
+
+// Program-image management: ELF loading, exec replacement, virtual memory,
+// and the guest vDSO.
+#[path = "loader/exec.rs"]
+pub mod exec;
+#[path = "loader/loader.rs"]
+pub mod loader;
+#[path = "loader/mem.rs"]
+pub mod mem;
+#[path = "loader/vdso.rs"]
+pub mod vdso;
+
+// Network syscall virtualization remains separate from filesystem transport:
+// smoltcp owns protocol state, while the Gofer never proxies network traffic.
+#[path = "network/sock.rs"]
+pub mod sock;
+
+// Declarative container construction is an orchestration boundary above the
+// kernel, filesystem, loader, and network subsystems.
+#[path = "container/container.rs"]
+pub mod container;
 
 /// Trace logging. Enabled when `RUST_LOG` contains `trace` or `debug`
 /// (matching the README's `RUST_LOG=avisor=trace` invocation), or when a
@@ -96,10 +130,16 @@ pub fn set_trace_file(path: &std::path::Path) -> std::io::Result<()> {
     // clippy rightly flags as confused) is what makes concurrent
     // Sentry/Gofer writes land at EOF.
     std::fs::File::create(path)?;
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    TRACE_FILE
-        .set(std::sync::Mutex::new(file))
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "trace file already installed"))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    TRACE_FILE.set(std::sync::Mutex::new(file)).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "trace file already installed",
+        )
+    })?;
     avisor_gofer::set_log_file(path)
 }
 

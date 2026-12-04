@@ -76,7 +76,7 @@ undocumented expectations, each found by differential debugging
   degrades to the pre-Stage-18 trapped behavior (the loader skips an
   empty blob; tests skip likewise). `AVISOR_VDSO_BLOB=<path>` overrides
   the blob for diagnostics.
-- **`crates/avisor-sentry/src/vdso.rs`** — the embedded blob, one-time
+- **`crates/avisor-sentry/src/loader/vdso.rs`** — the embedded blob, one-time
   TSC frequency calibration (~25 ms `rdtsc`-vs-MONOTONIC measurement,
   cached for the process), and `patch_vvar` (writes seq/mult/epoch
   fields into the planned image's writable segment).

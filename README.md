@@ -181,7 +181,7 @@ corresponding gVisor source.
 avisor/
 ├── crates/
 │   ├── avisor-abi/       # syscall numbers, structs, errno, ioctl constants
-│   ├── avisor-sentry/    # user-space kernel: dispatch, VFS, fd table, signals
+│   ├── avisor-sentry/    # user-space kernel, physically grouped by subsystem
 │   ├── avisor-gofer/     # 9P2000.L file server over Unix socket
 │   ├── avisor-netstack/  # smoltcp bridge + AF_PACKET host access
 │   └── avisor-cli/       # `avisor run <binary> [args...]`
@@ -195,6 +195,23 @@ avisor/
 
 Suggested crate naming keeps each subsystem independently testable and lets you replace,
 say, the netstack without touching the Sentry core.
+
+Within `avisor-sentry/src`, implementation files are grouped by responsibility:
+
+| Directory | Responsibility |
+| :--- | :--- |
+| `runtime/` | Supervisor, seccomp platform, pending-syscall reactor, and managed-container control |
+| `kernel/` | Syscall dispatch, task/process state, virtual PIDs, signals, clocks, and ioctl handling |
+| `filesystem/` | Virtual descriptors, VFS/path resolution, 9P client, synthetic filesystems, and pollable objects |
+| `loader/` | ELF loading, in-process exec, memory arenas, and vDSO support |
+| `network/` | Internet and Unix socket syscall virtualization |
+| `container/` | Declarative container configuration and preparation |
+
+`avisor-sentry/src/lib.rs` is a compatibility facade: explicit `#[path]`
+declarations keep established public paths such as `avisor_sentry::sock` and
+`avisor_sentry::supervisor` stable even though their implementation files live
+in subsystem directories. This separates source navigation from API evolution
+and lets future refactors proceed one subsystem at a time.
 
 ---
 

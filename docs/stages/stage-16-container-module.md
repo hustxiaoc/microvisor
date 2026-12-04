@@ -59,7 +59,7 @@ hostname + domainname, initialized from the spec, mutated by the new
 
 ## What Was Built
 
-- **`crates/avisor-sentry/src/container.rs`** — `ContainerSpec` (owned plain
+- **`crates/avisor-sentry/src/container/container.rs`** — `ContainerSpec` (owned plain
   data: rootfs, identity, env, workdir, read-only, tmpfs/mask lists, program,
   argv, net), `MountPlan`, `Prepared`, and `prepare()`. Everything that does
   not need the rootfs is validated and materialized here: hostname charset,
