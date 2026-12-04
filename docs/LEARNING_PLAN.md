@@ -983,6 +983,46 @@ behavior is unchanged (native-vs-avisor spot check and a managed
 
 ---
 
+## Stage 22 — IPv6 TCP and UDP
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-22-ipv6-networking.md`](stages/stage-22-ipv6-networking.md);
+> design record:
+> [`docs/design/stage-22-ipv6-networking.md`](design/stage-22-ipv6-networking.md).
+> ([commit `00ccf54`](https://github.com/provon/avisor/commit/00ccf54))
+
+Extend the existing smoltcp network stack and Internet socket ABI from IPv4
+to IPv4 and IPv6 on one network attachment, without proxying traffic through
+the host network stack.
+
+**Concepts to learn**
+- IPv6 Ethernet Neighbor Discovery versus IPv4 ARP.
+- Linux `sockaddr_in6` byte order, flow information, and scope identifiers.
+- Address-family identity as immutable socket state.
+- Family-specific default routes and wildcard address reporting.
+
+**Tasks**
+- [x] Enable smoltcp IPv6 and configure IPv6 CIDRs/default routes.
+- [x] Merge repeated same-interface `--net` options into one dual-stack
+      smoltcp interface and one host bridge descriptor.
+- [x] Parse and serialize Linux x86-64 `sockaddr_in6`.
+- [x] Support `AF_INET6` TCP and UDP across bind, listen, connect,
+      accept, send/receive, and socket-name calls.
+- [x] Preserve the existing IPv4 and IPv4 ping-socket behavior.
+- [x] Verify TCP and UDP over a real IPv6 veth pair.
+
+**Milestone:** ✅ **PASSED** — one static guest acts as both client and server
+for IPv6 TCP and UDP, and a Redis-style process binds IPv6 and IPv4 wildcard
+listeners on the same port after repeated `--net` configuration.
+
+**Study material**
+- `man 7 ipv6`, `man 7 ip`, `man 7 raw`
+- RFC 8200 (IPv6) and RFC 4861 (Neighbor Discovery)
+- Linux `include/uapi/linux/in6.h`
+- gVisor: `pkg/tcpip/header/ipv6.go`, `pkg/tcpip/network/ipv6`
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.
