@@ -115,7 +115,10 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | pipe `read`, `readv`, `write`, `writev` | 0, 19, 1, 20 | ✅ | Empty reads and full writes use pending-reactor continuations; copied `readv` output plans, copied `writev` payloads, `O_NONBLOCK`, EOF, `SIGPIPE`/`EPIPE`, partial large writes, and aggregate 4096-byte `PIPE_BUF` atomicity are preserved. |
 | eventfd/timerfd/signalfd `read`/`readv`, eventfd `write`/`writev` | 0, 19, 1, 20 | 🟡 | Supported blocking waits use typed reactor continuations; eventfd `readv` scatters an eight-byte record, while timerfd/signalfd require the complete record in iovec 0. Zero iovecs return 0; native nonempty eventfd `writev` returns `EINVAL`. `EFD_SEMAPHORE`, overflow-write wakeups, lazy timer expiration, one pending signal per signalfd read, copy-before-consume, `O_NONBLOCK`, and `EINTR` are preserved. |
 | `rt_sigsuspend` | 130 | 🟡 | Temporary-mask waits use a cleanup-safe pending-reactor continuation; signal wakeup returns `EINTR` and restores the old mask at the woken handler's `rt_sigreturn` (Stage 24 timing), and synthesizes SIGCHLD from host zombies. Masks are per-thread (Stage 17). |
+| `rt_sigtimedwait` | 128 | 🟡 | Consumes the lowest matching pending signal, supports optional `siginfo_t`, zero-timeout polling, finite or infinite pending-reactor waits, `EAGAIN` timeout, and argument validation. Synthesized sender metadata is currently zero. |
 | `getitimer`, `setitimer` | 36, 38 | 🟡 | Process-scoped `ITIMER_REAL` uses sandbox monotonic deadlines and queues `SIGALRM` from the reactor, interrupting blocked continuations. One-shot and periodic reloads are supported; CPU-time timers return `EINVAL`. |
+| `timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`, `timer_delete` | 222–226 | 🟡 | Process-owned virtual POSIX timers support `CLOCK_REALTIME`/`CLOCK_MONOTONIC`, relative and `TIMER_ABSTIME` arms, one-shot and periodic reloads, `SIGEV_SIGNAL`, `SIGEV_NONE`, and Linux `SIGEV_THREAD_ID`. Expiry is event-driven through the pending-syscall reactor; `SI_TIMER` and `sigev_value` support glibc's userspace `SIGEV_THREAD` helper. Timers are not inherited by `fork` and are deleted by `exec`. |
+| `getxattr`, `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr` | 191–196 | 🟡 | Read-only xattr operations explicitly return `EOPNOTSUPP`, matching a Linux filesystem without xattr support. Host attributes are not exposed until the 9P protocol gains a confined xattr transport. This differs intentionally from `ENOSYS`, which Vim can misinterpret as `SIZE_MAX` while preserving metadata during save. |
 
 ## Stage 13 coverage (additions)
 
@@ -129,7 +132,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| file `mmap` MAP_SHARED | 9 | ✅ | Page cache in the shared arena: one physical copy across processes, copy-in at mmap, write-back at msync/munmap/exit; extent-keyed (overlaps are separate copies — documented). |
+| file `mmap` MAP_SHARED | 9 | ✅ | Page cache in the shared arena: one physical copy across processes, copy-in at mmap, write-back at msync/munmap/exit; extent-keyed (overlaps are separate copies — documented). `munmap` page-rounds file-size lengths before releasing cached extents, matching Linux and preventing `ldconfig` scans from exhausting the arena. |
 | `mmap` MAP_SHARED\|ANONYMOUS | 9 | ✅ | Shared arena (was COW across fork — wrong). |
 | `msync` | 26 | 🟡 | Real write-back for cached shared extents; no-op elsewhere. |
 
@@ -184,7 +187,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `memfd_create` | 319 | 🟡 | Anonymous writable MemFile; no hugetlb, no seals. |
 | `uname` | 63 | ✅ | Virtual utsname; nodename/domainname from the container identity since Stage 16 (was `sandbox`/empty). |
 | `sysinfo` | 99 | ✅ | Sandbox uptime, host-derived memory, live task count. |
-| `prlimit64`, `getrlimit`, `setrlimit` | 302, 97, 160 | 🟡 | Per-process stored table with sane defaults; **not enforced** (documented). |
+| `prlimit64`, `getrlimit`, `setrlimit` | 302, 97, 160 | 🟡 | Per-process stored table with sane defaults; **not enforced** (documented). `RLIMIT_NOFILE` defaults to soft/hard 1024 because advertising a million-entry hard limit makes GnuPG issue a million individually intercepted cleanup closes without adding useful virtual-fd capacity. |
 | `prctl` | 157 | 🟡 | Name get/set, dumpable, per-thread keepcaps get/set (inherited by children and cleared on exec), seccomp-mode=2, no_new_privs, capbset; rest `EINVAL`. |
 | `sched_getaffinity`, `sched_setaffinity` | 204, 203 | 🟡 | Reports all online CPUs; setter is a validated no-op. |
 | `sched_get/setparam`, `sched_get/setscheduler` | 143, 142, 145, 144 | 🟡 | `SCHED_OTHER` stubs; nonzero priority `EINVAL`. |
@@ -204,9 +207,11 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `clone`, `fork`, `vfork`, `clone3` | 56–58, 435 | 🟡 | The host creates the real task, while the Sentry allocates monotonic virtual PIDs/TIDs starting at 1 and rewrites parent-visible results through the narrow lifecycle tracer. Namespace flags are refused; `clone3` returns `ENOSYS`; vfork waits until exit. |
-| `execve` | 59 | 🟡 | ELF or `#!` script replacement through the Gofer and in-process trampoline. Scripts use Linux-style interpreter/optional-argument argv rewriting, nested scripts are bounded at four redirects with `ELOOP`, and executable input may use the full 128 MiB staging capacity, with final admission based on loadable segments plus stack metadata. |
-| `wait4`, `waitid`, `exit`, `exit_group` | 61, 247, 60, 231 | 🟡 | Real parent/child relationships and exit-status encoding remain host-backed; selectors, returned child PIDs, and `waitid` `si_pid` are translated to virtual IDs. |
+| `clone`, `fork`, `vfork`, `clone3` | 56–58, 435 | 🟡 | The host creates the real task, while the Sentry allocates monotonic virtual PIDs/TIDs starting at 1 and rewrites parent-visible results through the narrow lifecycle tracer. `clone3` v0 supports ordinary process/thread creation; namespace, pidfd, explicit PID-selection, cgroup, and `CLONE_CLEAR_SIGHAND` extensions are refused. `CLONE_PARENT_SETTID` remains host-backed for pthread compatibility. Guest vfork executes as host fork because emulated exec cannot release a native vfork parent; PID/wait behavior is preserved, but temporary VM sharing and strict parent suspension differ. |
+| `close_range` | 436 | 🟡 | Closes populated virtual descriptors in an inclusive range without scanning holes; `CLOSE_RANGE_CLOEXEC` is supported. `CLOSE_RANGE_UNSHARE` returns `EINVAL` because the current process model cannot split a shared fd table independently. Pre-jump real-fd host backing may remain until task exit after a range close. |
+| `utimes`, `utimensat` | 235, 280 | ✅ | Resolve virtual paths and update timestamps through a confined Gofer `utimensat`; null timestamp pointers, `UTIME_NOW`, `UTIME_OMIT`, dirfd lookup, and `AT_SYMLINK_NOFOLLOW` are supported. Linux's `utimensat(fd, NULL, times, 0)` extension uses fid-target `futimens` semantics, as required by GNU tar. |
+| `execve` | 59 | 🟡 | ELF or `#!` script replacement through the Gofer and in-process trampoline. Scripts use Linux-style interpreter/optional-argument argv rewriting, nested scripts are bounded at four redirects with `ELOOP`, and executable input may use the full 256 MiB staging capacity, with final admission based on loadable segments plus stack metadata. |
+| `wait4`, `waitid`, `exit`, `exit_group` | 61, 247, 60, 231 | 🟡 | Real parent/child relationships and exit-status encoding remain host-backed; selectors, returned child PIDs, and `waitid` `si_pid` are translated to virtual IDs. Blocking exact-child waits pause until ptrace relinquishes that child, while broad/group waits enter Linux immediately so another eligible child cannot deadlock behind an unrelated tracee. |
 | `getpid`, `getppid`, `gettid` | 39, 110, 186 | ✅ | Sentry-owned IDs: init is PID/TID 1 with PPID 0; processes and threads receive monotonic namespace-local IDs. |
 | `kill`, `tkill`, `tgkill` | 62, 200, 234 | 🟡 | Positive PID/TID arguments resolve through the virtual namespace; virtual dispositions for tracked tasks are delivered at notification boundaries. |
 | `rt_sigaction`, `rt_sigprocmask`, `rt_sigpending` | 13, 14, 127 | 🟡 | Native x86-64 wire layout, toy per-process signal state. |
@@ -267,7 +272,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `newfstatat` | 262 | 🟡 | Only `AT_EMPTY_PATH` with an empty path (= `fstat`). Path resolution is Stage 2. |
 | `brk` | 12 | ✅ | Virtualized by the `BrkTracker` over the pre-mapped brk arena; follows the kernel contract (returns current break on failure, never errno). |
 | `mmap` | 9 | 🟡 | Anonymous mappings and Gofer-backed file snapshots use a sparse 4 GiB pre-mapped arena. `MAP_FIXED` overlays and executable mappings work through a trusted child trampoline. |
-| `munmap` | 11 | 🟡 | Arena ranges: virtual free (coalescing free list). Non-arena ranges: 🔁 CONTINUE. Partial arena overlaps → `EINVAL`. |
+| `munmap` | 11 | 🟡 | Lengths are rounded up to whole pages as on Linux. Arena ranges are virtual frees with free-list coalescing; non-arena ranges 🔁 CONTINUE; partial arena overlaps return `EINVAL`. |
 | `mprotect` | 10 | 🔁 | CONTINUE: the sandbox owns the real VMA, and the host validates alignment/ranges/permissions. Executable anonymous pages support JIT runtimes. |
 | `futex` | 202 | 🔁 | Native wait/wake on the sandbox tasks' real shared address space; required by dynamically linked glibc startup. |
 | `exit`, `exit_group` | 60, 231 | 🔁 | Must end the calling thread/process; CONTINUE. Stage 4 keeps CONTINUE but adds exit-status virtualization. |

@@ -24,14 +24,16 @@
 //! filesystems do.
 
 use avisor_abi::errno;
+use avisor_abi::p9::SETATTR_ATIME;
 use avisor_abi::p9::SETATTR_GID;
 use avisor_abi::p9::SETATTR_MODE;
+use avisor_abi::p9::SETATTR_MTIME;
 use avisor_abi::p9::SETATTR_SIZE;
 use avisor_abi::p9::SETATTR_UID;
 
 use crate::child_mem;
 use crate::fs::FdEntry;
-use crate::handlers::{errno_of, Kernel};
+use crate::handlers::{Kernel, errno_of};
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
@@ -47,6 +49,184 @@ const RENAME_ALLOWED: u32 = 0x7;
 /// check and by `fsync`-adjacent dances.
 const O_PATH: u32 = libc::O_PATH as u32;
 
+/// Read-only extended-attribute operations currently report `EOPNOTSUPP`.
+///
+/// Linux filesystems are allowed to reject xattrs with `EOPNOTSUPP`, and
+/// applications such as Vim treat that as a filesystem capability result.
+/// Returning `ENOSYS` is observably different: Vim's save-time metadata-copy
+/// path can cast the `-1` result to `size_t`, then request `SIZE_MAX` bytes
+/// and print `E342`. Full xattr transport requires a dedicated 9P extension;
+/// until that stage, this explicit result preserves safe Linux semantics and
+/// keeps the Sentry from touching host files directly.
+pub fn sys_xattr_unsupported() -> Response {
+    Response::ReturnErrno(errno::EOPNOTSUPP)
+}
+
+/// `utimes(path, timeval[2])` — update access and modification timestamps.
+///
+/// A null timeval pointer selects the current time for both fields. Explicit
+/// microseconds must be below one million. The Sentry resolves the path, then
+/// delegates the actual host metadata mutation to the Gofer.
+pub async fn sys_utimes(k: &Kernel, t: &Task, path: u64, times: u64) -> Response {
+    let (atime_sec, atime_nsec, mtime_sec, mtime_nsec) = if times == 0 {
+        (0, libc::UTIME_NOW, 0, libc::UTIME_NOW)
+    } else {
+        let bytes = match child_mem::read(t.mem_pid(), times, 32) {
+            Ok(bytes) => bytes,
+            Err(error) => return Response::ReturnErrno(errno_of(&error)),
+        };
+        let atime_sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let atime_usec = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let mtime_sec = i64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let mtime_usec = i64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        if !(0..1_000_000).contains(&atime_usec) || !(0..1_000_000).contains(&mtime_usec) {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        (atime_sec, atime_usec * 1000, mtime_sec, mtime_usec * 1000)
+    };
+    set_path_times(
+        k,
+        t,
+        avisor_abi::AT_FDCWD as u64,
+        path,
+        false,
+        [atime_sec, atime_nsec, mtime_sec, mtime_nsec],
+    )
+    .await
+}
+
+/// `utimensat(dirfd, path, timespec[2], flags)` — nanosecond timestamps.
+///
+/// `UTIME_NOW` and `UTIME_OMIT` are forwarded to the Gofer's confined
+/// `utimensat(2)`. A null path means `futimens(dirfd, times)` on Linux and is
+/// handled through the existing fid; `AT_SYMLINK_NOFOLLOW` applies only to
+/// pathname targets.
+pub async fn sys_utimensat(
+    k: &Kernel,
+    t: &Task,
+    dirfd: u64,
+    path: u64,
+    times: u64,
+    flags: u64,
+) -> Response {
+    let flags = flags as u32;
+    if path == 0 && flags != 0 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    if path != 0 && flags & !AT_SYMLINK_NOFOLLOW != 0 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let values = if times == 0 {
+        [0, libc::UTIME_NOW, 0, libc::UTIME_NOW]
+    } else {
+        let bytes = match child_mem::read(t.mem_pid(), times, 32) {
+            Ok(bytes) => bytes,
+            Err(error) => return Response::ReturnErrno(errno_of(&error)),
+        };
+        let values = [
+            i64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            i64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            i64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            i64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+        ];
+        for nanoseconds in [values[1], values[3]] {
+            if !(0..1_000_000_000).contains(&nanoseconds)
+                && !matches!(nanoseconds, libc::UTIME_NOW | libc::UTIME_OMIT)
+            {
+                return Response::ReturnErrno(errno::EINVAL);
+            }
+        }
+        values
+    };
+    if path == 0 {
+        return set_fid_times(k, t, dirfd, values).await;
+    }
+    set_path_times(k, t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW != 0, values).await
+}
+
+/// Apply `futimens` semantics to one virtual descriptor through its Gofer fid.
+async fn set_fid_times(k: &Kernel, t: &Task, fd: u64, values: [i64; 4]) -> Response {
+    let mut mask = 0;
+    if values[1] != libc::UTIME_OMIT {
+        mask |= SETATTR_ATIME;
+    }
+    if values[3] != libc::UTIME_OMIT {
+        mask |= SETATTR_MTIME;
+    }
+    let attrs = crate::p9client::Setattr {
+        mask,
+        atime_sec: values[0],
+        atime_nsec: values[1],
+        mtime_sec: values[2],
+        mtime_nsec: values[3],
+        ..Default::default()
+    };
+    match fid_of_entry(k, t, fd) {
+        FdTarget::Fid(fid) => match k.gofer.lock().await.setattr(fid, &attrs).await {
+            Ok(()) => Response::ReturnValue(0),
+            Err(error) => Response::ReturnErrno(errno_of(&error)),
+        },
+        FdTarget::Real => Response::Continue,
+        FdTarget::HostFd(host_fd) => {
+            let times = [
+                libc::timespec {
+                    tv_sec: values[0],
+                    tv_nsec: values[1],
+                },
+                libc::timespec {
+                    tv_sec: values[2],
+                    tv_nsec: values[3],
+                },
+            ];
+            // SAFETY: host_fd is owned by the supervisor and `times` contains
+            // the exact two timespec values required by futimens(3).
+            if unsafe { libc::futimens(host_fd, times.as_ptr()) } != 0 {
+                return Response::ReturnErrno(errno_of(&std::io::Error::last_os_error()));
+            }
+            Response::ReturnValue(0)
+        }
+        FdTarget::Err(error) => Response::ReturnErrno(error),
+    }
+}
+
+/// Resolve one timestamp target and issue its confined Gofer setattr.
+async fn set_path_times(
+    k: &Kernel,
+    t: &Task,
+    dirfd: u64,
+    path: u64,
+    nofollow: bool,
+    values: [i64; 4],
+) -> Response {
+    let resolved = match k.resolve_path_ex(t, dirfd, path, !nofollow).await {
+        Ok(resolved) => resolved,
+        Err(error) => return Response::ReturnErrno(error),
+    };
+    if let Err(error) = k.ensure_writable(&resolved) {
+        return Response::ReturnErrno(error);
+    }
+    let mut mask = 0;
+    if values[1] != libc::UTIME_OMIT {
+        mask |= SETATTR_ATIME;
+    }
+    if values[3] != libc::UTIME_OMIT {
+        mask |= SETATTR_MTIME;
+    }
+    let attrs = crate::p9client::Setattr {
+        nofollow,
+        mask,
+        atime_sec: values[0],
+        atime_nsec: values[1],
+        mtime_sec: values[2],
+        mtime_nsec: values[3],
+        ..Default::default()
+    };
+    match k.gofer.lock().await.setattr_path(&resolved, &attrs).await {
+        Ok(()) => Response::ReturnValue(0),
+        Err(error) => Response::ReturnErrno(errno_of(&error)),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // chmod / chown family
 // ---------------------------------------------------------------------------
@@ -55,11 +235,21 @@ const O_PATH: u32 = libc::O_PATH as u32;
 /// `fchmodat(2)`, and glibc's `chmod` (which emits 452 directly). `flags`
 /// other than `AT_SYMLINK_NOFOLLOW` are refused (`fchmodat2`'s whole point
 /// over `fchmodat`); `chmod` never applies the umask (unlike open/mkdir).
-pub async fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64, flags: u32) -> Response {
+pub async fn sys_fchmodat(
+    k: &Kernel,
+    t: &Task,
+    dirfd: u64,
+    path: u64,
+    mode: u64,
+    flags: u32,
+) -> Response {
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0).await {
+    let resolved = match k
+        .resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -71,14 +261,15 @@ pub async fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64
     if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
         return match fs.lookup(&rel) {
             Ok(Some(node)) => {
-                node.mode.store(mode as u32, std::sync::atomic::Ordering::Relaxed);
+                node.mode
+                    .store(mode as u32, std::sync::atomic::Ordering::Relaxed);
                 Response::ReturnValue(0)
             }
             Ok(None) => Response::ReturnErrno(errno::ENOENT),
             Err(e) => Response::ReturnErrno(e),
         };
     }
-    let attrs = crate::p9client::PathSetattr {
+    let attrs = crate::p9client::Setattr {
         nofollow: flags & AT_SYMLINK_NOFOLLOW != 0,
         mask: SETATTR_MODE,
         mode: mode as u32,
@@ -97,7 +288,20 @@ pub async fn sys_fchmodat(k: &Kernel, t: &Task, dirfd: u64, path: u64, mode: u64
 /// fchmod on a terminal fails).
 pub async fn sys_fchmod(k: &Kernel, t: &Task, fd: u64, mode: u64) -> Response {
     match fid_of_entry(k, t, fd) {
-        FdTarget::Fid(fid) => match k.gofer.lock().await.setattr(fid, SETATTR_MODE, mode as u32, 0, 0, 0).await {
+        FdTarget::Fid(fid) => match k
+            .gofer
+            .lock()
+            .await
+            .setattr(
+                fid,
+                &crate::p9client::Setattr {
+                    mask: SETATTR_MODE,
+                    mode: mode as u32,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
@@ -128,7 +332,10 @@ pub async fn sys_fchownat(
     if flags & !AT_SYMLINK_NOFOLLOW != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    let resolved = match k.resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0).await {
+    let resolved = match k
+        .resolve_path_ex(t, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -137,7 +344,8 @@ pub async fn sys_fchownat(
         return Response::ReturnErrno(e);
     }
     let (uid, gid) = (uid as u32, gid as u32);
-    let mask = if uid as i32 != -1 { SETATTR_UID } else { 0 } | if gid as i32 != -1 { SETATTR_GID } else { 0 };
+    let mask = if uid as i32 != -1 { SETATTR_UID } else { 0 }
+        | if gid as i32 != -1 { SETATTR_GID } else { 0 };
     if let Some((fs, rel)) = k.tmpfs_of(&resolved) {
         return match fs.lookup(&rel) {
             Ok(Some(node)) => {
@@ -160,7 +368,7 @@ pub async fn sys_fchownat(
             Err(e) => Response::ReturnErrno(e),
         };
     }
-    let attrs = crate::p9client::PathSetattr {
+    let attrs = crate::p9client::Setattr {
         nofollow: flags & AT_SYMLINK_NOFOLLOW != 0,
         mask,
         uid,
@@ -180,7 +388,13 @@ pub async fn sys_fchown(k: &Kernel, t: &Task, fd: u64, uid: u64, gid: u64) -> Re
         FdTarget::Fid(fid) => {
             let mask = if uid as i32 != -1 { SETATTR_UID } else { 0 }
                 | if gid as i32 != -1 { SETATTR_GID } else { 0 };
-            match k.gofer.lock().await.setattr(fid, mask, 0, uid as u32, gid as u32, 0).await {
+            let attrs = crate::p9client::Setattr {
+                mask,
+                uid: uid as u32,
+                gid: gid as u32,
+                ..Default::default()
+            };
+            match k.gofer.lock().await.setattr(fid, &attrs).await {
                 Ok(()) => Response::ReturnValue(0),
                 Err(e) => Response::ReturnErrno(errno_of(&e)),
             }
@@ -205,7 +419,10 @@ pub async fn sys_fchown(k: &Kernel, t: &Task, fd: u64, uid: u64, gid: u64) -> Re
 /// writable (so the permission check matches `man 2 truncate`: the file must
 /// be writable) and applies `ftruncate`.
 pub async fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response {
-    let resolved = match k.resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path).await {
+    let resolved = match k
+        .resolve_path_pub(t, avisor_abi::AT_FDCWD as u64, path)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -226,7 +443,7 @@ pub async fn sys_truncate(k: &Kernel, t: &Task, path: u64, len: u64) -> Response
             Err(e) => Response::ReturnErrno(e),
         };
     }
-    let attrs = crate::p9client::PathSetattr {
+    let attrs = crate::p9client::Setattr {
         mask: SETATTR_SIZE,
         size: len,
         ..Default::default()
@@ -259,7 +476,20 @@ pub async fn sys_ftruncate(k: &Kernel, t: &Task, fd: u64, len: u64) -> Response 
         return Response::ReturnValue(0);
     }
     match fid_of_entry(k, t, fd) {
-        FdTarget::Fid(fid) => match k.gofer.lock().await.setattr(fid, SETATTR_SIZE, 0, 0, 0, len).await {
+        FdTarget::Fid(fid) => match k
+            .gofer
+            .lock()
+            .await
+            .setattr(
+                fid,
+                &crate::p9client::Setattr {
+                    mask: SETATTR_SIZE,
+                    size: len,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
             Ok(()) => Response::ReturnValue(0),
             Err(e) => Response::ReturnErrno(errno_of(&e)),
         },
@@ -307,7 +537,10 @@ pub async fn sys_renameat2(
     };
     // Stage 16: rename is a write to BOTH parent directories; either side
     // on a read-only mount makes it EROFS (`man 2 rename`).
-    if let Err(e) = k.ensure_writable(&old).and_then(|()| k.ensure_writable(&new)) {
+    if let Err(e) = k
+        .ensure_writable(&old)
+        .and_then(|()| k.ensure_writable(&new))
+    {
         return Response::ReturnErrno(e);
     }
     if let (Some((ofs, orel)), Some((nfs, nrel))) = (k.tmpfs_of(&old), k.tmpfs_of(&new)) {
@@ -364,7 +597,15 @@ pub async fn sys_symlinkat(k: &Kernel, t: &Task, target: u64, dirfd: u64, path: 
 /// Hard links stay inside the root (both parents are confined in the Gofer).
 /// `AT_SYMLINK_FOLLOW` is not honored (documented): the existing path's
 /// final symlink is never dereferenced, matching linkat's default.
-pub async fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, new: u64, flags: u64) -> Response {
+pub async fn sys_linkat(
+    k: &Kernel,
+    t: &Task,
+    oldfd: u64,
+    old: u64,
+    newfd: u64,
+    new: u64,
+    flags: u64,
+) -> Response {
     if flags != 0 {
         return Response::ReturnErrno(errno::EINVAL);
     }
@@ -410,7 +651,15 @@ pub async fn sys_linkat(k: &Kernel, t: &Task, oldfd: u64, old: u64, newfd: u64, 
 /// Sentry-side tmpfs (the previous contents of the mount point are hidden,
 /// like Linux). Other filesystem types are `ENODEV` (gVisor virtualizes
 /// more; we document the subset).
-pub async fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: u64, _flags: u64, _data: u64) -> Response {
+pub async fn sys_mount(
+    k: &Kernel,
+    t: &Task,
+    _source: u64,
+    target: u64,
+    fstype: u64,
+    _flags: u64,
+    _data: u64,
+) -> Response {
     let fstype = match child_mem::read_cstr(t.mem_pid(), fstype, 64) {
         Ok(s) => s,
         Err(e) => return Response::ReturnErrno(errno_of(&e)),
@@ -419,7 +668,10 @@ pub async fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: 
         trace!("mount fstype={fstype:?} -> ENODEV (only tmpfs is virtualized)");
         return Response::ReturnErrno(errno::ENODEV);
     }
-    let resolved = match k.resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true).await {
+    let resolved = match k
+        .resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -431,11 +683,10 @@ pub async fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: 
         matches!(fs.lookup(&rel), Ok(Some(n)) if matches!(n.kind, crate::tmpfs::TmpfsKind::Dir(_)))
     } else {
         match k.gofer.lock().await.getattr_path(&resolved, false).await {
-            Ok(stat) => {
-                stat.get(24..28)
-                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
-                    .unwrap_or(false)
-            }
+            Ok(stat) => stat
+                .get(24..28)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()) & libc::S_IFMT == libc::S_IFDIR)
+                .unwrap_or(false),
             Err(e) => return Response::ReturnErrno(errno_of(&e)),
         }
     };
@@ -463,7 +714,10 @@ pub async fn sys_mount(k: &Kernel, t: &Task, _source: u64, target: u64, fstype: 
 /// `umount2(target, flags)` — Stage 8: detach a tmpfs mount. `EBUSY` while
 /// any fd references the instance (like Linux); built-in mounts are `EINVAL`.
 pub async fn sys_umount2(k: &Kernel, t: &Task, target: u64, _flags: u64) -> Response {
-    let resolved = match k.resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true).await {
+    let resolved = match k
+        .resolve_path_ex(t, avisor_abi::AT_FDCWD as u64, target, true)
+        .await
+    {
         Ok(r) => r,
         Err(e) => return Response::ReturnErrno(e),
     };
@@ -566,13 +820,24 @@ pub async fn sys_syncfs(k: &Kernel) -> Response {
 /// and attributes stay unreported (mask bits clear), which several real
 /// filesystems do too. `AT_EMPTY_PATH` with an empty path stats the fd
 /// itself — for stdio that means CONTINUE, so the kernel fstats the real fd.
-pub async fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, mask: u64, out: u64) -> Response {
+pub async fn sys_statx(
+    k: &Kernel,
+    t: &Task,
+    dirfd: u64,
+    path: u64,
+    flags: u64,
+    mask: u64,
+    out: u64,
+) -> Response {
     const STATX_SYNC_TYPE: u64 = 0x6000; // ASYNC | FORCE_SYNC | DONT_SYNC
     // AT_NO_AUTOMOUNT (0x800) is what glibc's lstat passes on modern
     // systems; automounts do not exist in the virtual VFS, so it is a
     // documented no-op (its absence here broke `ls -l` — Stage 17).
     const AT_NO_AUTOMOUNT: u64 = 0x800;
-    if flags & !(AT_SYMLINK_NOFOLLOW as u64 | AT_EMPTY_PATH as u64 | STATX_SYNC_TYPE | AT_NO_AUTOMOUNT) != 0 {
+    if flags
+        & !(AT_SYMLINK_NOFOLLOW as u64 | AT_EMPTY_PATH as u64 | STATX_SYNC_TYPE | AT_NO_AUTOMOUNT)
+        != 0
+    {
         return Response::ReturnErrno(errno::EINVAL);
     }
     if out == 0 {
@@ -623,7 +888,9 @@ pub async fn sys_statx(k: &Kernel, t: &Task, dirfd: u64, path: u64, flags: u64, 
             // Stage 16 container files: bind file → ro regular file; mask →
             // the /dev/null char device (mirrors newfstatat).
             let bytes = match special {
-                Ok(content) => crate::handlers::fake_stat(libc::S_IFREG | 0o444, content.len() as u64),
+                Ok(content) => {
+                    crate::handlers::fake_stat(libc::S_IFREG | 0o444, content.len() as u64)
+                }
                 Err(()) => crate::handlers::fake_stat(libc::S_IFCHR | 0o666, 0),
             };
             let statx = statx_of_stat(&bytes);
@@ -690,7 +957,9 @@ fn fid_of_entry(k: &Kernel, t: &Task, fd: u64) -> FdTarget {
     let fd = fd as u32 as i32;
     let files = t.proc_.files.lock().unwrap();
     match files.get(fd) {
-        Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => FdTarget::Fid(file.fid),
+        Some(FdEntry::File { file, .. }) | Some(FdEntry::Dir { file, .. }) => {
+            FdTarget::Fid(file.fid)
+        }
         Some(FdEntry::RealFd { .. }) => FdTarget::Real,
         // Stdio follows the identity rule only while fd == host_fd; a dup
         // of a stdio fd must be operated on through the stored host fd
@@ -805,8 +1074,16 @@ async fn access_check(k: &Kernel, resolved: &str, flags: u32) -> Result<(), i32>
 /// zeroed and the mask excludes `STATX_BTIME`; `stx_attributes` is empty
 /// with a zero mask (no attribute queries are supported).
 fn statx_of_stat(stat: &[u8]) -> [u8; 256] {
-    let u32_at = |o: usize| -> u32 { stat.get(o..o + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0) };
-    let u64_at = |o: usize| -> u64 { stat.get(o..o + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).unwrap_or(0) };
+    let u32_at = |o: usize| -> u32 {
+        stat.get(o..o + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0)
+    };
+    let u64_at = |o: usize| -> u64 {
+        stat.get(o..o + 8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+            .unwrap_or(0)
+    };
     let i64_at = |o: usize| -> i64 { u64_at(o) as i64 };
 
     let mut out = [0u8; 256];

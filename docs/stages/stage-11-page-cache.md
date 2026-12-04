@@ -36,6 +36,19 @@ pre-mapped RW; a `PROT_READ` mapping needs an mprotect, which must run in
 the calling process (VMA splits are per-process). The Stage 6 trampoline
 gained an mprotect-only kind for exactly this.
 
+**Unmapping uses page intervals, not byte lengths.** Linux accepts a
+non-page-aligned `munmap(2)` length and rounds it up. Programs such as
+`ldconfig` map a complete file and pass the exact file size back to
+`munmap`; the shared cache must therefore normalize that length before
+matching its page-rounded extent. Matching the raw byte length left every
+scanned library cached and eventually exhausted the 256 MiB shared arena.
+Reused pages can also retain the previous mapping's read-only protection in
+the scanning process. A dedicated trusted trampoline now temporarily makes
+the existing shared VMA writable, copies Gofer-sourced bytes, and restores
+the requested protection without replacing the shared physical pages.
+The transaction staging region matches the 256 MiB shared arena so a single
+eager snapshot can also carry large libraries such as libLLVM.
+
 ## What was built
 
 - `SHARED_ARENA_BASE/LEN` + the loader pre-mapping it `MAP_SHARED`
@@ -46,6 +59,12 @@ gained an mprotect-only kind for exactly this.
 - `MAP_SHARED|ANONYMOUS` routed to the shared arena (fixing the Stage 1
   COW wrongness); writable `MAP_SHARED` file mappings enabled (Stage 6
   refused them `EACCES`).
+- `munmap(2)` rounds its length up before shared-cache lookup and allocator
+  release, matching Linux VMA semantics and allowing `ldconfig` to scan
+  more than one arena's worth of distinct libraries.
+- Shared-cache misses populate reused read-only extents in the target-side
+  trusted trampoline; the Sentry still performs no host file I/O and the
+  mapping remains backed by the same shared physical pages.
 
 ## Run and verify
 

@@ -41,6 +41,36 @@ use crate::fs::FdTable;
 use crate::loader::LoadPlan;
 use crate::mem::ToyMemory;
 
+/// One process-owned POSIX timer created by `timer_create(2)`.
+///
+/// Linux keeps these timers outside the fd table and identifies them with a
+/// process-local integer. Avisor stores deadlines in the timer's selected
+/// virtual clock domain so absolute `CLOCK_REALTIME` and rebased
+/// `CLOCK_MONOTONIC` arms retain their distinct semantics.
+#[derive(Clone, Debug)]
+pub struct PosixTimer {
+    /// `CLOCK_REALTIME` or `CLOCK_MONOTONIC`.
+    pub clock_id: i32,
+    /// Signal delivered at expiry, or `None` for `SIGEV_NONE`.
+    pub signal: Option<i32>,
+    /// Virtual tid selected by Linux's `SIGEV_THREAD_ID` extension.
+    ///
+    /// The guest sees virtual tids, so expiry resolves this back to a tracked
+    /// task before adding a thread-directed pending signal.
+    pub target_virtual_tid: Option<i32>,
+    /// Opaque `sigev_value` copied into `siginfo_t.si_value` at expiry.
+    ///
+    /// glibc uses this pointer to find its userspace `SIGEV_THREAD`
+    /// descriptor after the helper thread returns from `rt_sigtimedwait`.
+    pub signal_value: u64,
+    /// Absolute deadline in `clock_id` nanoseconds; `None` means disarmed.
+    pub deadline_ns: Option<i128>,
+    /// Periodic reload interval in nanoseconds; zero means one-shot.
+    pub interval_ns: i128,
+    /// Expirations beyond the first notification that have coalesced.
+    pub overrun: i32,
+}
+
 /// One Sentry-owned controlling terminal association.
 ///
 /// Linux stores a terminal's foreground process group and session in kernel
@@ -647,6 +677,12 @@ pub struct SignalState {
     /// (`tkill`/`tgkill`) — per-thread because a broadcast to N threads
     /// must deliver N times; a shared bit would coalesce (Stage 17).
     pub pending_thread: BTreeMap<i32, SigSet>,
+    /// Timer-origin `siginfo_t` records keyed by `(real_tid, signo)`.
+    ///
+    /// A real tid of zero denotes a process-directed signal. The signal set
+    /// remains the source of truth for pending state; this side table carries
+    /// the `SI_TIMER` payload needed by synchronous waiters.
+    pub pending_timer_info: BTreeMap<(i32, i32), [u8; 128]>,
     /// `sigaltstack`: `(sp, size)` when an alternate stack is installed.
     pub altstack: Option<(u64, u64, i32)>,
     /// Deferred mask restores for waits that swapped in a temporary signal
@@ -679,6 +715,12 @@ pub struct SignalState {
     /// Reload period for `ITIMER_REAL`, in nanoseconds. Zero makes the
     /// current arm one-shot, as specified by `setitimer(2)`.
     pub real_timer_interval_ns: i128,
+    /// Process-local POSIX timer objects, indexed by the integer returned by
+    /// `timer_create(2)`.
+    pub posix_timers: BTreeMap<i32, PosixTimer>,
+    /// Next candidate POSIX timer id. IDs are not reused until wraparound,
+    /// keeping stale userspace handles from aliasing a newly created timer.
+    pub next_posix_timer_id: i32,
 }
 
 impl Default for SignalState {
@@ -688,11 +730,14 @@ impl Default for SignalState {
             masks: BTreeMap::new(),
             pending: 0,
             pending_thread: BTreeMap::new(),
+            pending_timer_info: BTreeMap::new(),
             altstack: None,
             suspend_restore: BTreeMap::new(),
             sigreturn_restore: BTreeMap::new(),
             real_timer_deadline_ns: None,
             real_timer_interval_ns: 0,
+            posix_timers: BTreeMap::new(),
+            next_posix_timer_id: 0,
         }
     }
 }
@@ -733,12 +778,14 @@ impl SignalState {
             && sigismember(*set, signo)
         {
             *set = sigdelset(*set, signo);
+            self.pending_timer_info.remove(&(tid, signo));
             if *set == 0 {
                 self.pending_thread.remove(&tid);
             }
             return;
         }
         self.pending = sigdelset(self.pending, signo);
+        self.pending_timer_info.remove(&(0, signo));
     }
 
     /// Record a pending signal: thread-directed for tkill/tgkill, shared
@@ -758,6 +805,8 @@ impl SignalState {
     pub fn drop_thread(&mut self, tid: i32) {
         self.masks.remove(&tid);
         self.pending_thread.remove(&tid);
+        self.pending_timer_info
+            .retain(|(target_tid, _), _| *target_tid != tid);
         self.suspend_restore.remove(&tid);
         self.sigreturn_restore.remove(&tid);
     }
@@ -771,6 +820,7 @@ impl SignalState {
             masks: self.masks.clone(),
             pending: 0,
             pending_thread: BTreeMap::new(),
+            pending_timer_info: BTreeMap::new(),
             altstack: self.altstack,
             // A forked child is never mid-wait or mid-handler: no deferred
             // restores.
@@ -779,6 +829,9 @@ impl SignalState {
             // POSIX interval timers are not inherited across fork.
             real_timer_deadline_ns: None,
             real_timer_interval_ns: 0,
+            // POSIX.1 timers are not inherited by the child of fork(2).
+            posix_timers: BTreeMap::new(),
+            next_posix_timer_id: 0,
         }
     }
 }

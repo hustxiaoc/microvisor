@@ -29,9 +29,7 @@ use std::time::{Duration, Instant as StdInstant};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::{icmp, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{
-    EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address,
-};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 
 use crate::device::{Backend, HostDevice};
 
@@ -117,23 +115,29 @@ impl NetStack {
                 match gateway {
                     std::net::IpAddr::V4(gateway) => iface
                         .routes_mut()
-                        .add_default_ipv4_route(Ipv4Address::from(gateway))
+                        .add_default_ipv4_route(gateway)
                         .map_err(|_| io::Error::other("failed to install default IPv4 route"))?,
                     std::net::IpAddr::V6(gateway) => iface
                         .routes_mut()
-                        .add_default_ipv6_route(Ipv6Address::from(gateway))
+                        .add_default_ipv6_route(gateway)
                         .map_err(|_| io::Error::other("failed to install default IPv6 route"))?,
                 };
             }
         }
-        let local_ipv4 = config.addresses.iter().find_map(|address| match address.ip {
-            std::net::IpAddr::V4(ip) => Some(ip),
-            std::net::IpAddr::V6(_) => None,
-        });
-        let local_ipv6 = config.addresses.iter().find_map(|address| match address.ip {
-            std::net::IpAddr::V4(_) => None,
-            std::net::IpAddr::V6(ip) => Some(ip),
-        });
+        let local_ipv4 = config
+            .addresses
+            .iter()
+            .find_map(|address| match address.ip {
+                std::net::IpAddr::V4(ip) => Some(ip),
+                std::net::IpAddr::V6(_) => None,
+            });
+        let local_ipv6 = config
+            .addresses
+            .iter()
+            .find_map(|address| match address.ip {
+                std::net::IpAddr::V4(_) => None,
+                std::net::IpAddr::V6(ip) => Some(ip),
+            });
         Ok(Self {
             device,
             iface,
@@ -191,6 +195,7 @@ impl NetStack {
     /// a periodic readiness scan.
     pub fn poll_once_with_progress(&mut self) -> bool {
         self.iface.poll(now(), &mut self.device, &mut self.sockets)
+            == smoltcp::iface::PollResult::SocketStateChanged
     }
 
     /// Allocate an ephemeral local port. Toy policy: a wrapping counter with
@@ -239,11 +244,16 @@ impl NetStack {
     // TCP
     // -----------------------------------------------------------------------
 
-    /// Create a TCP socket with 64 KiB rx/tx buffers; returns its handle.
+    /// Create a TCP socket with 512 KiB rx/tx buffers; returns its handle.
+    ///
+    /// The larger receive queue lets smoltcp advertise a scaled TCP window.
+    /// A 64 KiB window materially throttles package-index downloads on
+    /// moderate-RTT paths and causes extra seccomp/reactor round trips as the
+    /// guest drains one small window before the peer can send the next.
     pub fn tcp_open(&mut self) -> SocketHandle {
         let socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; 65536]),
-            tcp::SocketBuffer::new(vec![0u8; 65536]),
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
+            tcp::SocketBuffer::new(vec![0u8; 512 * 1024]),
         );
         self.sockets.add(socket)
     }
@@ -467,8 +477,8 @@ impl NetStack {
         let socket = self.sockets.get_mut::<tcp::Socket>(h);
         let conv = |e: smoltcp::wire::IpEndpoint| {
             let ip = match e.addr {
-                IpAddress::Ipv4(v4) => std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4)),
-                IpAddress::Ipv6(v6) => std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6)),
+                IpAddress::Ipv4(v4) => std::net::IpAddr::V4(v4),
+                IpAddress::Ipv6(v6) => std::net::IpAddr::V6(v6),
             };
             (ip, e.port)
         };
@@ -493,7 +503,11 @@ impl NetStack {
 
     /// `bind(port)`; port 0 picks an ephemeral port.
     pub fn udp_bind(&mut self, h: SocketHandle, port: u16, ipv6: bool) -> Result<u16, i32> {
-        let port = if port == 0 { self.ephemeral_port() } else { port };
+        let port = if port == 0 {
+            self.ephemeral_port()
+        } else {
+            port
+        };
         let local_ip = self.local_ip(ipv6)?;
         self.sockets
             .get_mut::<udp::Socket>(h)
@@ -589,12 +603,8 @@ impl NetStack {
                 let out = data[..n].to_vec();
                 let src = match meta.endpoint.addr {
                     // smoltcp's wire types convert to core::net's.
-                    IpAddress::Ipv4(v4) => {
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::from(v4))
-                    }
-                    IpAddress::Ipv6(v6) => {
-                        std::net::IpAddr::V6(std::net::Ipv6Addr::from(v6))
-                    }
+                    IpAddress::Ipv4(v4) => std::net::IpAddr::V4(v4),
+                    IpAddress::Ipv6(v6) => std::net::IpAddr::V6(v6),
                 };
                 Ok(Some((out, src, meta.endpoint.port)))
             }
@@ -625,14 +635,8 @@ impl NetStack {
     /// `SOCK_RAW` packets with a synthesized IPv4 receive header.
     pub fn icmp_open(&mut self) -> SocketHandle {
         let socket = icmp::Socket::new(
-            icmp::PacketBuffer::new(
-                vec![icmp::PacketMetadata::EMPTY; 64],
-                vec![0u8; 64 * 1024],
-            ),
-            icmp::PacketBuffer::new(
-                vec![icmp::PacketMetadata::EMPTY; 64],
-                vec![0u8; 64 * 1024],
-            ),
+            icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 64], vec![0u8; 64 * 1024]),
+            icmp::PacketBuffer::new(vec![icmp::PacketMetadata::EMPTY; 64], vec![0u8; 64 * 1024]),
         );
         self.sockets.add(socket)
     }
@@ -686,7 +690,7 @@ impl NetStack {
             Ok((data, endpoint)) => {
                 let length = data.len().min(max);
                 let source = match endpoint {
-                    IpAddress::Ipv4(address) => std::net::Ipv4Addr::from(address),
+                    IpAddress::Ipv4(address) => address,
                     #[allow(unreachable_patterns)]
                     _ => std::net::Ipv4Addr::UNSPECIFIED,
                 };

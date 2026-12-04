@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use avisor_abi::syscall::{
-    SYS_CLONE, SYS_FORK, SYS_GETPGID, SYS_GETPGRP, SYS_GETSID, SYS_SETPGID, SYS_SETSID,
+    SYS_CLONE, SYS_CLONE3, SYS_FORK, SYS_GETPGID, SYS_GETPGRP, SYS_GETSID, SYS_SETPGID, SYS_SETSID,
     SYS_VFORK, SYS_WAIT4, SYS_WAITID,
 };
 
@@ -118,6 +118,7 @@ struct HandoffPage {
 /// arguments and return values are translated by the narrow ptrace hook.
 const PID_LIFECYCLE_SYSCALLS: &[i32] = &[
     SYS_CLONE,
+    SYS_CLONE3,
     SYS_FORK,
     SYS_VFORK,
     SYS_WAIT4,
@@ -223,10 +224,7 @@ pub fn spawn_managed(prepared: crate::container::Prepared) -> io::Result<Sandbox
     spawn_with_mode(prepared, true)
 }
 
-fn spawn_with_mode(
-    mut prepared: crate::container::Prepared,
-    managed: bool,
-) -> io::Result<Sandbox> {
+fn spawn_with_mode(mut prepared: crate::container::Prepared, managed: bool) -> io::Result<Sandbox> {
     let root = prepared.rootfs.clone();
     // 1. The Gofer comes first: the container's file environment must exist
     //    before anything is loaded, because the program and its interpreter
@@ -335,15 +333,11 @@ fn spawn_with_mode(
                     kill_gofer(gofer_pid);
                     return Err(io::Error::from_raw_os_error(libc::ELOOP));
                 }
-                launch_argv =
-                    shebang::rewrite_argv(&launch_argument_path, launch_argv, &directive);
+                launch_argv = shebang::rewrite_argv(&launch_argument_path, launch_argv, &directive);
                 launch_program = if directive.interpreter.starts_with('/') {
                     crate::fs::normalize(&directive.interpreter)
                 } else {
-                    crate::fs::normalize(&format!(
-                        "{}/{}",
-                        prepared.cwd, directive.interpreter
-                    ))
+                    crate::fs::normalize(&format!("{}/{}", prepared.cwd, directive.interpreter))
                 };
                 launch_argument_path = directive.interpreter.clone();
                 script_redirects += 1;
@@ -667,13 +661,8 @@ fn spawn_with_mode(
         gofer_pid,
         managed_socket: managed_socket.map(std::sync::Mutex::new),
         managed_initial: managed.then(|| {
-            crate::managed::encode_request(
-                &program,
-                &prepared.argv,
-                &prepared.envp,
-                &prepared.cwd,
-            )
-            .expect("prepared launch request fits managed protocol")
+            crate::managed::encode_request(&program, &prepared.argv, &prepared.envp, &prepared.cwd)
+                .expect("prepared launch request fits managed protocol")
         }),
         managed_envp: prepared.envp.clone(),
         managed_cwd: prepared.cwd.clone(),
@@ -908,8 +897,7 @@ fn managed_child_main(
     }
     std::mem::forget(notify);
 
-    let mut completions: std::collections::BTreeMap<i32, RawFd> =
-        std::collections::BTreeMap::new();
+    let mut completions: std::collections::BTreeMap<i32, RawFd> = std::collections::BTreeMap::new();
     loop {
         match crate::lifecycle::recv_packet(3, true) {
             Ok(Some((request, descriptors))) => {
@@ -965,13 +953,14 @@ fn managed_child_main(
                 }
                 let completion = descriptors[3];
                 if child < 0 {
-                    let status = -(io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+                    let status = -(io::Error::last_os_error()
+                        .raw_os_error()
+                        .unwrap_or(libc::EIO));
                     let _ = crate::lifecycle::send_packet(completion, &status.to_le_bytes(), &[]);
                     // SAFETY: owned received descriptor.
                     unsafe { libc::close(completion) };
                 } else {
-                    let _ =
-                        crate::lifecycle::send_packet(completion, &child.to_le_bytes(), &[]);
+                    let _ = crate::lifecycle::send_packet(completion, &child.to_le_bytes(), &[]);
                     completions.insert(child, completion);
                 }
             }
@@ -988,8 +977,7 @@ fn managed_child_main(
                 break;
             }
             if let Some(completion) = completions.remove(&child) {
-                let _ =
-                    crate::lifecycle::send_packet(completion, &status.to_le_bytes(), &[]);
+                let _ = crate::lifecycle::send_packet(completion, &status.to_le_bytes(), &[]);
                 // SAFETY: final response consumed the owned descriptor.
                 unsafe { libc::close(completion) };
             }
@@ -1119,17 +1107,12 @@ impl Sandbox {
         // Switch the Gofer connection to async I/O now that a reactor
         // exists (UnixStream::from_std needs the runtime context; the
         // pre-fork container setup used the blocking wire — see p9client).
-        runtime.block_on(async {
-            self.kernel.gofer.lock().await.enable_async()
-        })?;
+        runtime.block_on(async { self.kernel.gofer.lock().await.enable_async() })?;
 
         // The pending-syscall reactor (Stage 14) is now one task on the
         // runtime; its handle keeps synchronous sends for the reaper loop.
-        let reactor = crate::reactor::Reactor::start(
-            self.notify.raw(),
-            Arc::clone(&self.kernel),
-            &handle,
-        );
+        let reactor =
+            crate::reactor::Reactor::start(self.notify.raw(), Arc::clone(&self.kernel), &handle);
         let reactor_handle = reactor.handle();
 
         // The accept loop: ONE task owns a dup of the notification fd
@@ -1153,7 +1136,14 @@ impl Sandbox {
         // pump drives the stack on packet-fd readability plus a 10ms timer
         // tick (retransmits, delayed ACKs); parked socket waits in the
         // reactor observe the progress on their next re-check.
-        let pump_task = match self.kernel.net.lock().unwrap().as_ref().map(|ns| ns.raw_fd()) {
+        let pump_task = match self
+            .kernel
+            .net
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|ns| ns.raw_fd())
+        {
             Some(packet_raw) => {
                 // The AsyncFd owns a dup so it is 'static; the NetStack keeps
                 // the original (the guest can never hold either — see spawn).
@@ -1280,12 +1270,9 @@ impl Sandbox {
                                         let mut forwarded = received_descriptors.clone();
                                         forwarded.push(client);
                                         if let Err(error) = crate::lifecycle::send_packet(
-                                            launcher,
-                                            &request,
-                                            &forwarded,
+                                            launcher, &request, &forwarded,
                                         ) {
-                                            let errno =
-                                                -error.raw_os_error().unwrap_or(libc::EIO);
+                                            let errno = -error.raw_os_error().unwrap_or(libc::EIO);
                                             let _ = crate::lifecycle::send_packet(
                                                 client,
                                                 &errno.to_le_bytes(),
@@ -1477,10 +1464,11 @@ impl Sandbox {
             // worker pool had, then abort what remains. Tasks are never
             // aborted before this point, so a notification is always
             // answered exactly once (or the guest is already dead).
-            let drain = async {
-                while join_set.join_next().await.is_some() {}
-            };
-            if tokio::time::timeout(Duration::from_secs(2), drain).await.is_err() {
+            let drain = async { while join_set.join_next().await.is_some() {} };
+            if tokio::time::timeout(Duration::from_secs(2), drain)
+                .await
+                .is_err()
+            {
                 trace!("dispatch grace expired; aborting stuck tasks");
                 join_set.abort_all();
                 while join_set.join_next().await.is_some() {}

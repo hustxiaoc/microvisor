@@ -53,6 +53,16 @@ result. `PTRACE_O_TRACECLONE`, `PTRACE_O_TRACEFORK`, and
 time, credential, and ordinary signal interception still uses user
 notification.
 
+Guest vfork is deliberately executed as an ordinary host fork. Native vfork
+releases its suspended parent when the child calls the real `execve(2)`, but
+Avisor's guest exec is an in-process trampoline and is invisible to that host
+kernel mechanism. Keeping `CLONE_VFORK | CLONE_VM` can therefore leave the
+parent suspended until exit and make libc resume through state replaced by
+the child. The tracer changes raw `vfork` to `fork`, clears those two flags
+from legacy `clone`, and temporarily rewrites the `clone3` flags word. Virtual
+PID allocation and wait results are unchanged; only temporary address-space
+sharing and strict parent suspension intentionally differ from Linux.
+
 ## Mapping Lifetime
 
 Clone entry reserves the virtual ID and a process-state snapshot. Successful
@@ -62,14 +72,16 @@ Historical process mappings survive live-task removal until sandbox shutdown:
 a parent can select and reap an already-exited zombie, and the wait result can
 still be translated after the supervisor observed the child's exit.
 
-ptrace temporarily owns a traced descendant's exit status. A blocking guest
-wait cannot enter the host kernel while its selected child is still
-ptrace-owned, or Linux may return `ECHILD` to the real parent. The lifecycle
-tracer therefore leaves that parent stopped at the seccomp event, consumes the
-matching child's final ptrace exit status, and only then resumes the original
-wait syscall. Deferred waits are keyed by translated real child ID; an
-unrelated child's exit must not wake a positive-PID wait. `WNOHANG` calls are
-never deferred.
+ptrace temporarily owns a traced descendant's exit status. A blocking exact
+child wait (`wait4(pid > 0)` or `waitid(P_PID, ...)`) cannot enter the host
+kernel while that child is still ptrace-owned, or Linux may return `ECHILD` to
+the real parent. The lifecycle tracer therefore leaves that parent stopped at
+the seccomp event, consumes the matching child's final ptrace exit status, and
+only then resumes the original wait syscall. Deferred waits are keyed by
+translated real child ID; an unrelated child's exit must not wake them.
+Broad and process-group waits enter the host kernel immediately because a
+different eligible child may already be waitable. `WNOHANG` calls are never
+deferred.
 
 IDs are not reused. Linux eventually wraps and reuses PIDs, but monotonic
 allocation is simpler to inspect and the learning sandbox cannot realistically
@@ -80,8 +92,14 @@ exhaust the signed 32-bit space during one run.
 - This is not a host PID namespace and does not hide sandbox tasks from host
   tools. It only prevents host IDs from appearing in supported guest ABI
   surfaces.
-- `clone3` remains unsupported.
+- `clone3` v0 process/thread creation uses the same lifecycle translation as
+  legacy `clone`; namespace, pidfd, explicit PID-selection, cgroup, and
+  `CLONE_CLEAR_SIGHAND` extensions remain unsupported. `CLONE_PARENT_SETTID`
+  is host-backed because glibc pthread bookkeeping requires the real TID,
+  matching the existing legacy-clone behavior.
 - Nested PID namespaces and PID-namespace creation flags remain unsupported.
+- Guest vfork has fork-style host execution and therefore does not provide
+  temporary parent-child address-space sharing or strict parent suspension.
 - Snapshot claiming still occurs on the child's first trapped syscall.
   Concurrent children with different non-thread sharing configurations can
   observe the Stage 4 FIFO limitation.

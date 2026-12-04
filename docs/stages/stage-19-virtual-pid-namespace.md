@@ -43,9 +43,10 @@ ordinary syscalls.
    replaces the parent's return value with the virtual ID.
 5. The child's first ordinary trapped syscall instantiates its `Task`.
 6. A wait selector is translated to the retained host child ID.
-7. A blocking wait for a ptrace-owned child remains stopped until that
-   specific child's final trace exit transfers wait visibility back to its
-   real parent.
+7. A blocking exact-child wait for a ptrace-owned child remains stopped until
+   that specific child's final trace exit transfers wait visibility back to
+   its real parent. Broad and process-group waits enter Linux immediately so
+   another eligible child cannot be hidden behind an unrelated tracee.
 8. At wait exit, the returned host ID and `waitid` siginfo are translated back.
 9. Procfs and every direct Sentry handler read only the virtual identity.
 
@@ -69,8 +70,12 @@ namespace sequence.
 
 - Host tools still see the underlying processes because Avisor does not create
   a real Linux PID namespace.
-- Nested namespaces, PID reuse, `clone3`, and complete procfs thread trees are
-  not implemented.
+- Nested namespaces, PID reuse, advanced `clone3` extensions, and complete
+  procfs thread trees are not implemented. Basic `clone3` v0 process/thread
+  creation is translated through the same lifecycle path as legacy `clone`.
+- Guest vfork uses host fork semantics because the in-process exec trampoline
+  cannot trigger the host kernel's vfork completion event. PID and wait
+  results remain compatible, but temporary VM sharing is intentionally absent.
 - Job control remains host-backed beneath translated process-group IDs.
 - The first-syscall snapshot claim retains the Stage 4 concurrent-clone
   ordering limitation.

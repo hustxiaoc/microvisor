@@ -69,6 +69,11 @@ use crate::task::{Task, TaskTable};
 use crate::time;
 use crate::trace;
 
+/// `close_range(2)` flag that marks descriptors close-on-exec.
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+/// `close_range(2)` flag requesting a private descriptor table.
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+
 /// Decoded x86_64 `mmap(2)` arguments.
 ///
 /// Keeping the six-argument syscall ABI together makes the distinction
@@ -181,7 +186,7 @@ impl Kernel {
         self.reactor_wake.publish();
     }
 
-    /// Return the nearest timerfd or `ITIMER_REAL` expiry in the sandbox.
+    /// Return the nearest timerfd, interval-timer, or POSIX-timer expiry.
     ///
     /// Poll-family continuations can watch timerfds indirectly, so the
     /// reactor computes this sandbox-wide rather than trying to decode each
@@ -205,6 +210,25 @@ impl Kernel {
                         |current: std::time::Duration| {
                             current.min(std::time::Duration::from_nanos(nanos))
                         },
+                    ));
+                }
+                for timer in signals.posix_timers.values() {
+                    let Some(deadline) = timer.deadline_ns else {
+                        continue;
+                    };
+                    let now = match self.clocks.read(
+                        timer.clock_id,
+                        task.real_tgid,
+                        task.real_tid,
+                    ) {
+                        Ok(value) => value.sec as i128 * 1_000_000_000 + value.nsec as i128,
+                        Err(_) => continue,
+                    };
+                    let remaining = (deadline - now).max(0);
+                    let nanos = remaining.min(u64::MAX as i128) as u64;
+                    nearest = Some(nearest.map_or(
+                        std::time::Duration::from_nanos(nanos),
+                        |current| current.min(std::time::Duration::from_nanos(nanos)),
                     ));
                 }
             }
@@ -962,12 +986,27 @@ impl Kernel {
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
+        if nr == SYS_RT_SIGTIMEDWAIT {
+            return match signal::sys_rt_sigtimedwait(
+                std::sync::Arc::clone(&t),
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+            ) {
+                Ok(response) => {
+                    DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await)
+                }
+                Err(pending) => DispatchResult::Pending(pending),
+            };
+        }
         let response = match nr {
             // -- Virtualized: I/O -------------------------------------------
             SYS_READ => self.sys_read(&t, a[0], a[1], a[2]).await,
             SYS_WRITE => self.sys_write(&t, a[0], a[1], a[2]).await,
             SYS_WRITEV => self.sys_writev(&t, a[0], a[1], a[2]).await,
             SYS_CLOSE => self.sys_close(&t, a[0]),
+            SYS_CLOSE_RANGE => self.sys_close_range(&t, a[0], a[1], a[2]),
             SYS_LSEEK => self.sys_lseek(&t, a[0], a[1], a[2]).await,
             SYS_FSTAT => self.sys_fstat(&t, a[0], a[1]).await,
             SYS_STAT => {
@@ -1042,6 +1081,8 @@ impl Kernel {
             }
             SYS_TRUNCATE => fsops::sys_truncate(self, &t, a[0], a[1]).await,
             SYS_FTRUNCATE => fsops::sys_ftruncate(self, &t, a[0], a[1]).await,
+            SYS_UTIMES => fsops::sys_utimes(self, &t, a[0], a[1]).await,
+            SYS_UTIMENSAT => fsops::sys_utimensat(self, &t, a[0], a[1], a[2], a[3]).await,
             SYS_RENAME => {
                 fsops::sys_renameat2(
                     self,
@@ -1077,6 +1118,8 @@ impl Kernel {
             SYS_FDATASYNC => fsops::sys_fsync(self, &t, a[0], true).await,
             SYS_SYNCFS => fsops::sys_syncfs(self).await,
             SYS_STATX => fsops::sys_statx(self, &t, a[0], a[1], a[2], a[3], a[4]).await,
+            SYS_GETXATTR | SYS_LGETXATTR | SYS_FGETXATTR | SYS_LISTXATTR | SYS_LLISTXATTR
+            | SYS_FLISTXATTR => fsops::sys_xattr_unsupported(),
 
             // -- Stage 5: vectored/positioned I/O, select, memfd, mremap ----
             SYS_READV => self.sys_readv(&t, a[0], a[1], a[2]).await,
@@ -1187,6 +1230,9 @@ impl Kernel {
             SYS_RT_SIGACTION => signal::sys_rt_sigaction(self, &t, a[0], a[1], a[2], a[3]),
             SYS_RT_SIGPROCMASK => signal::sys_rt_sigprocmask(self, &t, a[0], a[1], a[2], a[3]),
             SYS_RT_SIGPENDING => signal::sys_rt_sigpending(self, &t, a[0], a[1]),
+            SYS_RT_SIGTIMEDWAIT => {
+                unreachable!("rt_sigtimedwait dispatched before synchronous match")
+            }
             SYS_SIGALTSTACK => signal::sys_sigaltstack(self, &t, a[0], a[1]),
             SYS_RT_SIGSUSPEND => {
                 unreachable!("rt_sigsuspend dispatched before synchronous match")
@@ -1236,6 +1282,13 @@ impl Kernel {
             SYS_CLOCK_GETRES => time::sys_clock_getres(&t, a[0], a[1]),
             SYS_GETITIMER => time::sys_getitimer(self, &t, a[0], a[1]),
             SYS_SETITIMER => time::sys_setitimer(self, &t, a[0], a[1], a[2]),
+            SYS_TIMER_CREATE => time::sys_timer_create(self, &t, a[0], a[1], a[2]),
+            SYS_TIMER_SETTIME => {
+                time::sys_timer_settime(self, &t, a[0], a[1], a[2], a[3])
+            }
+            SYS_TIMER_GETTIME => time::sys_timer_gettime(self, &t, a[0], a[1]),
+            SYS_TIMER_GETOVERRUN => time::sys_timer_getoverrun(&t, a[0]),
+            SYS_TIMER_DELETE => time::sys_timer_delete(self, &t, a[0]),
             SYS_TIME => time::sys_time(self, &t, a[0]),
             SYS_GETTIMEOFDAY => time::sys_gettimeofday(self, &t, a[0], a[1]),
             SYS_GETRANDOM => time::sys_getrandom(self, &t, a[0], a[1], a[2]),
@@ -1268,9 +1321,12 @@ impl Kernel {
             // not virtualized in this learning sandbox.
             SYS_GETPGID | SYS_SETPGID | SYS_GETPGRP | SYS_SETSID | SYS_GETSID => Response::Continue,
 
-            // -- Refuse: namespaces cannot be virtualized --------------------
+            // clone3 is routed through SECCOMP_RET_TRACE. Reaching the
+            // notification dispatcher means the lifecycle filter was not
+            // installed, so fail closed rather than creating an untracked
+            // host child without a Sentry process snapshot.
             SYS_CLONE3 => {
-                trace!("clone3 -> ENOSYS (glibc falls back to clone)");
+                trace!("clone3 reached notification dispatcher unexpectedly -> ENOSYS");
                 Response::ReturnErrno(errno::ENOSYS)
             }
 
@@ -2000,6 +2056,49 @@ impl Kernel {
             },
             None => Response::ReturnErrno(errno::EBADF),
         }
+    }
+
+    /// `close_range(first, last, flags)` — `man 2 close_range`.
+    ///
+    /// Empty portions of the range are ignored, and `last = UINT_MAX` is
+    /// handled by walking only populated virtual slots. `CLOSE_RANGE_CLOEXEC`
+    /// marks slots instead of closing them. `CLOSE_RANGE_UNSHARE` returns
+    /// `EINVAL`: Avisor's Stage 4 process model shares an entire [`FdTable`]
+    /// with `CLONE_FILES`, so it cannot yet split only that resource.
+    fn sys_close_range(&self, t: &Task, first: u64, last: u64, flags: u64) -> Response {
+        let first = first as u32;
+        let last = last as u32;
+        let flags = flags as u32;
+        if first > last || flags & !(CLOSE_RANGE_CLOEXEC | CLOSE_RANGE_UNSHARE) != 0 {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+        if flags & CLOSE_RANGE_UNSHARE != 0 {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
+
+        let descriptors = {
+            let mut files = t.proc_.files.lock().unwrap();
+            let descriptors = files.descriptors_in_range(first, last);
+            if flags & CLOSE_RANGE_CLOEXEC != 0 {
+                for fd in descriptors {
+                    // The descriptor came from this table and therefore
+                    // cannot disappear while the process-level lock is held.
+                    files.slot_mut(fd).expect("range descriptor").cloexec = true;
+                }
+                return Response::ReturnValue(0);
+            }
+            descriptors
+        };
+
+        for fd in descriptors {
+            // Reuse close(2)'s cleanup for epoll membership, sockets, TTYs,
+            // pipes, and Gofer descriptions. A pre-jump RealFd is removed
+            // from the guest table but its host backing remains until task
+            // exit: continuing one host close_range would also close Avisor
+            // trampoline descriptors that are intentionally not guest-visible.
+            let _ = self.sys_close(t, fd as u64);
+        }
+        Response::ReturnValue(0)
     }
 
     /// `lseek(fd, offset, whence)` — `man 2 lseek`.
@@ -2970,7 +3069,6 @@ impl Kernel {
                 }
             }
         };
-
         let mut data = Vec::with_capacity(len as usize);
         let mut cursor = 0u64;
         while cursor < len {
@@ -3016,18 +3114,32 @@ impl Kernel {
         if len == 0 || addr != avisor_abi::page_floor(addr) {
             return Response::ReturnErrno(errno::EINVAL);
         }
+        // Linux rounds a non-page-aligned length up before removing VMAs.
+        // Keep the allocator operation on that same normalized interval:
+        // callers such as ldconfig pass the exact file size back to munmap,
+        // while mmap reserved a page-rounded shared-cache extent.
+        let Some(rounded_input) = len.checked_add(avisor_abi::PAGE_SIZE - 1) else {
+            return Response::ReturnErrno(errno::EINVAL);
+        };
+        let mapped_len = avisor_abi::page_floor(rounded_input);
+        if addr.checked_add(mapped_len).is_none() {
+            return Response::ReturnErrno(errno::EINVAL);
+        }
         // Stage 11: shared-arena ranges go to the shared allocator / page
         // cache (write-back + refcount).
-        if crate::shared::contains(addr, len) {
-            return crate::shared::munmap(self, t, addr, len).await;
+        if crate::shared::contains(addr, mapped_len) {
+            return crate::shared::munmap(self, t, addr, mapped_len).await;
         }
-        let range = crate::mem::Range { start: addr, len };
+        let range = crate::mem::Range {
+            start: addr,
+            len: mapped_len,
+        };
         let mut mem = t.proc_.mem.lock().unwrap();
         if mem.mmap_arena.contains(&range) {
             if mem.mmap_arena.is_allocated(&range) {
                 mem.mmap_arena.free(range);
             }
-            trace!("munmap({addr:#x}, {len:#x}) -> virtual free");
+            trace!("munmap({addr:#x}, {len:#x}) -> virtual free ({mapped_len:#x} rounded)");
             return Response::ReturnValue(0);
         }
         let brk_arena = mem.brk.arena();
@@ -3099,6 +3211,7 @@ fn syscall_name(nr: i32) -> String {
         SYS_READ => "read",
         SYS_WRITE => "write",
         SYS_CLOSE => "close",
+        SYS_CLOSE_RANGE => "close_range",
         SYS_LSEEK => "lseek",
         SYS_FSTAT => "fstat",
         SYS_STAT => "stat",
@@ -3161,6 +3274,11 @@ fn syscall_name(nr: i32) -> String {
         SYS_CLOCK_GETRES => "clock_getres",
         SYS_GETITIMER => "getitimer",
         SYS_SETITIMER => "setitimer",
+        SYS_TIMER_CREATE => "timer_create",
+        SYS_TIMER_SETTIME => "timer_settime",
+        SYS_TIMER_GETTIME => "timer_gettime",
+        SYS_TIMER_GETOVERRUN => "timer_getoverrun",
+        SYS_TIMER_DELETE => "timer_delete",
         SYS_TIME => "time",
         SYS_GETTIMEOFDAY => "gettimeofday",
         SYS_NANOSLEEP => "nanosleep",
@@ -3179,6 +3297,7 @@ fn syscall_name(nr: i32) -> String {
         SYS_RT_SIGACTION => "rt_sigaction",
         SYS_RT_SIGPROCMASK => "rt_sigprocmask",
         SYS_RT_SIGPENDING => "rt_sigpending",
+        SYS_RT_SIGTIMEDWAIT => "rt_sigtimedwait",
         SYS_RT_SIGRETURN => "rt_sigreturn",
         SYS_RT_SIGSUSPEND => "rt_sigsuspend",
         SYS_SIGALTSTACK => "sigaltstack",
@@ -3208,6 +3327,8 @@ fn syscall_name(nr: i32) -> String {
         SYS_FSYNC => "fsync",
         SYS_FDATASYNC => "fdatasync",
         SYS_TRUNCATE => "truncate",
+        SYS_UTIMES => "utimes",
+        SYS_UTIMENSAT => "utimensat",
         SYS_FTRUNCATE => "ftruncate",
         SYS_RENAME => "rename",
         SYS_SYMLINK => "symlink",
@@ -3216,6 +3337,12 @@ fn syscall_name(nr: i32) -> String {
         SYS_CHOWN => "chown",
         SYS_FCHOWN => "fchown",
         SYS_LCHOWN => "lchown",
+        SYS_GETXATTR => "getxattr",
+        SYS_LGETXATTR => "lgetxattr",
+        SYS_FGETXATTR => "fgetxattr",
+        SYS_LISTXATTR => "listxattr",
+        SYS_LLISTXATTR => "llistxattr",
+        SYS_FLISTXATTR => "flistxattr",
         SYS_FCHOWNAT => "fchownat",
         SYS_RENAMEAT => "renameat",
         SYS_SYMLINKAT => "symlinkat",

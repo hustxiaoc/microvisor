@@ -102,7 +102,7 @@ Deliberate divergences:
   implemented.
 - File mappings consume the fixed private mmap arena. Stage 13 enlarged it
   from 256 MiB to a sparse 4 GiB reservation for modern runtimes such as V8.
-- Virtual `execve(2)` reads executable files up to the 128 MiB staging
+- Virtual `execve(2)` reads executable files up to the 256 MiB staging
   capacity. The final admission check uses the loadable segment data plus the
   synthesized stack and relocation table, so large binaries such as Node.js
   are accepted when that actual transaction fits.

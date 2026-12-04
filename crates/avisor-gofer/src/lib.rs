@@ -617,6 +617,10 @@ fn dispatch(
             uid,
             gid,
             size,
+            atime_sec,
+            atime_nsec,
+            mtime_sec,
+            mtime_nsec,
         } => {
             let entry = fid_entry(fids, fid)?;
             let fd = fd_of(&entry.file);
@@ -626,10 +630,52 @@ fn dispatch(
             // O_PATH-pinned mode changes are impossible before kernel 6.6,
             // so path-based callers use `SetattrPath` instead.
             // SAFETY: fd is a live handle owned by the fid table.
-            if mask & avisor_abi::p9::SETATTR_MODE != 0
-                && unsafe { libc::fchmod(fd, mode as libc::mode_t) } < 0
-            {
-                return Err(io::Error::last_os_error());
+            if mask & avisor_abi::p9::SETATTR_MODE != 0 {
+                // fchmod rejects O_PATH descriptors. Linux 6.6 added
+                // fchmodat2(AT_EMPTY_PATH), which changes the pinned inode
+                // without re-resolving a potentially renamed pathname.
+                // Older hosts use the still-confined saved path fallback.
+                // SAFETY: fd is live, the empty C string is valid, and
+                // AT_EMPTY_PATH explicitly selects fd rather than a path.
+                let ret = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
+                if ret < 0 {
+                    let empty = c"";
+                    // SAFETY: SYS_fchmodat2 receives the same live fd and
+                    // valid empty string described above.
+                    let empty_ret = unsafe {
+                        libc::syscall(
+                            libc::SYS_fchmodat2,
+                            fd,
+                            empty.as_ptr(),
+                            mode as libc::mode_t,
+                            avisor_abi::AT_EMPTY_PATH,
+                        )
+                    };
+                    if empty_ret < 0 {
+                        let empty_error = io::Error::last_os_error();
+                        if !matches!(
+                            empty_error.raw_os_error(),
+                            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EBADF)
+                        ) {
+                            return Err(empty_error);
+                        }
+                        let (parent, base) = split_parent(&entry.path);
+                        let parent_fd = open_parent(root_fd, parent)?;
+                        // SAFETY: parent_fd is confined beneath the root and
+                        // base is a single NUL-terminated component.
+                        if unsafe {
+                            libc::fchmodat(
+                                fd_of(&parent_fd),
+                                base.as_ptr(),
+                                mode as libc::mode_t,
+                                0,
+                            )
+                        } < 0
+                        {
+                            return Err(io::Error::last_os_error());
+                        }
+                    }
+                }
             }
             if mask & (avisor_abi::p9::SETATTR_UID | avisor_abi::p9::SETATTR_GID) != 0 {
                 let uid = if mask & avisor_abi::p9::SETATTR_UID != 0 {
@@ -652,6 +698,40 @@ fn dispatch(
             {
                 return Err(io::Error::last_os_error());
             }
+            if mask & (avisor_abi::p9::SETATTR_ATIME | avisor_abi::p9::SETATTR_MTIME) != 0 {
+                let omit = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                };
+                let mut times = [omit; 2];
+                if mask & avisor_abi::p9::SETATTR_ATIME != 0 {
+                    times[0] = libc::timespec {
+                        tv_sec: atime_sec,
+                        tv_nsec: atime_nsec,
+                    };
+                }
+                if mask & avisor_abi::p9::SETATTR_MTIME != 0 {
+                    times[1] = libc::timespec {
+                        tv_sec: mtime_sec,
+                        tv_nsec: mtime_nsec,
+                    };
+                }
+                let empty = c"";
+                // SAFETY: fd is a live fid handle, the empty path is valid,
+                // AT_EMPTY_PATH selects the pinned inode, and `times` has
+                // exactly the two elements required by utimensat(2).
+                if unsafe {
+                    libc::utimensat(
+                        fd,
+                        empty.as_ptr(),
+                        times.as_ptr(),
+                        avisor_abi::AT_EMPTY_PATH as i32,
+                    )
+                } < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             Ok(RMessage::Setattr)
         }
 
@@ -663,6 +743,10 @@ fn dispatch(
             uid,
             gid,
             size,
+            atime_sec,
+            atime_nsec,
+            mtime_sec,
+            mtime_nsec,
         } => {
             let nl = nofollow != 0;
             // Mode/ownership: open the parent confined and apply the change
@@ -712,6 +796,39 @@ fn dispatch(
                 let f = open_confined(root_fd, &path, libc::O_WRONLY as u64, 0)?;
                 // SAFETY: the open is O_WRONLY, so ftruncate is well-defined.
                 if unsafe { libc::ftruncate(fd_of(&f), size as libc::off_t) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            if mask & (avisor_abi::p9::SETATTR_ATIME | avisor_abi::p9::SETATTR_MTIME) != 0 {
+                let (parent, base) = split_parent(&path);
+                let pfd = open_parent(root_fd, parent)?;
+                let omit = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: libc::UTIME_OMIT,
+                };
+                let mut times = [omit; 2];
+                if mask & avisor_abi::p9::SETATTR_ATIME != 0 {
+                    times[0] = libc::timespec {
+                        tv_sec: atime_sec,
+                        tv_nsec: atime_nsec,
+                    };
+                }
+                if mask & avisor_abi::p9::SETATTR_MTIME != 0 {
+                    times[1] = libc::timespec {
+                        tv_sec: mtime_sec,
+                        tv_nsec: mtime_nsec,
+                    };
+                }
+                let flags = if nl {
+                    avisor_abi::AT_SYMLINK_NOFOLLOW as i32
+                } else {
+                    0
+                };
+                // SAFETY: `pfd` confines lookup beneath the Gofer root,
+                // `base` is a NUL-terminated single component, and `times`
+                // contains exactly the two timespec values required.
+                if unsafe { libc::utimensat(fd_of(&pfd), base.as_ptr(), times.as_ptr(), flags) } < 0
+                {
                     return Err(io::Error::last_os_error());
                 }
             }

@@ -22,6 +22,8 @@ pub const SYS_CREAT: i32 = 85;
 pub const SYS_WRITE: i32 = 1;
 /// `close(fd)` — virtualized in Stage 2 (Gofer `Tclunk` for Gofer-backed fds).
 pub const SYS_CLOSE: i32 = 3;
+/// `close_range(first, last, flags)` — closes or marks a virtual fd range.
+pub const SYS_CLOSE_RANGE: i32 = 436;
 /// `lseek(fd, offset, whence)` — pure Sentry-side fd-offset bookkeeping; 9P
 /// reads are positioned (`pread`-style), so no Gofer round-trip is needed
 /// except `SEEK_END` (file size via `Tgetattr`).
@@ -122,6 +124,17 @@ pub const SYS_FACCESSAT: i32 = 269;
 /// `set_tid_address(int *)` — per-thread kernel bookkeeping (used by glibc to
 /// implement thread join); must execute in the calling thread.
 pub const SYS_SET_TID_ADDRESS: i32 = 218;
+/// `timer_create(clockid, sigevent, timerid)` — create a process-owned
+/// POSIX timer that notifies through the virtual signal subsystem.
+pub const SYS_TIMER_CREATE: i32 = 222;
+/// `timer_settime(timerid, flags, new, old)` — arm or disarm a POSIX timer.
+pub const SYS_TIMER_SETTIME: i32 = 223;
+/// `timer_gettime(timerid, current)` — read a POSIX timer's current arm.
+pub const SYS_TIMER_GETTIME: i32 = 224;
+/// `timer_getoverrun(timerid)` — report coalesced expiration overruns.
+pub const SYS_TIMER_GETOVERRUN: i32 = 225;
+/// `timer_delete(timerid)` — delete a process-owned POSIX timer.
+pub const SYS_TIMER_DELETE: i32 = 226;
 /// `set_robust_list(head, len)` — per-thread futex death notification list.
 pub const SYS_SET_ROBUST_LIST: i32 = 273;
 /// `futex(uaddr, op, val, timeout, uaddr2, val3)` — synchronization on a
@@ -183,8 +196,9 @@ pub const SYS_FACCESSAT2: i32 = 439;
 pub const SYS_CLONE: i32 = 56;
 /// `fork()` — legacy clone; same Stage 4 handling as `clone`.
 pub const SYS_FORK: i32 = 57;
-/// `vfork()` — clone sharing the parent's address space. Stage 4 continues
-/// it and documents the resulting serialization (see the stage doc).
+/// `vfork()` — process creation with parent suspension. Avisor executes it as
+/// a host fork because its in-process exec cannot release a real vfork parent;
+/// guest PID and wait semantics remain virtualized (see the stage design).
 pub const SYS_VFORK: i32 = 58;
 /// `execve(path, argv, envp)` — Stage 4: the Sentry stages the resolved ELF
 /// in a shared region and the in-process trampoline loads it (never a real
@@ -223,6 +237,8 @@ pub const SYS_RT_SIGPROCMASK: i32 = 14;
 pub const SYS_RT_SIGRETURN: i32 = 15;
 /// `rt_sigpending(set)`.
 pub const SYS_RT_SIGPENDING: i32 = 127;
+/// `rt_sigtimedwait(set, info, timeout, sigsetsize)`.
+pub const SYS_RT_SIGTIMEDWAIT: i32 = 128;
 /// `rt_sigsuspend(mask, sigsetsize)`.
 pub const SYS_RT_SIGSUSPEND: i32 = 130;
 /// `sigaltstack(ss, old_ss)` — stored for the trampoline (basic support).
@@ -267,7 +283,7 @@ pub const SYS_TIMERFD_GETTIME: i32 = 287;
 pub const SYS_SIGNALFD4: i32 = 289;
 /// `accept4(fd, addr, len, flags)` — accept + `SOCK_NONBLOCK`/`SOCK_CLOEXEC`.
 pub const SYS_ACCEPT4: i32 = 288;
-/// `clone3(args, size)` — refused `ENOSYS` (glibc falls back to `clone`).
+/// `clone3(args, size)` — lifecycle-traced for virtual PID translation.
 pub const SYS_CLONE3: i32 = 435;
 /// `waitid(which, pid, infop, options, rusage)` — CONTINUE like wait4.
 pub const SYS_WAITID: i32 = 247;
@@ -313,8 +329,25 @@ pub const SYS_CHOWN: i32 = 92;
 pub const SYS_FCHOWN: i32 = 93;
 /// `lchown(path, uid, gid)` — `fchownat` + `AT_SYMLINK_NOFOLLOW`.
 pub const SYS_LCHOWN: i32 = 94;
+/// `getxattr(path, name, value, size)` — Avisor currently reports the
+/// filesystem capability as unsupported rather than leaking host xattrs.
+pub const SYS_GETXATTR: i32 = 191;
+/// `lgetxattr(path, name, value, size)` — no-follow xattr query.
+pub const SYS_LGETXATTR: i32 = 192;
+/// `fgetxattr(fd, name, value, size)` — descriptor xattr query.
+pub const SYS_FGETXATTR: i32 = 193;
+/// `listxattr(path, list, size)` — enumerate attribute names.
+pub const SYS_LISTXATTR: i32 = 194;
+/// `llistxattr(path, list, size)` — no-follow attribute enumeration.
+pub const SYS_LLISTXATTR: i32 = 195;
+/// `flistxattr(fd, list, size)` — descriptor attribute enumeration.
+pub const SYS_FLISTXATTR: i32 = 196;
 /// `fchownat(dirfd, path, uid, gid, flags)`.
 pub const SYS_FCHOWNAT: i32 = 260;
+/// `utimes(path, timeval[2])` — path timestamp update through the Gofer.
+pub const SYS_UTIMES: i32 = 235;
+/// `utimensat(dirfd, path, timespec[2], flags)` — nanosecond path timestamps.
+pub const SYS_UTIMENSAT: i32 = 280;
 /// `renameat(olddirfd, old, newdirfd, new)`.
 pub const SYS_RENAMEAT: i32 = 264;
 /// `symlinkat(target, dirfd, path)`.

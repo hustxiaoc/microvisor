@@ -80,7 +80,43 @@ discovers; the diagnostic path (tcpdump shows both sides → strace shows the fr
 arriving → therefore the drop is in the stack → checksums) is the transferable
 skill.
 
-### 2.4 Removing the last filter hole: pidfd_getfd
+### 2.4 WAN reordering and bridge metadata
+
+Package downloads exposed two assumptions that local echo tests did not:
+
+- Linux reports a network interface's layer-3 MTU in sysfs, while smoltcp's
+  Ethernet device capability includes the 14-byte Ethernet header. Passing
+  `1500` through unchanged advertised an unnecessarily small 1446-byte TCP
+  MSS. The bridge now reports `1514`, producing the normal 1460-byte IPv4 MSS.
+- smoltcp defaults to four discontiguous receive ranges. A reordered WAN flow
+  can have more than four holes before the missing segments arrive; additional
+  valid segments are then discarded and must be retransmitted. Avisor enables
+  the bounded 16-range assembler option, which handles the observed internet
+  path without introducing unbounded receive metadata.
+
+The TCP receive and transmit queues are 512 KiB. This advertises a scaled
+window large enough for moderate-RTT package downloads while the assembler
+retains reordered data until the holes are filled. In a fixed-server
+1,915,672-byte download, the combined change reduced Avisor from
+9.7–16.8 seconds (including timeout outliers) to 3.1–5.8 seconds, close to the
+interleaved native 3.2–7.5-second range. A host-local 16 MiB transfer sustained
+approximately 240 MB/s, confirming that syscall interception and the TAP path
+were not the limiting factor.
+
+An end-to-end APT run has a separate cost that this TCP change cannot remove.
+A cached `apt-get update` can still take roughly 43 seconds because APT starts
+many dynamically linked HTTP, shell, `apt-key`, and `gpgv` helpers. Avisor's
+Stage 6 private file mappings eagerly read each requested shared-library
+extent through 9P, copy it through the staging area, signal the target, map
+anonymous pages, and apply protections. A 20-second traced update observed
+1,544 staged file mappings representing 417 MiB of repeated mapping payload.
+This is loader/filesystem virtualization overhead, not a blocked TCP syscall:
+the three cached HTTP `304 Not Modified` responses completed immediately.
+Removing that remaining cost requires a coherent reusable executable-page
+cache or another loader design; it should not be hidden behind unsafe host
+file mappings that bypass the Gofer.
+
+### 2.5 Removing the last filter hole: pidfd_getfd
 
 Stages 1–2 allow-listed `sendmsg` so the child could hand the notification fd to the
 parent over SCM_RIGHTS — the sandbox's only unmediated syscall, and a blocker for

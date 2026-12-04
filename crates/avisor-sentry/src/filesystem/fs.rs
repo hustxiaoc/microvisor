@@ -145,8 +145,14 @@ impl PipeEnd {
             write_open: true,
         }));
         (
-            Arc::new(Self { queue: Arc::clone(&queue), reader: true }),
-            Arc::new(Self { queue, reader: false }),
+            Arc::new(Self {
+                queue: Arc::clone(&queue),
+                reader: true,
+            }),
+            Arc::new(Self {
+                queue,
+                reader: false,
+            }),
         )
     }
 }
@@ -544,9 +550,14 @@ impl TimerFdState {
         // Every skipped period counts toward read(2), not only the first.
         let period = interval.as_nanos().max(1);
         let steps = 1 + late.as_nanos() / period;
-        self.expirations = self.expirations.saturating_add(steps.min(u64::MAX as u128) as u64);
+        self.expirations = self
+            .expirations
+            .saturating_add(steps.min(u64::MAX as u128) as u64);
         let nanos = steps * period;
-        let advance = Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32);
+        let advance = Duration::new(
+            (nanos / 1_000_000_000) as u64,
+            (nanos % 1_000_000_000) as u32,
+        );
         self.next = match next {
             Expiry::Mono(time) => time.checked_add(advance).map(Expiry::Mono),
             Expiry::Real(time) => time.checked_add(advance).map(Expiry::Real),
@@ -773,13 +784,11 @@ impl FdTable {
 
     /// Allocate the lowest free fd for `entry` (Linux semantics).
     pub fn install(&mut self, entry: FdEntry) -> i32 {
-        self.install_slot(
-            FdSlot {
-                entry,
-                cloexec: false,
-                status: 0,
-            },
-        )
+        self.install_slot(FdSlot {
+            entry,
+            cloexec: false,
+            status: 0,
+        })
     }
 
     /// Install with descriptor flags: `cloexec` from `O_CLOEXEC` etc., and
@@ -850,6 +859,23 @@ impl FdTable {
         self.table.remove(&fd)
     }
 
+    /// Return populated descriptor numbers in the inclusive unsigned range.
+    ///
+    /// `close_range(2)` accepts `u32` bounds, while Avisor's allocated
+    /// descriptors are non-negative `i32` values. Iterating the sparse map
+    /// keeps a range ending at `u32::MAX` proportional to the number of open
+    /// descriptors rather than to the numeric width of the range.
+    pub fn descriptors_in_range(&self, first: u32, last: u32) -> Vec<i32> {
+        if first > i32::MAX as u32 {
+            return Vec::new();
+        }
+        self.table
+            .range(first as i32..)
+            .take_while(|(fd, _)| **fd as u32 <= last)
+            .map(|(fd, _)| *fd)
+            .collect()
+    }
+
     /// The next fd >= `min` that is free (F_DUPFD semantics).
     pub fn first_free_at(&self, min: i32) -> Option<i32> {
         (min..).find(|fd| !self.table.contains_key(fd))
@@ -883,7 +909,8 @@ impl FdTable {
     }
 
     /// Every fd with `cloexec` set, for exec's table sweep.
-    pub fn cloexec_fds(&self) -> Vec<i32> {        self.table
+    pub fn cloexec_fds(&self) -> Vec<i32> {
+        self.table
             .iter()
             .filter(|(_, s)| s.cloexec)
             .map(|(&fd, _)| fd)
@@ -956,7 +983,10 @@ mod tests {
     #[test]
     fn resolve_at_honors_dirfd_and_cwd() {
         let mut fs = FdTable::new(&[]);
-        assert_eq!(fs.resolve_at(avisor_abi::AT_FDCWD, "/etc/x").unwrap(), "etc/x");
+        assert_eq!(
+            fs.resolve_at(avisor_abi::AT_FDCWD, "/etc/x").unwrap(),
+            "etc/x"
+        );
         assert_eq!(fs.resolve_at(avisor_abi::AT_FDCWD, "rel").unwrap(), "rel");
         let fd = fs.install(FdEntry::Dir {
             file: crate::p9client::OpenFile::detached(9),
@@ -1002,9 +1032,7 @@ mod tests {
         let r = fs.install(FdEntry::PipeRead {
             inner: Arc::clone(&inner),
         });
-        let _w = fs.install(FdEntry::PipeWrite {
-            inner: writer,
-        });
+        let _w = fs.install(FdEntry::PipeWrite { inner: writer });
         // Fork copies the table; the Arc field is cloned => same queue.
         let copy = fs.clone_for_fork();
         match copy.get(r) {
@@ -1022,7 +1050,11 @@ mod tests {
             expirations: 0,
         };
         t.fire_due();
-        assert!(t.expirations >= 2, "credits elapsed periods: {}", t.expirations);
+        assert!(
+            t.expirations >= 2,
+            "credits elapsed periods: {}",
+            t.expirations
+        );
         t.expirations = 0;
         t.next = None;
         t.fire_due();

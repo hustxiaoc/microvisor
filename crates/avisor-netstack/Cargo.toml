@@ -5,7 +5,8 @@ edition = "2024"
 description = "Avisor's user-space TCP/IP: smoltcp bridged to a host interface via AF_PACKET"
 
 [dependencies]
-smoltcp = { version = "0.11", default-features = false, features = [
+smoltcp = { version = "0.14", default-features = false, features = [
+    "assembler-max-segment-count-16",
     "std",
     "medium-ethernet",
     "proto-ipv4",

@@ -25,7 +25,7 @@ use avisor_abi::errno;
 use std::sync::atomic::Ordering;
 
 use crate::child_mem;
-use crate::handlers::{errno_of, Kernel};
+use crate::handlers::{Kernel, errno_of};
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
@@ -86,7 +86,14 @@ pub fn sys_sethostname(k: &Kernel, t: &Task, name: u64, len: u64, domain: bool) 
         id.hostname = value;
     }
     drop(id);
-    trace!("{} -> ok (container identity updated)", if domain { "setdomainname" } else { "sethostname" });
+    trace!(
+        "{} -> ok (container identity updated)",
+        if domain {
+            "setdomainname"
+        } else {
+            "sethostname"
+        }
+    );
     Response::ReturnValue(0)
 }
 
@@ -102,7 +109,8 @@ pub fn sys_sysinfo(k: &Kernel, t: &Task, info: u64) -> Response {
     // sharedram@48, bufferram@56, totalswap@64, freeswap@72, procs@80 (u16),
     // pad@82, totalhigh@88, freehigh@96, mem_unit@104, _f@108..112.
     let mut out = [0u8; 112];
-    let put64 = |o: &mut [u8], off: usize, v: u64| o[off..off + 8].copy_from_slice(&v.to_le_bytes());
+    let put64 =
+        |o: &mut [u8], off: usize, v: u64| o[off..off + 8].copy_from_slice(&v.to_le_bytes());
     put64(&mut out, 0, uptime);
     put64(&mut out, 32, total * 1024);
     put64(&mut out, 40, avail * 1024);
@@ -142,15 +150,22 @@ const RLIM_INFINITY: u64 = u64::MAX;
 /// Default (soft, hard) per resource id; unknown ids are infinity.
 fn default_rlimit(res: u32) -> [u64; 2] {
     match res {
-        2 => [RLIM_INFINITY, RLIM_INFINITY], // DATA
+        2 => [RLIM_INFINITY, RLIM_INFINITY],   // DATA
         3 => [8 * 1024 * 1024, RLIM_INFINITY], // STACK (8 MiB, like a shell)
-        4 => [0, RLIM_INFINITY],             // CORE
-        6 => [RLIM_INFINITY, RLIM_INFINITY], // NPROC
-        7 => [1024, 1024 * 1024],            // NOFILE
-        8 => [64 * 1024, 64 * 1024],         // MEMLOCK
-        12 => [819200, 819200],              // MSGQUEUE
-        13 => [0, 0],                        // NICE
-        14 => [0, 0],                        // RTPRIO
+        4 => [0, RLIM_INFINITY],               // CORE
+        6 => [RLIM_INFINITY, RLIM_INFINITY],   // NPROC
+        // Avisor's descriptors are Sentry objects, not host descriptors.
+        // Keep the hard limit equal to the 1024 soft limit: GnuPG helper
+        // hygiene closes every number through rlim_max on platforms where
+        // it cannot safely use a host close_range. Advertising Linux's
+        // common 1,048,576 hard limit would turn one helper launch into a
+        // million intercepted close(2) calls without increasing the virtual
+        // table's useful capacity.
+        7 => [1024, 1024],           // NOFILE
+        8 => [64 * 1024, 64 * 1024], // MEMLOCK
+        12 => [819200, 819200],      // MSGQUEUE
+        13 => [0, 0],                // NICE
+        14 => [0, 0],                // RTPRIO
         _ => [RLIM_INFINITY, RLIM_INFINITY],
     }
 }
@@ -222,7 +237,11 @@ pub fn sys_setrlimit(t: &Task, res: u64, new: u64) -> Response {
     if cur > max {
         return Response::ReturnErrno(errno::EINVAL);
     }
-    t.proc_.rlimits.lock().unwrap().insert(res as u32, [cur, max]);
+    t.proc_
+        .rlimits
+        .lock()
+        .unwrap()
+        .insert(res as u32, [cur, max]);
     Response::ReturnValue(0)
 }
 
@@ -369,7 +388,7 @@ pub fn sys_capget(t: &Task, hdrp: u64, datap: u64) -> Response {
     };
     let version = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
     let words = match version {
-        0x1998_0330 => 3,          // _LINUX_CAPABILITY_VERSION_1
+        0x1998_0330 => 3,               // _LINUX_CAPABILITY_VERSION_1
         0x2007_1026 | 0x2008_0522 => 6, // VERSION_2 / VERSION_3
         _ => return Response::ReturnErrno(errno::EINVAL),
     };
@@ -465,7 +484,11 @@ pub fn sys_setpriority(prio: u64) -> Response {
 /// family. (Native setuid treats (uid_t)-1 as an ordinary value for root;
 /// we keep the lenient reading — divergence documented in the Stage 17 doc.)
 fn id_arg(v: u64) -> Option<u32> {
-    if v == u64::MAX || v as u32 == u32::MAX { None } else { Some(v as u32) }
+    if v == u64::MAX || v as u32 == u32::MAX {
+        None
+    } else {
+        Some(v as u32)
+    }
 }
 
 /// Read one of the caller's credential snapshots, mutate under the lock.
@@ -500,7 +523,11 @@ pub enum IdWhich {
 /// `getresuid(&r, &e, &s)` / `getresgid(&r, &e, &s)` — write the id triple.
 pub fn sys_getresid(t: &Task, rp: u64, ep: u64, sp: u64, group: bool) -> Response {
     let c = t.proc_.creds.lock().unwrap();
-    let (r, e, s) = if group { (c.rgid, c.egid, c.sgid) } else { (c.ruid, c.euid, c.suid) };
+    let (r, e, s) = if group {
+        (c.rgid, c.egid, c.sgid)
+    } else {
+        (c.ruid, c.euid, c.suid)
+    };
     for (ptr, val) in [(rp, r), (ep, e), (sp, s)] {
         if let Err(e) = child_mem::write(t.mem_pid(), ptr, &val.to_le_bytes()) {
             return Response::ReturnErrno(errno_of(&e));
@@ -512,7 +539,9 @@ pub fn sys_getresid(t: &Task, rp: u64, ep: u64, sp: u64, group: bool) -> Respons
 /// `setuid(uid)` — `man 2 setuid`: root sets the whole triple (and fsuid);
 /// a non-root caller may assume any of its ruid/euid/suid as euid.
 pub fn sys_setuid(t: &Task, uid: u64) -> Response {
-    let Some(uid) = id_arg(uid) else { return Response::ReturnValue(0) };
+    let Some(uid) = id_arg(uid) else {
+        return Response::ReturnValue(0);
+    };
     with_creds(t, |c| {
         if c.is_root() {
             c.ruid = uid;
@@ -532,7 +561,9 @@ pub fn sys_setuid(t: &Task, uid: u64) -> Response {
 
 /// `setgid(gid)` — the group half of `setuid`.
 pub fn sys_setgid(t: &Task, gid: u64) -> Response {
-    let Some(gid) = id_arg(gid) else { return Response::ReturnValue(0) };
+    let Some(gid) = id_arg(gid) else {
+        return Response::ReturnValue(0);
+    };
     with_creds(t, |c| {
         if c.is_root() {
             c.rgid = gid;
@@ -560,7 +591,8 @@ pub fn sys_setreuid(t: &Task, ruid: u64, euid: u64) -> Response {
         let new_r = r.unwrap_or(c.ruid);
         let new_e = e.unwrap_or(c.euid);
         let allowed = c.is_root()
-            || ([c.ruid, c.euid, c.suid].contains(&new_r) && [c.ruid, c.euid, c.suid].contains(&new_e));
+            || ([c.ruid, c.euid, c.suid].contains(&new_r)
+                && [c.ruid, c.euid, c.suid].contains(&new_e));
         if !allowed {
             return Response::ReturnErrno(errno::EPERM);
         }
@@ -582,7 +614,8 @@ pub fn sys_setregid(t: &Task, rgid: u64, egid: u64) -> Response {
         let new_r = r.unwrap_or(c.rgid);
         let new_e = e.unwrap_or(c.egid);
         let allowed = c.is_root()
-            || ([c.rgid, c.egid, c.sgid].contains(&new_r) && [c.rgid, c.egid, c.sgid].contains(&new_e));
+            || ([c.rgid, c.egid, c.sgid].contains(&new_r)
+                && [c.rgid, c.egid, c.sgid].contains(&new_e));
         if !allowed {
             return Response::ReturnErrno(errno::EPERM);
         }

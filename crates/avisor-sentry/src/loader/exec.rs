@@ -96,8 +96,9 @@ use crate::trace;
 /// ranges (`0x5555…`, `0x7f…`) so `MAP_FIXED_NOREPLACE` collisions are
 /// practically impossible — and loud if they ever happen.
 pub const STAGING_BASE: u64 = 0x4000_0000_0000;
-/// Region size: generous enough for any static fixture (busybox ≈ 1 MiB).
-pub const STAGING_LEN: u64 = 128 * 1024 * 1024;
+/// Region size: matches the shared arena so one eager file snapshot can
+/// populate any cache extent, including large libraries such as libLLVM.
+pub const STAGING_LEN: u64 = 256 * 1024 * 1024;
 /// Exec payload data begins after the header and the reserved signal page.
 pub const DATA_OFF: u64 = 8192;
 /// Signal payload offset, outside the exec header and payload.
@@ -115,6 +116,9 @@ pub(crate) enum StagingKind {
     MprotectOnly = 4,
     /// One fixed `mremap(2)` relocation inside the private mmap arena.
     Mremap = 5,
+    /// Populate one pre-mapped shared-arena extent, then apply its requested
+    /// protection without replacing the shared physical pages.
+    SharedFileMmap = 6,
 }
 
 fn staging_owner() -> &'static AtomicI32 {
@@ -283,6 +287,9 @@ unsafe extern "C" fn exec_trampoline(
             trampoline_mprotect_only(hdr, uctx)
         },
         kind if kind == StagingKind::Mremap as u64 => unsafe { trampoline_mremap(hdr, uctx) },
+        kind if kind == StagingKind::SharedFileMmap as u64 => unsafe {
+            trampoline_shared_file_mmap(hdr, uctx)
+        },
         _ => {
             // Stale/unknown payload: cannot happen (the Sentry only signals
             // with a fresh payload); die rather than run the wrong program.
@@ -738,6 +745,11 @@ async fn stage_image(
         }
         signals.pending = 0;
         signals.pending_thread.clear();
+        signals.pending_timer_info.clear();
+        // POSIX timers are deleted by a successful execve(2); interval
+        // timers intentionally survive and therefore remain untouched.
+        signals.posix_timers.clear();
+        signals.next_posix_timer_id = 0;
         // Exec de-threads the process: only the surviving thread's mask
         // remains meaningful (Linux keeps that thread's mask across exec).
         signals.masks.retain(|tid, _| *tid == t.real_tid);
@@ -953,6 +965,66 @@ unsafe fn trampoline_mprotect_only(hdr: *const u64, uctx: *mut libc::ucontext_t)
     release_staging();
 }
 
+/// Populate one shared-arena file extent from Gofer-sourced staging bytes.
+///
+/// A released extent can retain `PROT_READ` in this process even after the
+/// global allocator reuses it. `process_vm_writev(2)` respects that VMA
+/// protection, so the Sentry cannot reliably copy directly into the target.
+/// The trusted target-side trampoline temporarily makes the already-shared
+/// pages writable, copies the snapshot, and restores the guest's requested
+/// protection. It never maps a host file or replaces the shared VMA.
+///
+/// # Safety
+/// `hdr` and `uctx` belong to a published
+/// [`StagingKind::SharedFileMmap`] transaction. The Sentry validated that
+/// the destination is a reserved shared-arena extent and that the source
+/// bytes fit inside both the staging region and destination.
+unsafe fn trampoline_shared_file_mmap(hdr: *const u64, uctx: *mut libc::ucontext_t) {
+    // SAFETY: fixed header words were published before the signal.
+    let address = unsafe { *hdr.add(MM_ADDR) };
+    let length = unsafe { *hdr.add(MM_LEN) } as usize;
+    let protection = unsafe { *hdr.add(MM_PROT) } as i32;
+    let data_offset = unsafe { *hdr.add(MM_DATA_OFF) };
+    let data_length = unsafe { *hdr.add(MM_DATA_LEN) } as usize;
+
+    // SAFETY: the range is an existing shared-arena VMA reserved exclusively
+    // for this cache entry. Changing protection does not replace its shared
+    // physical pages.
+    let writable = unsafe {
+        libc::mprotect(
+            address as *mut libc::c_void,
+            length,
+            libc::PROT_READ | libc::PROT_WRITE,
+        )
+    };
+    let result = if writable != 0 {
+        -(libc::EACCES as i64)
+    } else {
+        if data_length != 0 {
+            // SAFETY: source lies in staging and destination in the writable
+            // reserved shared extent; the checked ranges are disjoint.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (STAGING_BASE + data_offset) as *const u8,
+                    address as *mut u8,
+                    data_length,
+                );
+            }
+        }
+        // SAFETY: exact shared extent made writable above.
+        if unsafe { libc::mprotect(address as *mut libc::c_void, length, protection) } != 0 {
+            -(libc::EACCES as i64)
+        } else {
+            address as i64
+        }
+    };
+    // SAFETY: REG_RAX is an in-bounds x86_64 general-register index.
+    unsafe {
+        (*uctx).uc_mcontext.gregs[libc::REG_RAX as usize] = result;
+    }
+    release_staging();
+}
+
 /// Grow or relocate one private arena mapping in the target address space.
 ///
 /// For in-place growth, the Sentry reserves the adjacent virtual range and
@@ -1042,6 +1114,57 @@ pub(crate) async fn stage_mprotect(
     // The trampoline performs one mprotect, which must execute in the child.
     task.trampoline_steps.store(1, Ordering::Release);
     publish_staging(StagingKind::MprotectOnly);
+    // SAFETY: send the reserved signal to this exact sandbox thread.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_tgkill,
+            task.real_tgid,
+            task.real_tid,
+            avisor_abi::signal::SIGUSR2,
+        )
+    } != 0
+    {
+        task.trampoline_steps.store(0, Ordering::Release);
+        release_staging();
+        return Response::ReturnErrno(errno_of(&io::Error::last_os_error()));
+    }
+    Response::ReturnErrno(errno::EINTR)
+}
+
+/// Stage one shared-arena file copy and protection transaction.
+///
+/// `data` must have been read through the Gofer. The target task temporarily
+/// makes the existing shared VMA writable, copies these bytes, and restores
+/// `protection`; the interrupted `mmap(2)` receives `address` on success.
+pub(crate) async fn stage_shared_file_mmap(
+    task: &Task,
+    address: u64,
+    length: u64,
+    protection: u32,
+    data: &[u8],
+) -> Response {
+    if data.len() as u64 > length || DATA_OFF + data.len() as u64 > STAGING_LEN {
+        return Response::ReturnErrno(errno::ENOMEM);
+    }
+    reserve_staging(task.real_tgid).await;
+    // SAFETY: staging is writable for STAGING_LEN and the payload bounds
+    // were checked above.
+    unsafe {
+        let header = STAGING_BASE as *mut u64;
+        header.add(MM_ADDR).write(address);
+        header.add(MM_LEN).write(length);
+        header.add(MM_PROT).write(u64::from(protection));
+        header.add(MM_DATA_OFF).write(DATA_OFF);
+        header.add(MM_DATA_LEN).write(data.len() as u64);
+        std::ptr::copy_nonoverlapping(
+            data.as_ptr(),
+            (STAGING_BASE + DATA_OFF) as *mut u8,
+            data.len(),
+        );
+    }
+    // The trampoline performs two mprotect calls around the copy.
+    task.trampoline_steps.store(2, Ordering::Release);
+    publish_staging(StagingKind::SharedFileMmap);
     // SAFETY: send the reserved signal to this exact sandbox thread.
     if unsafe {
         libc::syscall(

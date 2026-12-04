@@ -109,7 +109,8 @@ impl HostDevice {
 
         // SAFETY: if_nametoindex on a valid C string.
         let ifindex = {
-            let c = std::ffi::CString::new(iface).map_err(|_| io::Error::other("bad iface name"))?;
+            let c =
+                std::ffi::CString::new(iface).map_err(|_| io::Error::other("bad iface name"))?;
             let idx = unsafe { libc::if_nametoindex(c.as_ptr()) };
             if idx == 0 {
                 let e = io::Error::last_os_error();
@@ -265,11 +266,11 @@ pub struct TxToken {
 
 impl phy::RxToken for RxToken {
     /// Hand the frame to smoltcp's parser.
-    fn consume<R, F>(mut self, f: F) -> R
+    fn consume<R, F>(self, f: F) -> R
     where
-        F: FnOnce(&mut [u8]) -> R,
+        F: FnOnce(&[u8]) -> R,
     {
-        f(&mut self.frame)
+        f(&self.frame)
     }
 }
 
@@ -368,7 +369,11 @@ impl Device for HostDevice {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = self.mtu;
+        // Linux exposes an Ethernet interface's layer-3 MTU in sysfs, while
+        // smoltcp expects the complete layer-2 frame length. Include the
+        // 14-byte Ethernet header so TCP advertises the native 1460-byte MSS
+        // on a 1500-byte IPv4 path instead of an unnecessarily small 1446.
+        caps.max_transmission_unit = self.mtu + 14;
         // See the module docs: `Tx` = compute on send, skip verification on
         // receive (offloaded frames carry partial checksums).
         let mut csum = smoltcp::phy::ChecksumCapabilities::default();

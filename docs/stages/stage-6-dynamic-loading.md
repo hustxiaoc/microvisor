@@ -122,7 +122,7 @@ with native execution.
 - File mappings are eager snapshots, not a coherent demand-paged page cache.
 - Writable `MAP_SHARED` is rejected with `EACCES`; dirty-page writeback is not
   implemented.
-- Mapping capacity is bounded by the 256 MiB mmap arena and the 128 MiB
+- Mapping capacity is bounded by the 256 MiB shared arena and the 256 MiB
   staging region; one individual staged mapping must fit in staging.
 - Fixed executable and interpreter biases provide determinism but no ASLR.
 - Startup interpreter reads are launcher operations. Virtual `execve(2)`

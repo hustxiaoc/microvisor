@@ -8,9 +8,12 @@
   snapshot at its first notification. This FIFO assumes first-notification
   order matches clone order when a parent creates children with differing
   state. Partial `CLONE_THREAD` support is not a full Linux thread model.
-- An in-process exec cannot wake a `vfork` parent as a native `execve` would.
-  `minish` uses fork for pipelines. Exec supports static ELF images, can leave
-  old mappings (including the stack), and does not remove sibling threads.
+- An in-process exec cannot wake a host `vfork` parent as native `execve`
+  would. The lifecycle tracer therefore removes `CLONE_VFORK | CLONE_VM` (or
+  changes raw `vfork` to `fork`) before host execution. This preserves child
+  and wait behavior but does not expose vfork's temporary shared address
+  space. Exec supports static ELF images, can leave old mappings (including
+  the stack), and does not remove sibling threads.
 - `SIGUSR2` is reserved at the native layer. Virtual dispositions apply to
   sandbox-originated signals, and only at notification boundaries. Signal masks
   are per process, real-time signals coalesce, `SA_ONSTACK` and `SA_RESTART`

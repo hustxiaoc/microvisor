@@ -64,7 +64,7 @@ use crate::pollables::{
     PendingPoll, PendingPollableRead, PendingUnixDatagramRead, PendingUnixDatagramWrite,
     PendingUnixStreamRead, PendingUnixStreamWrite,
 };
-use crate::signal::PendingSignalSuspend;
+use crate::signal::{PendingSignalSuspend, PendingSignalWait};
 use crate::sock::{PendingAccept, PendingConnect, PendingRecv, PendingSelect, PendingSend};
 use crate::time::PendingSleep;
 use crate::trace;
@@ -150,6 +150,8 @@ pub enum PendingSyscall {
     UnixDatagramWrite(PendingUnixDatagramWrite),
     /// An `rt_sigsuspend(2)` wait under a temporary signal mask.
     SignalSuspend(PendingSignalSuspend),
+    /// An `rt_sigtimedwait(2)` synchronous signal wait.
+    SignalWait(PendingSignalWait),
 }
 
 impl PendingSyscall {
@@ -173,6 +175,7 @@ impl PendingSyscall {
             Self::UnixDatagramRead(read) => read.tid(),
             Self::UnixDatagramWrite(write) => write.tid(),
             Self::SignalSuspend(suspend) => suspend.tid(),
+            Self::SignalWait(wait) => wait.tid(),
         }
     }
 
@@ -203,6 +206,7 @@ impl PendingSyscall {
             Self::UnixDatagramRead(read) => read.poll(kernel).await,
             Self::UnixDatagramWrite(write) => write.poll(kernel).await,
             Self::SignalSuspend(suspend) => suspend.poll(kernel).await,
+            Self::SignalWait(wait) => wait.poll().await,
         }
     }
 
@@ -218,6 +222,7 @@ impl PendingSyscall {
             Self::EpollWait(epoll) => epoll.deadline(),
             Self::Select(select) => select.deadline(),
             Self::Connect(connect) => Some(connect.deadline()),
+            Self::SignalWait(wait) => wait.deadline(),
             Self::Recv(_)
             | Self::Send(_)
             | Self::Accept(_)
@@ -444,6 +449,7 @@ async fn reactor_loop(
             pending.len()
         );
         crate::time::expire_real_timers(&kernel);
+        crate::time::expire_posix_timers(&kernel);
 
         let mut index = 0;
         while index < pending.len() {
@@ -477,14 +483,14 @@ async fn reactor_loop(
             .filter_map(|entry| entry.syscall.deadline())
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .min();
-        let nearest = if pending.is_empty() {
-            intrinsic_deadline
-        } else {
-            intrinsic_deadline
-                .into_iter()
-                .chain(kernel.next_timer_delay())
-                .min()
-        };
+        // Process timers can enqueue an asynchronously delivered signal even
+        // when no syscall continuation is currently parked. Always include
+        // their nearest deadline; otherwise an armed timer could sleep until
+        // an unrelated syscall happened to publish a reactor wake.
+        let nearest = intrinsic_deadline
+            .into_iter()
+            .chain(kernel.next_timer_delay())
+            .min();
 
         let wake = kernel.reactor_wake.notify.notified();
         tokio::pin!(wake);

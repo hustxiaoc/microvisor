@@ -64,11 +64,14 @@ pub struct P9Client {
     open: bool,
 }
 
-/// The field set of a path-based setattr request (see
-/// [`avisor_abi::p9::TMessage::SetattrPath`]): which attributes to
-/// change and their values. Grouped so the client method stays readable.
+/// The field set of a fid- or path-based setattr request.
+///
+/// The `mask` selects which values are meaningful. Timestamp nanoseconds may
+/// contain Linux's `UTIME_NOW` or `UTIME_OMIT` sentinels. Grouping the fields
+/// keeps the 9P client methods readable and prevents positional timestamp
+/// arguments from being accidentally exchanged.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PathSetattr {
+pub struct Setattr {
     /// `AT_SYMLINK_NOFOLLOW` semantics for the final component.
     pub nofollow: bool,
     /// `SETATTR_*` selector bits.
@@ -81,6 +84,14 @@ pub struct PathSetattr {
     pub gid: u32,
     /// New size (when `SETATTR_SIZE` is set).
     pub size: u64,
+    /// New access-time seconds (when `SETATTR_ATIME` is set).
+    pub atime_sec: i64,
+    /// New access-time nanoseconds.
+    pub atime_nsec: i64,
+    /// New modification-time seconds (when `SETATTR_MTIME` is set).
+    pub mtime_sec: i64,
+    /// New modification-time nanoseconds.
+    pub mtime_nsec: i64,
 }
 
 /// One open file description for a Gofer-backed openat(2). Fork and dup
@@ -528,23 +539,19 @@ impl P9Client {
     }
 
     /// `Tsetattr`: mutate the fields selected by `mask` on an open fid.
-    pub async fn setattr(
-        &mut self,
-        fid: u32,
-        mask: u32,
-        mode: u32,
-        uid: u32,
-        gid: u32,
-        size: u64,
-    ) -> io::Result<()> {
+    pub async fn setattr(&mut self, fid: u32, attrs: &Setattr) -> io::Result<()> {
         match self
             .transact(&TMessage::Setattr {
                 fid,
-                mask,
-                mode,
-                uid,
-                gid,
-                size,
+                mask: attrs.mask,
+                mode: attrs.mode,
+                uid: attrs.uid,
+                gid: attrs.gid,
+                size: attrs.size,
+                atime_sec: attrs.atime_sec,
+                atime_nsec: attrs.atime_nsec,
+                mtime_sec: attrs.mtime_sec,
+                mtime_nsec: attrs.mtime_nsec,
             })
             .await?
         {
@@ -554,7 +561,7 @@ impl P9Client {
     }
 
     /// `TsetattrPath`: path-based chmod/chown/truncate, confined in the Gofer.
-    pub async fn setattr_path(&mut self, path: &str, a: &PathSetattr) -> io::Result<()> {
+    pub async fn setattr_path(&mut self, path: &str, a: &Setattr) -> io::Result<()> {
         match self
             .transact(&TMessage::SetattrPath {
                 path: path.into(),
@@ -564,6 +571,10 @@ impl P9Client {
                 uid: a.uid,
                 gid: a.gid,
                 size: a.size,
+                atime_sec: a.atime_sec,
+                atime_nsec: a.atime_nsec,
+                mtime_sec: a.mtime_sec,
+                mtime_nsec: a.mtime_nsec,
             })
             .await?
         {

@@ -58,6 +58,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use avisor_abi::errno;
 use avisor_abi::signal::*;
@@ -395,6 +396,157 @@ pub fn sys_rt_sigpending(k: &Kernel, t: &Task, set: u64, sigsetsize: u64) -> Res
         Ok(()) => Response::ReturnValue(0),
         Err(e) => Response::ReturnErrno(errno_of(&e)),
     }
+}
+
+/// Deferred state for `rt_sigtimedwait(2)`.
+///
+/// The requested set is sampled against process- and thread-directed
+/// pending signals. A finite deadline is expressed in host monotonic time
+/// because Linux interprets this syscall's timeout as a relative duration.
+pub struct PendingSignalWait {
+    task: Arc<Task>,
+    wait_set: SigSet,
+    info_ptr: u64,
+    deadline: Option<Instant>,
+}
+
+impl PendingSignalWait {
+    /// Return the real task ID used to cancel this continuation after reap.
+    pub fn tid(&self) -> i32 {
+        self.task.real_tid
+    }
+
+    /// Return the finite timeout deadline, or `None` for an indefinite wait.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Consume a matching pending signal, observe timeout, or remain parked.
+    ///
+    /// A nonmatching deliverable signal interrupts the wait through the
+    /// normal handler-delivery path, matching `rt_sigtimedwait(2)`'s
+    /// `EINTR` behavior.
+    pub async fn poll(&self) -> Option<Response> {
+        if let Some(response) = consume_waited_signal(&self.task, self.wait_set, self.info_ptr) {
+            return Some(response);
+        }
+        if deliverable_pending(&self.task) {
+            return Some(
+                deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
+            );
+        }
+        if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Some(Response::ReturnErrno(errno::EAGAIN));
+        }
+        None
+    }
+}
+
+/// `rt_sigtimedwait(set, info, timeout, sigsetsize)` — synchronously consume
+/// one pending signal selected by `set`, optionally waiting for a relative
+/// timeout. Returns the signal number, `EAGAIN` on timeout, `EINTR` for an
+/// unrelated handled signal, and Linux-compatible argument errors.
+pub fn sys_rt_sigtimedwait(
+    t: Arc<Task>,
+    set_ptr: u64,
+    info_ptr: u64,
+    timeout_ptr: u64,
+    sigsetsize: u64,
+) -> Result<Response, PendingSyscall> {
+    if sigsetsize != SIGSET_SIZE {
+        return Ok(Response::ReturnErrno(errno::EINVAL));
+    }
+    let bytes = match child_mem::read(t.mem_pid(), set_ptr, SIGSET_SIZE) {
+        Ok(bytes) => bytes,
+        Err(error) => return Ok(Response::ReturnErrno(errno_of(&error))),
+    };
+    let wait_set = sigdelset(
+        sigdelset(
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+            SIGKILL,
+        ),
+        SIGSTOP,
+    );
+    let timeout = if timeout_ptr == 0 {
+        None
+    } else {
+        let bytes = match child_mem::read(t.mem_pid(), timeout_ptr, 16) {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(Response::ReturnErrno(errno_of(&error))),
+        };
+        let seconds = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let nanoseconds = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        if seconds < 0 || !(0..1_000_000_000).contains(&nanoseconds) {
+            return Ok(Response::ReturnErrno(errno::EINVAL));
+        }
+        let duration = Duration::new(seconds as u64, nanoseconds as u32);
+        match Instant::now().checked_add(duration) {
+            Some(deadline) => Some(deadline),
+            None => return Ok(Response::ReturnErrno(errno::EINVAL)),
+        }
+    };
+    let pending = PendingSignalWait {
+        task: t,
+        wait_set,
+        info_ptr,
+        deadline: timeout,
+    };
+    if let Some(response) = consume_waited_signal(&pending.task, wait_set, info_ptr) {
+        return Ok(response);
+    }
+    if timeout.is_some_and(|deadline| deadline <= Instant::now()) {
+        return Ok(Response::ReturnErrno(errno::EAGAIN));
+    }
+    Err(PendingSyscall::SignalWait(pending))
+}
+
+/// Consume the lowest-numbered pending signal selected by `wait_set`.
+///
+/// The optional `siginfo_t` is copied before clearing the pending bit so an
+/// `EFAULT` leaves the signal available for a later successful wait.
+fn consume_waited_signal(t: &Task, wait_set: SigSet, info_ptr: u64) -> Option<Response> {
+    let mut signals = t.proc_.signals.lock().unwrap();
+    let matching = signals.pending_for(t.real_tid) & wait_set;
+    if matching == 0 {
+        return None;
+    }
+    let signo = matching.trailing_zeros() as i32 + 1;
+    if info_ptr != 0 {
+        let timer_info = signals
+            .pending_thread
+            .get(&t.real_tid)
+            .is_some_and(|set| sigismember(*set, signo))
+            .then(|| signals.pending_timer_info.get(&(t.real_tid, signo)))
+            .flatten()
+            .or_else(|| signals.pending_timer_info.get(&(0, signo)));
+        let user_info;
+        let bytes = if let Some(info) = timer_info {
+            info.as_slice()
+        } else {
+            user_info = SigInfo::user(signo, 0, 0);
+            // SAFETY: `SigInfo` is the 128-byte x86-64 Linux siginfo ABI record.
+            unsafe {
+                std::slice::from_raw_parts(
+                    &user_info as *const SigInfo as *const u8,
+                    std::mem::size_of::<SigInfo>(),
+                )
+            }
+        };
+        if let Err(error) = child_mem::write(t.mem_pid(), info_ptr, bytes) {
+            return Some(Response::ReturnErrno(errno_of(&error)));
+        }
+    }
+    if signals
+        .pending_thread
+        .get(&t.real_tid)
+        .is_some_and(|set| sigismember(*set, signo))
+    {
+        signals.pending_timer_info.remove(&(t.real_tid, signo));
+    } else {
+        signals.pending_timer_info.remove(&(0, signo));
+    }
+    signals.clear_pending(t.real_tid, signo);
+    Some(Response::ReturnValue(signo as i64))
 }
 
 /// `sigaltstack(ss, old_ss)` — `man 2 sigaltstack`. The values are stored

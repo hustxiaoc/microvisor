@@ -681,6 +681,68 @@ fn stage4_fork_and_wait_match_linux() {
     assert_eq!(run_in_sandbox(&bin), native);
 }
 
+/// `close_range` must operate on sparse virtual descriptors without scanning
+/// to `UINT_MAX`; APT/GnuPG use it to avoid a million individual close calls.
+#[test]
+fn stage25_close_range_closes_sparse_virtual_descriptors() {
+    let Some(bin) = build_fixture("close_range") else {
+        return;
+    };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("close range ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
+/// APT preserves downloaded index timestamps with legacy `utimes(2)`.
+#[test]
+fn stage25_utimes_updates_gofer_backed_timestamps() {
+    let Some(bin) = build_fixture("utimes") else {
+        return;
+    };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("utimes ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
+/// GNU tar finalizes extracted directories through descriptor-target
+/// `utimensat(fd, NULL, ...)` followed by `fchmod(fd, ...)`. Both operations
+/// must mutate the Gofer-pinned inode rather than trying to read a null path.
+#[test]
+fn stage25_fd_target_metadata_matches_linux() {
+    let Some(bin) = build_fixture("fd_metadata") else {
+        return;
+    };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("fd metadata ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
+/// A redirected child exec must not corrupt or indefinitely suspend its
+/// vfork parent. This matches the shell helper path used by apt-key.
+#[test]
+fn stage19_vfork_exec_uses_safe_host_fork_semantics() {
+    let Some(bin) = build_fixture("vfork_exec") else {
+        return;
+    };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("vfork exec ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
+/// Broad waits must reap an eligible child even while other ptrace-owned
+/// descendants exist. This mirrors the nested helper topology used by APT's
+/// signature verification and guards against stopping wait4 before Linux can
+/// inspect the caller's actual child set.
+#[test]
+fn stage19_nested_broad_waits_do_not_deadlock() {
+    let Some(bin) = build_fixture("nested_wait") else {
+        return;
+    };
+    let native = run_natively(&bin);
+    assert_eq!(native, ("nested wait ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&bin), native);
+}
+
 /// Stage 19: the Sentry owns one PID namespace whose init is PID 1.
 ///
 /// The fixture covers process and thread allocation, clone and wait return
@@ -714,8 +776,7 @@ fn stage20_managed_exec_joins_existing_virtual_kernel() {
     let id = format!(
         "test-{}-{}",
         std::process::id(),
-        std::sync::atomic::AtomicU32::new(0)
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        std::sync::atomic::AtomicU32::new(0).fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let avisor = env!("CARGO_BIN_EXE_avisor");
 
@@ -1490,8 +1551,8 @@ fn ipv6_tcp_udp_through_netstack() {
     let udp_port = 28182;
     let listen_port = 28183;
     let bind_port = 28184;
-    let tcp_listener = std::net::TcpListener::bind((host_ip.as_str(), tcp_port))
-        .expect("bind IPv6 TCP server");
+    let tcp_listener =
+        std::net::TcpListener::bind((host_ip.as_str(), tcp_port)).expect("bind IPv6 TCP server");
     tcp_listener
         .set_nonblocking(true)
         .expect("make IPv6 listener nonblocking");
@@ -1514,13 +1575,15 @@ fn ipv6_tcp_udp_through_netstack() {
         assert_eq!(&request, b"tcp6");
         stream.write_all(b"tcp6!").expect("write IPv6 TCP reply");
     });
-    let udp = std::net::UdpSocket::bind((host_ip.as_str(), udp_port))
-        .expect("bind IPv6 UDP server");
+    let udp =
+        std::net::UdpSocket::bind((host_ip.as_str(), udp_port)).expect("bind IPv6 UDP server");
     udp.set_read_timeout(Some(Duration::from_secs(10)))
         .expect("set IPv6 UDP timeout");
     let udp_server = std::thread::spawn(move || {
         let mut request = [0u8; 32];
-        let (count, peer) = udp.recv_from(&mut request).expect("receive IPv6 UDP request");
+        let (count, peer) = udp
+            .recv_from(&mut request)
+            .expect("receive IPv6 UDP request");
         udp.send_to(&request[..count], peer)
             .expect("echo IPv6 UDP request");
     });
@@ -1551,8 +1614,7 @@ fn ipv6_tcp_udp_through_netstack() {
     let udp_source = format!("[{host_ip}]:0");
     let udp_target = format!("[{sandbox_ip}]:{bind_port}");
     let inbound_udp = std::thread::spawn(move || {
-        let socket = std::net::UdpSocket::bind(&udp_source)
-            .expect("bind host IPv6 UDP client");
+        let socket = std::net::UdpSocket::bind(&udp_source).expect("bind host IPv6 UDP client");
         socket
             .set_read_timeout(Some(Duration::from_millis(100)))
             .expect("set host IPv6 UDP client timeout");
@@ -1572,10 +1634,7 @@ fn ipv6_tcp_udp_through_netstack() {
                     if error.kind() == io::ErrorKind::WouldBlock
                         || error.kind() == io::ErrorKind::TimedOut =>
                 {
-                    assert!(
-                        Instant::now() < deadline,
-                        "sandbox IPv6 UDP echo timed out"
-                    );
+                    assert!(Instant::now() < deadline, "sandbox IPv6 UDP echo timed out");
                 }
                 Err(error) => panic!("sandbox IPv6 UDP receive failed: {error}"),
             }
@@ -1635,8 +1694,7 @@ fn dual_stack_same_interface_supports_both_listener_families() {
     );
     let ipv4 = veth.net_spec();
     let ipv6 = format!("{}=fd42:6176:6973:6f72::2/64", veth.sandbox);
-    let (out, err, code) =
-        run_mv_net_specs(&binary, &[&ipv4, &ipv6], &[], true);
+    let (out, err, code) = run_mv_net_specs(&binary, &[&ipv4, &ipv6], &[], true);
     assert_eq!(code, 0, "dual-stack fixture failed: {err}\n{out}");
     assert_eq!(out, "dual stack bind ok\n");
 }
@@ -2275,6 +2333,47 @@ fn stage14_sigsuspend_pending_reactor_prevents_worker_starvation() {
         )
     );
     assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Vim and other pthread users rely on `rt_sigtimedwait(2)` for helper-thread
+/// timeout handling. Compare immediate, blocking, timeout, and validation
+/// behavior against native Linux.
+#[test]
+fn stage24_sigtimedwait_matches_linux() {
+    let Some(binary) = build_fixture("sigtimedwait") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(native, ("sigtimedwait ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Vim's timeout support combines a POSIX timer with a helper thread blocked
+/// in `rt_sigtimedwait(2)`. Compare direct `SIGEV_SIGNAL`, `SI_TIMER`
+/// metadata, lifecycle calls, and glibc's `SIGEV_THREAD` translation against
+/// native Linux.
+#[test]
+fn stage25_posix_timers_match_linux() {
+    let Some(binary) = build_fixture("posix_timers") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(native, ("posix timers ok\n".into(), 0));
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Until 9P carries extended attributes, every read-only xattr form must
+/// return the Linux filesystem capability error rather than `ENOSYS`. Vim's
+/// metadata-preserving save path relies on this distinction.
+#[test]
+fn stage25_xattr_queries_report_unsupported_filesystem() {
+    let Some(binary) = build_fixture("xattr_unsupported") else {
+        return;
+    };
+    assert_eq!(
+        run_in_sandbox(&binary),
+        ("xattr unsupported ok\n".into(), 0)
+    );
 }
 
 /// Stage 24: the p*-wait syscalls swap in a temporary signal mask for the

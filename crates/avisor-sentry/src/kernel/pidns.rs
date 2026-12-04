@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use avisor_abi::errno;
 use avisor_abi::syscall::{
-    SYS_CLONE, SYS_FORK, SYS_GETPGID, SYS_GETPGRP, SYS_GETSID, SYS_SETPGID, SYS_SETSID, SYS_VFORK,
-    SYS_WAIT4, SYS_WAITID,
+    SYS_CLONE, SYS_CLONE3, SYS_FORK, SYS_GETPGID, SYS_GETPGRP, SYS_GETSID, SYS_SETPGID, SYS_SETSID,
+    SYS_VFORK, SYS_WAIT4, SYS_WAITID,
 };
 
 use crate::child_mem;
@@ -41,6 +41,18 @@ const PTRACE_EVENT_SECCOMP: i32 = 7;
 const PTRACE_EVENT_EXIT: i32 = 6;
 /// Wait status signal used for syscall-entry/exit stops under TRACESYSGOOD.
 const SYSCALL_STOP: i32 = libc::SIGTRAP | 0x80;
+/// Size of Linux's first published `struct clone_args` ABI.
+///
+/// See `CLONE_ARGS_SIZE_VER0` in `linux/sched.h` and `clone3(2)`.
+const CLONE_ARGS_SIZE_VER0: u64 = 64;
+/// `CLONE_PIDFD`: asks the kernel to expose a host pidfd through `pidfd`.
+const CLONE_PIDFD: u64 = 0x0000_1000;
+/// `CLONE_NEWPID`: creates a host PID namespace, which Avisor forbids.
+const CLONE_NEWPID_U64: u64 = 0x2000_0000;
+/// `CLONE_CLEAR_SIGHAND`: clone3-only flag outside the legacy 32-bit mask.
+const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+/// `CLONE_INTO_CGROUP`: clone3-only host cgroup placement.
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
 
 /// Translation action retained from a lifecycle syscall's seccomp event
 /// until its syscall-exit stop.
@@ -49,6 +61,7 @@ enum ExitAction {
         virtual_child: i32,
         thread: bool,
         translate_result: bool,
+        clone3_restore: Option<Clone3Restore>,
     },
     PidResult,
     Wait4,
@@ -59,12 +72,25 @@ enum ExitAction {
     Plain,
 }
 
+/// Original `clone3` flags temporarily replaced while the tracee is stopped.
+///
+/// A guest vfork must execute as a host fork because Avisor's exec trampoline
+/// never performs the real `execve(2)` that would release a host vfork parent.
+/// The parent-owned argument block is restored at syscall exit so the
+/// supervisor does not leave an observable mutation in guest memory.
+#[derive(Clone, Copy)]
+struct Clone3Restore {
+    address: u64,
+    flags: u64,
+}
+
 /// Narrow ptrace state for PID-lifecycle calls.
 pub struct LifecycleTracer {
     kernel: Arc<Kernel>,
     exits: BTreeMap<i32, ExitAction>,
     traced_children: BTreeSet<i32>,
-    deferred_waiters: BTreeMap<i32, Option<i32>>,
+    /// Blocking exact-child waits held until ptrace relinquishes that child.
+    deferred_waiters: BTreeMap<i32, i32>,
 }
 
 impl LifecycleTracer {
@@ -97,9 +123,9 @@ impl LifecycleTracer {
             return Ok(true);
         }
         if event == PTRACE_EVENT_EXIT {
-            // The real parent cannot observe this zombie until the tracer
-            // consumes the separate final exit status. Continue to that
-            // status; `release_exited_tracee` then wakes deferred waits.
+            // The tracee's real parent cannot complete an exact wait while
+            // ptrace owns this exit. Continue to the final tracer status;
+            // `release_exited_tracee` then resumes only waiters for this pid.
             self.exits.remove(&tid);
             ptrace(libc::PTRACE_CONT, tid, 0, 0)?;
             return Ok(true);
@@ -145,12 +171,11 @@ impl LifecycleTracer {
         Ok(true)
     }
 
-    /// Release one traced descendant after `waitpid` consumed its final exit
-    /// status.
+    /// Release one traced descendant after its final ptrace status.
     ///
-    /// Returns `true` when `tid` was a ptrace-owned descendant. Consuming this
-    /// tracer status transfers the zombie back to its real sandbox parent;
-    /// deferred guest waits may execute only after this point.
+    /// Returns `true` when `tid` belonged to ptrace rather than directly to
+    /// the supervisor. Exact-child guest waits deferred at their seccomp stop
+    /// are resumed only after this release, avoiding a premature `ECHILD`.
     pub fn release_exited_tracee(&mut self, tid: i32) -> bool {
         if !self.traced_children.remove(&tid) {
             return false;
@@ -182,9 +207,9 @@ impl LifecycleTracer {
         set_regs(tid, &regs)?;
         self.exits.insert(tid, prepared.action);
         if let Some(target) = prepared.defer {
-            // The real parent cannot reap a child while ptrace still owns
-            // its exit stop. Leave the parent stopped at the seccomp event;
-            // PTRACE_EVENT_EXIT detaches the child and resumes this wait.
+            // Keep only exact-child waits stopped here. Broad/group waits
+            // enter the kernel immediately because another eligible child
+            // may already be a zombie even while one tracee remains owned.
             self.deferred_waiters.insert(tid, target);
             Ok(())
         } else {
@@ -200,9 +225,10 @@ impl LifecycleTracer {
     ) -> io::Result<PreparedSyscall> {
         let mut defer = None;
         let action = match syscall {
-            SYS_CLONE | SYS_FORK | SYS_VFORK => {
-                let flags = match syscall {
+            SYS_CLONE | SYS_CLONE3 | SYS_FORK | SYS_VFORK => {
+                let mut flags = match syscall {
                     SYS_CLONE => regs.rdi as i32,
+                    SYS_CLONE3 => clone3_flags(task, regs.rdi, regs.rsi)?,
                     SYS_VFORK => CLONE_VFORK | CLONE_VM,
                     _ => 0,
                 };
@@ -216,11 +242,43 @@ impl LifecycleTracer {
                 if flags & namespace_flags != 0 {
                     return Err(io::Error::from_raw_os_error(errno::EPERM));
                 }
+                let mut clone3_restore = None;
+                if flags & CLONE_VFORK != 0 {
+                    // Linux vfork suspends the parent until a real exec or
+                    // exit. Avisor replaces exec in-process, so preserving
+                    // host vfork semantics resumes the parent only after the
+                    // child exits and can corrupt libc's vfork return path.
+                    // Run an ordinary host fork instead. Guest-visible PID,
+                    // wait, and exec behavior remains managed by the Sentry.
+                    flags &= !(CLONE_VFORK | CLONE_VM);
+                    match syscall {
+                        SYS_VFORK => regs.orig_rax = SYS_FORK as u64,
+                        SYS_CLONE => regs.rdi = flags as u32 as u64,
+                        SYS_CLONE3 => {
+                            clone3_restore = Some(Clone3Restore {
+                                address: regs.rdi,
+                                flags: clone3_flags_raw(task, regs.rdi)?,
+                            });
+                            child_mem::write(
+                                task.mem_pid(),
+                                regs.rdi,
+                                &(flags as u64).to_le_bytes(),
+                            )?;
+                        }
+                        _ => {}
+                    }
+                    trace!(
+                        "pidns {} tid={}: executing guest vfork as host fork",
+                        process::clone_name(syscall),
+                        task.real_tid
+                    );
+                }
                 let virtual_child = process::reserve_clone(&self.kernel, task, flags);
                 ExitAction::Clone {
                     virtual_child,
                     thread: flags & CLONE_THREAD != 0,
                     translate_result: !task.internal.load(std::sync::atomic::Ordering::Acquire),
+                    clone3_restore,
                 }
             }
             SYS_WAIT4 => {
@@ -233,14 +291,15 @@ impl LifecycleTracer {
                 let virtual_selector = regs.rdi as u32 as i32;
                 translate_wait_selector(&self.kernel, &mut regs.rdi)?;
                 let real_selector = regs.rdi as u32 as i32;
-                if regs.rdx as i32 & libc::WNOHANG == 0
-                    && self.wait_selector_is_traced(real_selector)
+                if virtual_selector > 0
+                    && regs.rdx as i32 & libc::WNOHANG == 0
+                    && self.traced_children.contains(&real_selector)
                 {
-                    defer = Some((real_selector > 0).then_some(real_selector));
+                    defer = Some(real_selector);
                 }
                 trace!(
                     "pidns wait4 tid={}: selector virtual={} real={} defer={defer:?}",
-                    task.real_tid, virtual_selector, regs.rdi as u32 as i32
+                    task.real_tid, virtual_selector, real_selector
                 );
                 ExitAction::Wait4
             }
@@ -248,10 +307,13 @@ impl LifecycleTracer {
                 translate_waitid_selector(&self.kernel, regs.rdi as i32, &mut regs.rsi)?;
                 let which = regs.rdi as i32;
                 let real_selector = regs.rsi as i32;
-                if regs.r10 as i32 & libc::WNOHANG == 0
-                    && self.waitid_selector_is_traced(which, real_selector)
+                // P_PID is the only exact selector. P_ALL and P_PGID must
+                // enter Linux immediately for the same reason as wait4(-1).
+                if which == 1
+                    && regs.r10 as i32 & libc::WNOHANG == 0
+                    && self.traced_children.contains(&real_selector)
                 {
-                    defer = Some((which == 1).then_some(real_selector));
+                    defer = Some(real_selector);
                 }
                 ExitAction::WaitId { info: regs.rdx }
             }
@@ -270,27 +332,12 @@ impl LifecycleTracer {
         Ok(PreparedSyscall { action, defer })
     }
 
-    fn wait_selector_is_traced(&self, selector: i32) -> bool {
-        if selector > 0 {
-            return self.traced_children.contains(&selector);
-        }
-        // For P_ALL and process-group selectors, waking on any traced child
-        // is safe: the real wait syscall rechecks the exact selector and
-        // blocks in the host kernel if that child is not eligible.
-        !self.traced_children.is_empty()
-    }
-
-    fn waitid_selector_is_traced(&self, which: i32, selector: i32) -> bool {
-        // P_PID=1 carries one translated real PID. P_ALL=0 and P_PGID=2 may
-        // match any traced child; the host kernel performs the final check.
-        which != 1 || self.traced_children.contains(&selector)
-    }
-
+    /// Resume exact-child waiters whose ptrace-owned target has exited.
     fn resume_deferred_waiters(&mut self, exited: i32) {
         let waiters: Vec<i32> = self
             .deferred_waiters
             .iter()
-            .filter(|(_, target)| target.is_none_or(|target| target == exited))
+            .filter(|(_, target)| **target == exited)
             .map(|(waiter, _)| *waiter)
             .collect();
         for waiter in waiters {
@@ -306,6 +353,29 @@ impl LifecycleTracer {
         let action = self.exits.remove(&tid).unwrap_or(ExitAction::Plain);
         let mut regs = get_regs(tid)?;
         let host_result = regs.rax as i64;
+        if let ExitAction::Clone {
+            clone3_restore: Some(restore),
+            ..
+        } = action
+        {
+            let task = task_for(&self.kernel, tid)?;
+            child_mem::write(
+                task.mem_pid(),
+                restore.address,
+                &restore.flags.to_le_bytes(),
+            )?;
+            if host_result > 0 {
+                // Clearing CLONE_VM gives the child an independent copy of
+                // clone_args containing our temporary flags. Restore that
+                // copy before either side resumes so successful clone3 has
+                // no guest-visible argument mutation.
+                child_mem::write(
+                    host_result as i32,
+                    restore.address,
+                    &restore.flags.to_le_bytes(),
+                )?;
+            }
+        }
         match action {
             ExitAction::Error(errno) => {
                 regs.rax = (-i64::from(errno)) as u64;
@@ -317,6 +387,7 @@ impl LifecycleTracer {
                         virtual_child,
                         thread,
                         translate_result,
+                        ..
                     } if host_result > 0 => {
                         if !thread {
                             self.kernel
@@ -382,9 +453,8 @@ impl LifecycleTracer {
 /// until a traced child relinquishes its exit status.
 struct PreparedSyscall {
     action: ExitAction,
-    /// `None`: run immediately. `Some(Some(pid))`: wait for that real child.
-    /// `Some(None)`: broad wait; any traced-child exit may make it ready.
-    defer: Option<Option<i32>>,
+    /// Real child pid for a blocking exact-child wait, when ptrace owns it.
+    defer: Option<i32>,
 }
 
 /// Configure and resume the initial child after its `PTRACE_TRACEME` stop.
@@ -490,6 +560,54 @@ fn translate_waitid_siginfo(
         child_mem::write(task.mem_pid(), info + 16, &virtual_pid.to_le_bytes())?;
     }
     Ok(())
+}
+
+/// Read and validate the clone3 v0 argument header.
+///
+/// Avisor lets the host kernel validate pointer fields and execute the real
+/// clone, but it must inspect flags before reserving the virtual child. Flags
+/// that create persistent host PID objects or request host namespaces are
+/// rejected because their results cannot be represented by the Sentry PID
+/// namespace. `CLONE_PARENT_SETTID` remains host-backed, as it is for legacy
+/// clone: glibc requires that word for pthread lifecycle bookkeeping.
+fn clone3_flags(task: &crate::task::Task, address: u64, size: u64) -> io::Result<i32> {
+    if size < CLONE_ARGS_SIZE_VER0 {
+        return Err(io::Error::from_raw_os_error(errno::EINVAL));
+    }
+    let flags = clone3_flags_raw(task, address)?;
+    let namespace_flags = (CLONE_NEWNS
+        | CLONE_NEWCGROUP
+        | CLONE_NEWUTS
+        | CLONE_NEWIPC
+        | CLONE_NEWUSER
+        | CLONE_NEWNET) as u32 as u64
+        | CLONE_NEWPID_U64;
+    let unsupported = CLONE_PIDFD | CLONE_CLEAR_SIGHAND | CLONE_INTO_CGROUP | namespace_flags;
+    if flags & unsupported != 0 {
+        return Err(io::Error::from_raw_os_error(errno::EPERM));
+    }
+    // VER1 adds set_tid/set_tid_size at offsets 64 and 72. Explicit PID
+    // selection cannot be virtualized because those values name host PIDs.
+    if size >= 80 {
+        let extension = child_mem::read(task.mem_pid(), address + 64, 16)?;
+        let set_tid_size =
+            u64::from_le_bytes(extension[8..16].try_into().expect("clone3 set_tid_size"));
+        if set_tid_size != 0 {
+            return Err(io::Error::from_raw_os_error(errno::EPERM));
+        }
+    }
+    if flags >> 32 != 0 {
+        return Err(io::Error::from_raw_os_error(errno::EPERM));
+    }
+    Ok(flags as i32)
+}
+
+/// Read the flags word from a guest `struct clone_args`.
+fn clone3_flags_raw(task: &crate::task::Task, address: u64) -> io::Result<u64> {
+    let bytes = child_mem::read(task.mem_pid(), address, 8)?;
+    Ok(u64::from_le_bytes(
+        bytes.try_into().expect("clone3 flags word"),
+    ))
 }
 
 fn get_regs(tid: i32) -> io::Result<libc::user_regs_struct> {

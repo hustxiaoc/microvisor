@@ -140,11 +140,10 @@ pub enum TMessage {
     /// `symlinkat(2)`: create `path` pointing at `target` (both root-relative;
     /// `target` is stored verbatim, possibly relative).
     Symlink { target: String, path: String },
-    /// `fchmod`/`fchown`/`ftruncate` on an open fid, selected by `mask`
-    /// (`SETATTR_*` bits below). For O_PATH-pinned fids the Gofer uses the
-    /// `AT_EMPTY_PATH` variants that accept them (mode changes on O_PATH
-    /// fds are unsupported by the kernel before 6.6 — path-based callers
-    /// use [`TMessage::SetattrPath`]).
+    /// `fchmod`/`fchown`/`ftruncate`/`futimens` on an open fid, selected by
+    /// `mask` (`SETATTR_*` bits below). Timestamp fields preserve Linux
+    /// `UTIME_NOW` and `UTIME_OMIT` values verbatim. For O_PATH-pinned fids
+    /// the Gofer uses empty-path syscall variants where Linux supports them.
     Setattr {
         fid: u32,
         mask: u32,
@@ -152,6 +151,10 @@ pub enum TMessage {
         uid: u32,
         gid: u32,
         size: u64,
+        atime_sec: i64,
+        atime_nsec: i64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
     },
     /// Path-based `fchmodat`/`fchownat`/`truncate` confined to the root:
     /// the Gofer opens the parent and applies the change (`nofollow` selects
@@ -164,6 +167,10 @@ pub enum TMessage {
         uid: u32,
         gid: u32,
         size: u64,
+        atime_sec: i64,
+        atime_nsec: i64,
+        mtime_sec: i64,
+        mtime_nsec: i64,
     },
     /// `fsync`/`fdatasync` on an open fid (`datasync` selects the syscall).
     Fsync { fid: u32, datasync: u8 },
@@ -182,6 +189,10 @@ pub const SETATTR_MODE: u32 = 0x1;
 pub const SETATTR_UID: u32 = 0x2;
 pub const SETATTR_GID: u32 = 0x4;
 pub const SETATTR_SIZE: u32 = 0x8;
+/// Set access time from the explicit timestamp fields.
+pub const SETATTR_ATIME: u32 = 0x10;
+/// Set modification time from the explicit timestamp fields.
+pub const SETATTR_MTIME: u32 = 0x20;
 
 /// Responses (Gofer → Sentry). Failures are [`RMessage::LError`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,6 +492,10 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             uid,
             gid,
             size,
+            atime_sec,
+            atime_nsec,
+            mtime_sec,
+            mtime_nsec,
         } => {
             e.u32(*fid);
             e.u32(*mask);
@@ -488,6 +503,10 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             e.u32(*uid);
             e.u32(*gid);
             e.u64(*size);
+            e.u64(*atime_sec as u64);
+            e.u64(*atime_nsec as u64);
+            e.u64(*mtime_sec as u64);
+            e.u64(*mtime_nsec as u64);
             T_SETATTR
         }
         TMessage::SetattrPath {
@@ -498,6 +517,10 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             uid,
             gid,
             size,
+            atime_sec,
+            atime_nsec,
+            mtime_sec,
+            mtime_nsec,
         } => {
             e.string(path);
             e.u8(*nofollow);
@@ -506,6 +529,10 @@ pub fn encode_t(tag: u16, msg: &TMessage) -> Vec<u8> {
             e.u32(*uid);
             e.u32(*gid);
             e.u64(*size);
+            e.u64(*atime_sec as u64);
+            e.u64(*atime_nsec as u64);
+            e.u64(*mtime_sec as u64);
+            e.u64(*mtime_nsec as u64);
             T_SETATTR_PATH
         }
         TMessage::Fsync { fid, datasync } => {
@@ -598,6 +625,10 @@ pub fn decode_t(msg_type: u8, body: &[u8]) -> Result<TMessage, P9Error> {
             uid: d.u32()?,
             gid: d.u32()?,
             size: d.u64()?,
+            atime_sec: d.u64()? as i64,
+            atime_nsec: d.u64()? as i64,
+            mtime_sec: d.u64()? as i64,
+            mtime_nsec: d.u64()? as i64,
         },
         T_SETATTR_PATH => TMessage::SetattrPath {
             path: d.string()?,
@@ -607,6 +638,10 @@ pub fn decode_t(msg_type: u8, body: &[u8]) -> Result<TMessage, P9Error> {
             uid: d.u32()?,
             gid: d.u32()?,
             size: d.u64()?,
+            atime_sec: d.u64()? as i64,
+            atime_nsec: d.u64()? as i64,
+            mtime_sec: d.u64()? as i64,
+            mtime_nsec: d.u64()? as i64,
         },
         T_FSYNC => TMessage::Fsync {
             fid: d.u32()?,
@@ -792,11 +827,15 @@ mod tests {
         });
         roundtrip_t(TMessage::Setattr {
             fid: 9,
-            mask: SETATTR_MODE | SETATTR_SIZE,
+            mask: SETATTR_MODE | SETATTR_SIZE | SETATTR_ATIME | SETATTR_MTIME,
             mode: 0o755,
             uid: 1000,
             gid: 1000,
             size: 4096,
+            atime_sec: 5,
+            atime_nsec: 6,
+            mtime_sec: 7,
+            mtime_nsec: 8,
         });
         roundtrip_t(TMessage::Fsync {
             fid: 9,
@@ -810,6 +849,10 @@ mod tests {
             uid: 0,
             gid: u32::MAX,
             size: 0,
+            atime_sec: 1,
+            atime_nsec: 2,
+            mtime_sec: 3,
+            mtime_nsec: 4,
         });
         roundtrip_t(TMessage::Rename {
             old: "tmp/a".into(),

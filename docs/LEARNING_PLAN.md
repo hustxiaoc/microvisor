@@ -462,6 +462,8 @@ write-back at sync points.
 - [x] Page cache keyed by `(dev, ino, offset, len)` with refcounts and
       write-back by path; `msync` real; `munmap`/`exit_group` release;
       fork inheritance.
+- [x] Linux-compatible page rounding for `munmap` lengths, including
+      exact-file-size releases used by `ldconfig`.
 - [x] `MAP_SHARED|ANONYMOUS` routed to the shared arena (fixes the Stage 1
       COW-across-fork wrongness).
 - [x] Fixture: copy-in, msync write-back, fork coherence, munmap write-back,

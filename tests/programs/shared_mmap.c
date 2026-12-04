@@ -7,7 +7,9 @@
 //     parent (one physical shared arena);
 //  4. munmap writes back too;
 //  5. MAP_SHARED|ANONYMOUS is coherent across fork (the Stage 1 private
-//     arena would COW it — wrong).
+//     arena would COW it — wrong);
+//  6. munmap rounds a file-size length up to the mapped page extent, so
+//     repeated ldconfig-style mappings do not leak the shared arena.
 // Exit code 0 + "shared ok" means every check passed.
 
 #define _GNU_SOURCE
@@ -66,8 +68,28 @@ int main(void) {
     }
     if (waitpid(pid, &status, 0) != pid) return 14;
     if (a[0] != 'y') return 15;
+    if (munmap(a, 4096) != 0) return 16;
+
+    // 6. Linux accepts a non-page-aligned munmap length and rounds it up.
+    // Distinct offsets make every mapping a separate cache extent. Without
+    // releasing the rounded two-page allocation, 140 iterations exhaust
+    // Avisor's 256 MiB shared arena even though each VMA is immediately
+    // unmapped. A real file payload also verifies that reusing pages left
+    // read-only by the previous mapping can still be populated.
+    fd = open("shared-large", O_CREAT | O_RDWR | O_TRUNC, 0644);
+    if (fd < 0) return 17;
+    const size_t file_size = 2 * 1024 * 1024 - 1;
+    if (ftruncate(fd, 140 * 4096 + file_size) != 0) return 18;
+    for (off_t index = 0; index < 140; ++index) {
+        void *mapping = mmap(NULL, file_size, PROT_READ, MAP_SHARED, fd,
+                             index * 4096);
+        if (mapping == MAP_FAILED) return 19;
+        if (munmap(mapping, file_size) != 0) return 20;
+    }
+    close(fd);
 
     unlink("shared-file");
+    unlink("shared-large");
     puts("shared ok");
     return 0;
 }

@@ -44,7 +44,7 @@ use crate::child_mem;
 use crate::handlers::Kernel;
 use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
-use crate::task::Task;
+use crate::task::{PosixTimer, Task};
 
 /// Linux clock ids (`time.h`), limited to the ones we virtualize.
 const CLOCK_REALTIME: i32 = 0;
@@ -68,6 +68,13 @@ const CLOCK_BOOTTIME_ALARM: i32 = 9;
 const GRND_ALLOWED: u32 = 0b111;
 /// The wall-clock process timer selected by `setitimer(2)`.
 const ITIMER_REAL: i32 = 0;
+/// Arm against an absolute clock value instead of a relative duration.
+const TIMER_ABSTIME: i32 = 1;
+/// POSIX notification modes accepted by the Linux timer API.
+const SIGEV_SIGNAL: i32 = 0;
+const SIGEV_NONE: i32 = 1;
+/// Linux extension used by glibc to implement `SIGEV_THREAD` in userspace.
+const SIGEV_THREAD_ID: i32 = 4;
 
 /// A point in time as (seconds, nanoseconds), both signed so subtraction can
 /// go negative before clamping.
@@ -362,6 +369,239 @@ fn write_timespec(t: &Task, ptr: u64, ts: &Timespec) -> Result<(), i32> {
     child_mem::write(t.mem_pid(), ptr, &raw).map_err(|e| crate::handlers::errno_of(&e))
 }
 
+/// Read x86-64 `struct itimerspec`: interval followed by current value.
+fn read_itimerspec(t: &Task, ptr: u64) -> Result<(Timespec, Timespec), i32> {
+    if ptr == 0 {
+        return Err(errno::EFAULT);
+    }
+    let raw = child_mem::read(t.mem_pid(), ptr, 32)
+        .map_err(|error| crate::handlers::errno_of(&error))?;
+    let field = |offset: usize| {
+        i64::from_le_bytes(raw[offset..offset + 8].try_into().expect("itimerspec field"))
+    };
+    Ok((
+        Timespec {
+            sec: field(0),
+            nsec: field(8),
+        },
+        Timespec {
+            sec: field(16),
+            nsec: field(24),
+        },
+    ))
+}
+
+/// Write x86-64 `struct itimerspec`: interval followed by current value.
+fn write_itimerspec(
+    t: &Task,
+    ptr: u64,
+    interval: Timespec,
+    value: Timespec,
+) -> Result<(), i32> {
+    let mut raw = [0u8; 32];
+    raw[0..8].copy_from_slice(&interval.sec.to_le_bytes());
+    raw[8..16].copy_from_slice(&interval.nsec.to_le_bytes());
+    raw[16..24].copy_from_slice(&value.sec.to_le_bytes());
+    raw[24..32].copy_from_slice(&value.nsec.to_le_bytes());
+    child_mem::write(t.mem_pid(), ptr, &raw).map_err(|error| crate::handlers::errno_of(&error))
+}
+
+/// Current nanoseconds in a clock accepted by POSIX timers.
+fn posix_clock_now(k: &Kernel, t: &Task, clock_id: i32) -> Result<i128, i32> {
+    match clock_id {
+        CLOCK_REALTIME | CLOCK_MONOTONIC => k
+            .clocks
+            .read(clock_id, t.real_tgid, t.real_tid)
+            .map(|value| value.total_ns()),
+        _ => Err(errno::EINVAL),
+    }
+}
+
+/// Snapshot a POSIX timer as interval and remaining time.
+fn current_posix_timer(k: &Kernel, t: &Task, timer: &PosixTimer) -> (Timespec, Timespec) {
+    let now = posix_clock_now(k, t, timer.clock_id).unwrap_or(0);
+    let remaining = timer.deadline_ns.map(|deadline| deadline - now).unwrap_or(0);
+    (
+        Timespec::from_total_ns(timer.interval_ns),
+        Timespec::from_total_ns(remaining),
+    )
+}
+
+/// `timer_create(clockid, sevp, timerid)` — create a virtual POSIX timer.
+///
+/// A null `sevp` follows Linux's default of `SIGEV_SIGNAL` with `SIGALRM`.
+/// `SIGEV_THREAD_ID` accepts a virtual tid because host tids are never
+/// exposed inside the sandbox. Native `SIGEV_THREAD` is a libc facility and
+/// reaches this syscall already translated to `SIGEV_THREAD_ID`.
+pub fn sys_timer_create(k: &Kernel, t: &Task, clock_id: u64, sevp: u64, timerid: u64) -> Response {
+    let clock_id = clock_id as i32;
+    if posix_clock_now(k, t, clock_id).is_err() {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    if timerid == 0 {
+        return Response::ReturnErrno(errno::EFAULT);
+    }
+
+    let (signal, target_virtual_tid, signal_value) = if sevp == 0 {
+        (Some(SIGALRM), None, 0)
+    } else {
+        // x86-64 sigevent is 64 bytes: sigval at 0, signo at 8, notify at
+        // 12, and the Linux thread id union member at 16.
+        let raw = match child_mem::read(t.mem_pid(), sevp, 64) {
+            Ok(raw) => raw,
+            Err(error) => return Response::ReturnErrno(crate::handlers::errno_of(&error)),
+        };
+        let i32_at = |offset: usize| {
+            i32::from_le_bytes(raw[offset..offset + 4].try_into().expect("sigevent field"))
+        };
+        let signal_value = u64::from_le_bytes(raw[0..8].try_into().expect("sigev_value"));
+        let signo = i32_at(8);
+        match i32_at(12) {
+            SIGEV_NONE => (None, None, signal_value),
+            SIGEV_SIGNAL if (1..avisor_abi::signal::NSIG as i32).contains(&signo) => {
+                (Some(signo), None, signal_value)
+            }
+            SIGEV_THREAD_ID if (1..avisor_abi::signal::NSIG as i32).contains(&signo) => {
+                let requested_tid = i32_at(16);
+                // Native clone still returns a host tid before Avisor sees
+                // the child's first trapped syscall. glibc retains that
+                // value in its pthread descriptor and later places it in
+                // SIGEV_THREAD_ID. Accept either namespace at this boundary,
+                // then store the canonical virtual tid internally.
+                let target = k
+                    .tasks
+                    .lock()
+                    .unwrap()
+                    .all_tasks()
+                    .into_iter()
+                    .find(|task| {
+                        task.real_tgid == t.real_tgid
+                            && (task.virtual_tid == requested_tid || task.real_tid == requested_tid)
+                    });
+                let Some(target) = target else {
+                    return Response::ReturnErrno(errno::EINVAL);
+                };
+                (Some(signo), Some(target.virtual_tid), signal_value)
+            }
+            _ => return Response::ReturnErrno(errno::EINVAL),
+        }
+    };
+
+    let mut signals = t.proc_.signals.lock().unwrap();
+    let Some(timer_id) = (signals.next_posix_timer_id..i32::MAX)
+        .find(|candidate| !signals.posix_timers.contains_key(candidate))
+    else {
+        return Response::ReturnErrno(errno::EAGAIN);
+    };
+    let bytes = timer_id.to_le_bytes();
+    if let Err(error) = child_mem::write(t.mem_pid(), timerid, &bytes) {
+        return Response::ReturnErrno(crate::handlers::errno_of(&error));
+    }
+    signals.next_posix_timer_id = timer_id.saturating_add(1);
+    signals.posix_timers.insert(
+        timer_id,
+        PosixTimer {
+            clock_id,
+            signal,
+            target_virtual_tid,
+            signal_value,
+            deadline_ns: None,
+            interval_ns: 0,
+            overrun: 0,
+        },
+    );
+    Response::ReturnValue(0)
+}
+
+/// `timer_settime(timerid, flags, new, old)` — arm or disarm a POSIX timer.
+///
+/// Relative arms use the timer's selected clock; `TIMER_ABSTIME` stores the
+/// supplied absolute clock value. A zero `it_value` disarms the timer.
+pub fn sys_timer_settime(
+    k: &Kernel,
+    t: &Task,
+    timer_id: u64,
+    flags: u64,
+    new: u64,
+    old: u64,
+) -> Response {
+    if flags as i32 & !TIMER_ABSTIME != 0 {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    let (interval, value) = match read_itimerspec(t, new) {
+        Ok(values) if values.0.valid() && values.1.valid() => values,
+        Ok(_) => return Response::ReturnErrno(errno::EINVAL),
+        Err(error) => return Response::ReturnErrno(error),
+    };
+    let mut signals = t.proc_.signals.lock().unwrap();
+    let Some(timer) = signals.posix_timers.get_mut(&(timer_id as i32)) else {
+        return Response::ReturnErrno(errno::EINVAL);
+    };
+    if old != 0 {
+        let (old_interval, old_value) = current_posix_timer(k, t, timer);
+        if let Err(error) = write_itimerspec(t, old, old_interval, old_value) {
+            return Response::ReturnErrno(error);
+        }
+    }
+    let now = match posix_clock_now(k, t, timer.clock_id) {
+        Ok(now) => now,
+        Err(error) => return Response::ReturnErrno(error),
+    };
+    timer.interval_ns = interval.total_ns();
+    timer.deadline_ns = if value.total_ns() == 0 {
+        None
+    } else if flags as i32 & TIMER_ABSTIME != 0 {
+        Some(value.total_ns())
+    } else {
+        Some(now + value.total_ns())
+    };
+    timer.overrun = 0;
+    drop(signals);
+    k.wake_reactor();
+    Response::ReturnValue(0)
+}
+
+/// `timer_gettime(timerid, current)` — return interval and remaining time.
+pub fn sys_timer_gettime(k: &Kernel, t: &Task, timer_id: u64, current: u64) -> Response {
+    let signals = t.proc_.signals.lock().unwrap();
+    let Some(timer) = signals.posix_timers.get(&(timer_id as i32)) else {
+        return Response::ReturnErrno(errno::EINVAL);
+    };
+    let (interval, value) = current_posix_timer(k, t, timer);
+    match write_itimerspec(t, current, interval, value) {
+        Ok(()) => Response::ReturnValue(0),
+        Err(error) => Response::ReturnErrno(error),
+    }
+}
+
+/// `timer_getoverrun(timerid)` — return the last coalesced expiration count.
+///
+/// Avisor's signal set coalesces standard and real-time signals alike, so
+/// this count records periods skipped by the reactor between observations.
+pub fn sys_timer_getoverrun(t: &Task, timer_id: u64) -> Response {
+    let signals = t.proc_.signals.lock().unwrap();
+    match signals.posix_timers.get(&(timer_id as i32)) {
+        Some(timer) => Response::ReturnValue(i64::from(timer.overrun)),
+        None => Response::ReturnErrno(errno::EINVAL),
+    }
+}
+
+/// `timer_delete(timerid)` — disarm and remove a process-owned POSIX timer.
+pub fn sys_timer_delete(k: &Kernel, t: &Task, timer_id: u64) -> Response {
+    let removed = t
+        .proc_
+        .signals
+        .lock()
+        .unwrap()
+        .posix_timers
+        .remove(&(timer_id as i32));
+    if removed.is_none() {
+        return Response::ReturnErrno(errno::EINVAL);
+    }
+    k.wake_reactor();
+    Response::ReturnValue(0)
+}
+
 /// One Linux `struct timeval`, used by `struct itimerval`.
 #[derive(Clone, Copy, Debug, Default)]
 struct Timeval {
@@ -521,6 +761,102 @@ pub fn expire_real_timers(k: &Kernel) {
         };
         crate::trace!("ITIMER_REAL expired for tgid {}; SIGALRM pending", task.real_tgid);
     }
+}
+
+/// Expire due POSIX timers and enqueue their virtual signal notifications.
+///
+/// This runs in the same event-driven reactor sweep as `ITIMER_REAL`. The
+/// timer table is process-owned, so one representative task per shared
+/// process advances it. Periodic timers skip elapsed periods in one step and
+/// expose the skipped count through `timer_getoverrun(2)`.
+pub fn expire_posix_timers(k: &Kernel) {
+    let tasks = k.tasks.lock().unwrap().all_tasks();
+    let mut seen = std::collections::BTreeSet::new();
+    for task in tasks.iter().cloned() {
+        let process_key = std::sync::Arc::as_ptr(&task.proc_) as usize;
+        if !seen.insert(process_key) {
+            continue;
+        }
+        let mut signals = task.proc_.signals.lock().unwrap();
+        let timer_ids = signals.posix_timers.keys().copied().collect::<Vec<_>>();
+        for timer_id in timer_ids {
+            let Some(timer) = signals.posix_timers.get(&timer_id) else {
+                continue;
+            };
+            let now = match posix_clock_now(k, &task, timer.clock_id) {
+                Ok(now) => now,
+                Err(_) => continue,
+            };
+            let Some(deadline) = timer.deadline_ns else {
+                continue;
+            };
+            if deadline > now {
+                continue;
+            }
+
+            let (signal, target_virtual_tid, signal_value, next_deadline, overrun) = {
+                let timer = signals.posix_timers.get(&timer_id).expect("timer still exists");
+                let periods = if timer.interval_ns == 0 {
+                    1
+                } else {
+                    (now - deadline) / timer.interval_ns + 1
+                };
+                (
+                    timer.signal,
+                    timer.target_virtual_tid,
+                    timer.signal_value,
+                    (timer.interval_ns != 0).then(|| deadline + periods * timer.interval_ns),
+                    periods.saturating_sub(1).min(i32::MAX as i128) as i32,
+                )
+            };
+            if let Some(timer) = signals.posix_timers.get_mut(&timer_id) {
+                timer.deadline_ns = next_deadline;
+                timer.overrun = overrun;
+            }
+            if let Some(signo) = signal {
+                if let Some(virtual_tid) = target_virtual_tid {
+                    if let Some(target) = tasks.iter().find(|candidate| {
+                            candidate.real_tgid == task.real_tgid
+                                && candidate.virtual_tid == virtual_tid
+                        })
+                    {
+                        signals.add_pending(target.real_tid, signo, true);
+                        signals.pending_timer_info.insert(
+                            (target.real_tid, signo),
+                            timer_siginfo(signo, timer_id, overrun, signal_value),
+                        );
+                    }
+                } else {
+                    signals.add_pending(task.real_tid, signo, false);
+                    signals.pending_timer_info.insert(
+                        (0, signo),
+                        timer_siginfo(signo, timer_id, overrun, signal_value),
+                    );
+                }
+            }
+            crate::trace!(
+                "POSIX timer {timer_id} expired for tgid {}; signal {:?} pending",
+                task.real_tgid,
+                signal
+            );
+        }
+    }
+}
+
+/// Build the x86-64 `siginfo_t` payload produced by a POSIX timer.
+///
+/// `SI_TIMER` stores timer id and overrun at union offsets 16 and 20, then
+/// the caller-provided `sigval` at offset 24. Keeping this as explicit bytes
+/// avoids giving Rust a misleading typed view of Linux's variant union.
+fn timer_siginfo(signo: i32, timer_id: i32, overrun: i32, value: u64) -> [u8; 128] {
+    const SI_TIMER: i32 = -2;
+    let mut info = [0u8; 128];
+    info[0..4].copy_from_slice(&signo.to_le_bytes());
+    info[8..12].copy_from_slice(&SI_TIMER.to_le_bytes());
+    info[16..20].copy_from_slice(&timer_id.to_le_bytes());
+    info[20..24].copy_from_slice(&overrun.to_le_bytes());
+    info[24..32].copy_from_slice(&value.to_le_bytes());
+    info
 }
 
 /// `clock_gettime(clk, ts)` — answer from the virtual clocks.

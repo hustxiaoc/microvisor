@@ -146,8 +146,9 @@ pub async fn mmap_shared_file(
             None => return Response::ReturnErrno(errno::ENOMEM),
         }
     };
-    // Read the file through the Gofer and write it into the shared pages
-    // (they are mapped in the child at the same address).
+    // Read the file through the Gofer. The child-side trusted trampoline
+    // copies it into the shared pages because a reused extent may still be
+    // read-only in that process from its previous mapping.
     let mut data = Vec::with_capacity(len as usize);
     let mut cursor = 0u64;
     while cursor < len {
@@ -167,10 +168,6 @@ pub async fn mmap_shared_file(
             }
         }
     }
-    if let Err(e) = crate::child_mem::write(t.mem_pid(), range.start, &data) {
-        k.shared.lock().unwrap().arena.free(range);
-        return Response::ReturnErrno(errno_of(&e));
-    }
     {
         let mut shared = k.shared.lock().unwrap();
         shared.cache.insert(
@@ -185,7 +182,7 @@ pub async fn mmap_shared_file(
     }
     t.proc_.shared_refs.lock().unwrap().push(key);
     trace!("page cache insert: {path} @{offset:#x}+{len:#x} -> {:#x}", range.start);
-    crate::exec::stage_mprotect(t, range.start, range.len, prot).await
+    crate::exec::stage_shared_file_mmap(t, range.start, range.len, prot, &data).await
 }
 
 /// Write one cached extent back to its file (best effort; the file may be
