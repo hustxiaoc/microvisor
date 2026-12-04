@@ -33,7 +33,7 @@ use avisor_abi::errno;
 
 use crate::handlers::{errno_of, Kernel};
 use crate::loader::{SHARED_ARENA_BASE, SHARED_ARENA_LEN};
-use crate::mem::{Arena, Range};
+use crate::mem::{Arena, Backing, Range};
 use crate::seccomp::Response;
 use crate::task::Task;
 use crate::trace;
@@ -135,7 +135,20 @@ pub async fn mmap_shared_file(
     if let Some(range) = hit {
         t.proc_.shared_refs.lock().unwrap().push(key);
         trace!("page cache hit: {path} @{offset:#x}+{len:#x} -> {:#x}", range.start);
-        return crate::exec::stage_mprotect(t, range.start, range.len, prot).await;
+        let response = crate::exec::stage_mprotect(t, range.start, range.len, prot).await;
+        if response.is_staged() {
+            // The page cache range is a shared-arena VMA of this process.
+            t.proc_.mem.lock().unwrap().map(
+                range,
+                prot,
+                Backing::File {
+                    path: path.to_string(),
+                    offset,
+                    shared: true,
+                },
+            );
+        }
+        return response;
     }
 
     // Miss: allocate a shared-arena range and copy the file in.
@@ -182,7 +195,20 @@ pub async fn mmap_shared_file(
     }
     t.proc_.shared_refs.lock().unwrap().push(key);
     trace!("page cache insert: {path} @{offset:#x}+{len:#x} -> {:#x}", range.start);
-    crate::exec::stage_shared_file_mmap(t, range.start, range.len, prot, &data).await
+    let response =
+        crate::exec::stage_shared_file_mmap(t, range.start, range.len, prot, &data).await;
+    if response.is_staged() {
+        t.proc_.mem.lock().unwrap().map(
+            range,
+            prot,
+            Backing::File {
+                path: path.to_string(),
+                offset,
+                shared: true,
+            },
+        );
+    }
+    response
 }
 
 /// Write one cached extent back to its file (best effort; the file may be
@@ -268,17 +294,20 @@ pub async fn munmap(k: &Kernel, t: &Task, addr: u64, len: u64) -> Response {
             .find(|(_, e)| e.range.start == addr && e.range.len == len)
             .map(|(key, _)| *key)
     };
+    let range = Range { start: addr, len };
     if let Some(key) = key {
         release(k, t, &key).await;
-        // Drop the process's reference to it.
+        // Drop the process's reference to it and its VMA record.
         t.proc_.shared_refs.lock().unwrap().retain(|k2| k2 != &key);
+        t.proc_.mem.lock().unwrap().unmap(range);
         return Response::ReturnValue(0);
     }
     // Plain shared-anonymous range: free it in the global allocator.
     let mut shared = k.shared.lock().unwrap();
-    let range = Range { start: addr, len };
     if shared.arena.is_allocated(&range) {
         shared.arena.free(range);
+        drop(shared);
+        t.proc_.mem.lock().unwrap().unmap(range);
         return Response::ReturnValue(0);
     }
     Response::ReturnErrno(errno::EINVAL)
@@ -324,5 +353,13 @@ pub async fn mmap_shared_anon(k: &Kernel, t: &Task, len: u64, prot: u32) -> Resp
             None => return Response::ReturnErrno(errno::ENOMEM),
         }
     };
-    crate::exec::stage_mprotect(t, range.start, range.len, prot).await
+    let response = crate::exec::stage_mprotect(t, range.start, range.len, prot).await;
+    if response.is_staged() {
+        t.proc_
+            .mem
+            .lock()
+            .unwrap()
+            .map(range, prot, Backing::SharedAnonymous);
+    }
+    response
 }

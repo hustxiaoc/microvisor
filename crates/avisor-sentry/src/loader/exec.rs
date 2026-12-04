@@ -735,7 +735,7 @@ async fn stage_image(
             files.remove_from_epoll_sets(fd);
         }
         // Reset the memory model (fresh arenas from the plan).
-        *t.proc_.mem.lock().unwrap() = crate::mem::ToyMemory::from_plan(&plan);
+        *t.proc_.mem.lock().unwrap() = crate::mem::AddressSpace::from_plan(&plan);
         // Reset caught signal dispositions; keep the mask; drop pending.
         let mut signals = t.proc_.signals.lock().unwrap();
         for action in signals.actions.iter_mut() {

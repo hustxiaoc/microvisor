@@ -208,7 +208,8 @@ fn hello_world_prints_and_exits() {
     assert_eq!(sandbox_code, 42);
 }
 
-/// The toy allocator: brk growth, mmap/munmap/realloc, all writable.
+/// The toy allocator: brk growth, shrink/re-grow zeroing, and
+/// mmap/munmap/realloc, all writable.
 #[test]
 fn memory_syscalls_use_the_toy_allocator() {
     let Some(bin) = build_fixture("mem") else {

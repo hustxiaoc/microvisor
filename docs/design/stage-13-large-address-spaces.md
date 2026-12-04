@@ -49,7 +49,10 @@ breaking compatibility.
   more of the process address space.
 - `munmap(2)` updates the free list but leaves the host VMA reserved.
 - There is no per-page VMA metadata in the Sentry; the real kernel owns the
-  effective protections.
+  effective protections. (A follow-up increment added a *descriptive* VMA
+  table — ranges, protections, and backing — that is updated at staged
+  mappings; see [`address-space-model.md`](address-space-model.md). It still
+  does not enforce anything.)
 - V8 probes `io_uring_setup(2)` and receives `ENOSYS`; Node falls back to its
   non-io_uring path. `io_uring` remains explicitly out of scope.
 

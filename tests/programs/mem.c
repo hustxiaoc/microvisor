@@ -3,6 +3,9 @@
  * Covers, in order:
  *   - brk growth (sbrk) and that the returned memory is actually writable
  *     (the pre-mapped brk arena);
+ *   - brk shrink then re-grow: Linux unmaps above the break, so the new
+ *     pages must read as zeros (the arena is pre-mapped, so the Sentry has
+ *     to zero them explicitly);
  *   - anonymous mmap allocation, use, and munmap (the mmap arena free list);
  *   - a raw write(2), bypassing stdio entirely.
  *
@@ -21,6 +24,22 @@ int main(void) {
         return 1;
     }
     memset(heap, 0x41, 2 * 4096);
+
+    /* Shrink back, then grow again. */
+    if (sbrk(-2 * 4096) == (void *)-1) {
+        puts("brk shrink failed");
+        return 6;
+    }
+    if (sbrk(2 * 4096) == (void *)-1) {
+        puts("brk regrow failed");
+        return 7;
+    }
+    for (int i = 0; i < 2 * 4096; i++) {
+        if (((unsigned char *)heap)[i] != 0) {
+            puts("brk regrow not zeroed");
+            return 8;
+        }
+    }
 
     /* mmap: allocate, touch, free. */
     void *m = mmap(NULL, 4 * 4096, PROT_READ | PROT_WRITE,

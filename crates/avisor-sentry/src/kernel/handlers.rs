@@ -1952,7 +1952,17 @@ impl Kernel {
             start: old,
             len: old_len,
         };
-        let (new_start, reserved_range) = {
+        /// Where the resized mapping must land after the allocator decision.
+        enum Placement {
+            /// Shrink in place; the tail was already returned to the arena.
+            Shrink { keep: u64 },
+            /// Grow in place into the reserved adjacent tail.
+            InPlace { tail: crate::mem::Range },
+            /// Relocate: the source was freed and `start` was reserved.
+            Move { start: u64 },
+        }
+
+        let placement = {
             let mut mem = t.proc_.mem.lock().unwrap();
             if !mem.mmap_arena.contains(&old_range) || !mem.mmap_arena.is_allocated(&old_range) {
                 return Response::ReturnErrno(errno::EINVAL);
@@ -1964,54 +1974,98 @@ impl Kernel {
                         len: old_len - new_len,
                     });
                 }
-                return Response::ReturnValue(old as i64);
-            }
-            let tail = crate::mem::Range {
-                start: old_range.end(),
-                len: new_len - old_len,
-            };
-            if mem.mmap_arena.alloc_at(tail) {
-                // The loader reserves the entire arena with one anonymous
-                // mapping, so allocator-free pages are not host VMA holes.
-                // The trampoline unmaps this exact tail before asking the
-                // host kernel to grow the source VMA in place. Preserving the
-                // address is both Linux's preferred result and important for
-                // allocators that retain interior pointers while growing a
-                // cache mapping (APT's liblzma path is one example).
-                (old, tail)
+                Placement::Shrink { keep: new_len }
             } else {
-                if flags & MREMAP_MAYMOVE == 0 {
-                    return Response::ReturnErrno(errno::ENOMEM);
-                }
-                // The adjacent range is genuinely occupied in the virtual
-                // mm, so MAYMOVE permits a fixed relocation selected by the
-                // Sentry allocator.
-                let Some(new_start) = mem.mmap_arena.alloc(new_len) else {
-                    return Response::ReturnErrno(errno::ENOMEM);
+                let tail = crate::mem::Range {
+                    start: old_range.end(),
+                    len: new_len - old_len,
                 };
-                mem.mmap_arena.free(old_range);
-                (
-                    new_start,
-                    crate::mem::Range {
-                        start: new_start,
-                        len: new_len,
-                    },
-                )
+                if mem.mmap_arena.alloc_at(tail) {
+                    // The loader reserves the entire arena with one anonymous
+                    // mapping, so allocator-free pages are not host VMA holes.
+                    // The trampoline unmaps this exact tail before asking the
+                    // host kernel to grow the source VMA in place. Preserving
+                    // the address is both Linux's preferred result and
+                    // important for allocators that retain interior pointers
+                    // while growing a cache mapping (APT's liblzma path is one
+                    // example).
+                    Placement::InPlace { tail }
+                } else {
+                    if flags & MREMAP_MAYMOVE == 0 {
+                        return Response::ReturnErrno(errno::ENOMEM);
+                    }
+                    // The adjacent range is genuinely occupied in the virtual
+                    // mm, so MAYMOVE permits a fixed relocation selected by
+                    // the Sentry allocator.
+                    let Some(new_start) = mem.mmap_arena.alloc(new_len) else {
+                        return Response::ReturnErrno(errno::ENOMEM);
+                    };
+                    mem.mmap_arena.free(old_range);
+                    Placement::Move { start: new_start }
+                }
             }
         };
-        let response = crate::exec::stage_mremap(t, old, old_len, new_start, new_len).await;
-        if !matches!(&response, Response::ReturnErrno(error) if *error == errno::EINTR) {
-            // Staging failed before the target executed mremap, so restore
-            // allocator ownership to the still-live source mapping. In-place
-            // growth reserved only its tail; relocation reserved the full
-            // destination and released the source.
-            let mut mem = t.proc_.mem.lock().unwrap();
-            mem.mmap_arena.free(reserved_range);
-            if new_start != old {
-                debug_assert!(mem.mmap_arena.alloc_at(old_range));
+
+        match placement {
+            Placement::Shrink { keep } => {
+                if keep < old_len {
+                    // The shrink returned the tail to the allocator; drop the
+                    // corresponding VMA records too.
+                    t.proc_.mem.lock().unwrap().unmap(crate::mem::Range {
+                        start: old + keep,
+                        len: old_len - keep,
+                    });
+                }
+                Response::ReturnValue(old as i64)
+            }
+            Placement::InPlace { tail } => {
+                let response = crate::exec::stage_mremap(t, old, old_len, old, new_len).await;
+                if response.is_staged() {
+                    // Growing in place extends the same VMA: the new tail
+                    // inherits the source mapping's protection and backing.
+                    let source = {
+                        let mem = t.proc_.mem.lock().unwrap();
+                        mem.lookup(old).map(|m| (m.prot, m.backing.clone()))
+                    };
+                    if let Some((prot, backing)) = source {
+                        t.proc_.mem.lock().unwrap().map(tail, prot, backing);
+                    }
+                } else {
+                    // Staging failed before the target executed mremap, so
+                    // the reserved tail goes back to the allocator.
+                    t.proc_.mem.lock().unwrap().mmap_arena.free(tail);
+                }
+                response
+            }
+            Placement::Move { start } => {
+                let response = crate::exec::stage_mremap(t, old, old_len, start, new_len).await;
+                if response.is_staged() {
+                    let source = {
+                        let mem = t.proc_.mem.lock().unwrap();
+                        mem.lookup(old).map(|m| (m.prot, m.backing.clone()))
+                    };
+                    let mut mem = t.proc_.mem.lock().unwrap();
+                    mem.unmap(old_range);
+                    if let Some((prot, backing)) = source {
+                        mem.map(
+                            crate::mem::Range { start, len: new_len },
+                            prot,
+                            backing,
+                        );
+                    }
+                } else {
+                    // Relocation reserved the full destination and released
+                    // the source; undo both on a staging failure.
+                    let mut mem = t.proc_.mem.lock().unwrap();
+                    mem.mmap_arena.free(crate::mem::Range {
+                        start,
+                        len: new_len,
+                    });
+                    debug_assert!(mem.mmap_arena.alloc_at(old_range));
+                }
+                response
             }
         }
-        response
     }
 
     /// `close(fd)` — `man 2 close`.
@@ -2917,7 +2971,29 @@ impl Kernel {
     /// pre-mapped by the loader.
     fn sys_brk(&self, t: &Task, addr: u64) -> Response {
         let mut mem = t.proc_.mem.lock().unwrap();
-        let new = mem.brk.brk(addr);
+        let old = mem.brk.current();
+        let new = mem.brk.candidate(addr);
+        if new > old {
+            // Linux unmaps every page above the break, so growing the heap
+            // hands the program freshly zeroed pages. Our brk arena is mapped
+            // once at load; without this a shrink followed by a re-grow would
+            // expose the previous contents. A fixed static source keeps the
+            // zero-fill allocation-free on malloc's growth path.
+            static ZEROS: [u8; 8192] = [0; 8192];
+            let mut cursor = old;
+            while cursor < new {
+                let len = (new - cursor).min(ZEROS.len() as u64);
+                if crate::child_mem::write(t.mem_pid(), cursor, &ZEROS[..len as usize]).is_err() {
+                    // `brk(2)` has no errno to report: leave the break
+                    // unchanged and return it, as the kernel does on failure.
+                    return Response::ReturnValue(old as i64);
+                }
+                cursor += len;
+            }
+        }
+        let new = mem.brk.set(new);
+        // Keep the VMA table's heap entry at `[base, current)`.
+        mem.sync_brk();
         trace!("brk({addr:#x}) -> {new:#x}");
         Response::ReturnValue(new as i64)
     }
@@ -2953,8 +3029,15 @@ impl Kernel {
             return crate::shared::mmap_shared_anon(self, t, avisor_abi::page_ceil(len), prot)
                 .await;
         }
+        let length = avisor_abi::page_ceil(len);
         if flags & avisor_abi::MAP_FIXED != 0 {
-            let range = crate::mem::Range { start: addr, len };
+            // Linux requires a page-aligned MAP_FIXED address; the host
+            // trampoline would otherwise fail invisibly after we recorded a
+            // mapping that does not exist.
+            if !addr.is_multiple_of(avisor_abi::PAGE_SIZE) {
+                return Response::ReturnErrno(errno::EINVAL);
+            }
+            let range = crate::mem::Range { start: addr, len: length };
             // Scoped so the guard provably dies before the staging `.await`
             // (the generator liveness analysis treats a branch-local `drop`
             // as "maybe used later" when the variable has later uses).
@@ -2971,8 +3054,17 @@ impl Kernel {
             // MAP_FIXED anonymous mappings replace old contents with zero
             // pages. ld.so uses this for the BSS tail of a shared object.
             trace!("mmap anonymous MAP_FIXED({addr:#x}, {len:#x}) -> staged zero mapping");
-            return crate::exec::stage_file_mmap(t, addr, avisor_abi::page_ceil(len), prot, &[])
-                .await;
+            let response = crate::exec::stage_file_mmap(t, addr, length, prot, &[]).await;
+            if response.is_staged() {
+                // `map` has MAP_FIXED semantics: it splits away whatever the
+                // replaced range covered before recording the new VMA.
+                t.proc_.mem.lock().unwrap().map(
+                    crate::mem::Range { start: addr, len: length },
+                    prot,
+                    crate::mem::Backing::Anonymous,
+                );
+            }
+            return response;
         }
         let allocated = {
             let mut mem = t.proc_.mem.lock().unwrap();
@@ -2986,7 +3078,15 @@ impl Kernel {
                 // return fresh zero pages with exactly `prot`; rematerialize
                 // the range through the child trampoline on every allocation.
                 trace!("mmap anonymous(len={len:#x}, prot={prot:#x}) -> staged {base:#x}");
-                crate::exec::stage_file_mmap(t, base, avisor_abi::page_ceil(len), prot, &[]).await
+                let response = crate::exec::stage_file_mmap(t, base, length, prot, &[]).await;
+                if response.is_staged() {
+                    t.proc_.mem.lock().unwrap().map(
+                        crate::mem::Range { start: base, len: length },
+                        prot,
+                        crate::mem::Backing::Anonymous,
+                    );
+                }
+                response
             }
             None => {
                 trace!("mmap(len={len:#x}): arena exhausted -> ENOMEM");
@@ -3105,7 +3205,22 @@ impl Kernel {
             }
         }
 
-        crate::exec::stage_file_mmap(t, mapped_address, mapped_len, prot, &data).await
+        let response = crate::exec::stage_file_mmap(t, mapped_address, mapped_len, prot, &data).await;
+        if response.is_staged() {
+            // A private file mapping is a point-in-time snapshot of Gofer
+            // bytes, not a live page-cache attachment (Stage 6): record the
+            // source extent so a checkpoint can re-read or dump it.
+            t.proc_.mem.lock().unwrap().map(
+                crate::mem::Range { start: mapped_address, len: mapped_len },
+                prot,
+                crate::mem::Backing::File {
+                    path,
+                    offset,
+                    shared: false,
+                },
+            );
+        }
+        response
     }
 
     /// `munmap(addr, len)` — `man 2 munmap`. Arena ranges are virtual frees;
@@ -3136,6 +3251,10 @@ impl Kernel {
         };
         let mut mem = t.proc_.mem.lock().unwrap();
         if mem.mmap_arena.contains(&range) {
+            // Drop the VMA records first: `munmap` succeeds even on a hole,
+            // and a stale record must not survive into a later reuse of the
+            // range.
+            mem.unmap(range);
             if mem.mmap_arena.is_allocated(&range) {
                 mem.mmap_arena.free(range);
             }
@@ -3157,7 +3276,18 @@ impl Kernel {
     /// host kernel enforce alignment, mapped-range, and architecture-specific
     /// permission rules. Executable anonymous pages are allowed: V8 and other
     /// JIT runtimes reserve writable code ranges and later add `PROT_EXEC`.
-    fn sys_mprotect(&self, _t: &Task, _addr: u64, _len: u64, _prot: u64) -> Response {
+    ///
+    /// The Sentry records the new protection in its VMA table. The record is
+    /// necessarily optimistic (the host applies the change asynchronously
+    /// after CONTINUE); it exists so a checkpoint can describe the mapping.
+    fn sys_mprotect(&self, t: &Task, addr: u64, len: u64, prot: u64) -> Response {
+        if len != 0 {
+            t.proc_
+                .mem
+                .lock()
+                .unwrap()
+                .protect(crate::mem::Range { start: addr, len }, prot as u32);
+        }
         Response::Continue
     }
 }

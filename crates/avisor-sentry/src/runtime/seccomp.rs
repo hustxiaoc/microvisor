@@ -370,6 +370,20 @@ pub enum Response {
     Continue,
 }
 
+impl Response {
+    /// Whether this response interrupted the guest so a trusted child-side
+    /// trampoline can perform the real operation.
+    ///
+    /// The memory-materialization paths (`mmap`/`mprotect`/`mremap` staging)
+    /// signal acceptance with `EINTR`; the trampoline then replaces the saved
+    /// return value with the real result. This is therefore the Sentry's only
+    /// synchronous success signal for those paths, and the point at which it
+    /// records the mapping in the address-space model.
+    pub fn is_staged(&self) -> bool {
+        matches!(self, Self::ReturnErrno(e) if *e == avisor_abi::errno::EINTR)
+    }
+}
+
 /// Answer a previously received notification.
 ///
 /// # Errors

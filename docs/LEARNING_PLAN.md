@@ -1174,6 +1174,17 @@ cancellation behavior.
 
 ---
 
+## Post-Stage-25 Groundwork: Address-Space Model
+
+Checkpoint/restore needs the Sentry to describe an address space before it can
+move one. The first increment is implemented: a descriptive VMA table inside
+`AddressSpace` (formerly `ToyMemory`), heap-growth zeroing that matches
+Linux's unmap-above-the-break behavior, and bookkeeping for every materialized
+`mmap`/`mprotect`/`mremap`/shared mapping. Design record:
+[`docs/design/address-space-model.md`](design/address-space-model.md).
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

@@ -270,10 +270,10 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `writev` | 20 | ✅ | Pipe writes gather copied iovecs and use the Stage 14 reactor with aggregate `PIPE_BUF` atomicity; inherited host fds use one host write. |
 | `fstat` | 5 | ✅ | Supervisor `fstat`s its own fd (0–2) and copies the 144-byte `struct stat` into the child. Landed early because glibc stdio requires it. |
 | `newfstatat` | 262 | 🟡 | Only `AT_EMPTY_PATH` with an empty path (= `fstat`). Path resolution is Stage 2. |
-| `brk` | 12 | ✅ | Virtualized by the `BrkTracker` over the pre-mapped brk arena; follows the kernel contract (returns current break on failure, never errno). |
-| `mmap` | 9 | 🟡 | Anonymous mappings and Gofer-backed file snapshots use a sparse 4 GiB pre-mapped arena. `MAP_FIXED` overlays and executable mappings work through a trusted child trampoline. |
-| `munmap` | 11 | 🟡 | Lengths are rounded up to whole pages as on Linux. Arena ranges are virtual frees with free-list coalescing; non-arena ranges 🔁 CONTINUE; partial arena overlaps return `EINVAL`. |
-| `mprotect` | 10 | 🔁 | CONTINUE: the sandbox owns the real VMA, and the host validates alignment/ranges/permissions. Executable anonymous pages support JIT runtimes. |
+| `brk` | 12 | ✅ | Virtualized by the `BrkTracker` over the pre-mapped brk arena; follows the kernel contract (returns current break on failure, never errno). Growth explicitly zeroes the newly exposed pages, matching Linux's unmap-above-the-break behavior across a shrink/re-grow. |
+| `mmap` | 9 | 🟡 | Anonymous mappings and Gofer-backed file snapshots use a sparse 4 GiB pre-mapped arena. `MAP_FIXED` overlays and executable mappings work through a trusted child trampoline. Each accepted mapping is recorded in the Sentry's VMA table (range, protection, backing) — the model a checkpoint will export. |
+| `munmap` | 11 | 🟡 | Lengths are rounded up to whole pages as on Linux. Arena ranges are virtual frees with free-list coalescing, and the VMA table drops or splits the affected records; non-arena ranges 🔁 CONTINUE; partial arena overlaps return `EINVAL`. |
+| `mprotect` | 10 | 🔁 | CONTINUE: the sandbox owns the real VMA, and the host validates alignment/ranges/permissions. Executable anonymous pages support JIT runtimes. The Sentry records the requested protection in its VMA table for checkpointing (the record is optimistic; the host remains the enforcer). |
 | `futex` | 202 | 🔁 | Native wait/wake on the sandbox tasks' real shared address space; required by dynamically linked glibc startup. |
 | `exit`, `exit_group` | 60, 231 | 🔁 | Must end the calling thread/process; CONTINUE. Stage 4 keeps CONTINUE but adds exit-status virtualization. |
 | `arch_prctl` | 158 | 🔁 | `ARCH_SET_FS` installs TLS in the calling thread — cannot be done remotely. |
@@ -319,8 +319,9 @@ identity, Unix-socket namespace, netstack, and pending-syscall reactor.
   Stage 4 made children real, so the race is real — handlers that
   validate-then-use a buffer are exposed. gVisor answers with
   `HostMemory` copying rules.
-- **Arenas never shrink**: `munmap` in the arena updates only the free
-  list; pages stay mapped. Toy scope, documented in `sentry::mem`.
+- **Arenas never shrink**: `munmap` in the arena updates the free list and the
+  Sentry's descriptive VMA table; host pages stay mapped. Toy scope, documented
+  in [`design/address-space-model.md`](design/address-space-model.md).
 - **Grandchild lifetime**: catchable CLI signals trigger process-group cleanup.
   `SIGKILL` of the supervisor does not guarantee descendant cleanup.
 - **rlimits are a stored fiction** (Stage 5): get/set round-trips work;

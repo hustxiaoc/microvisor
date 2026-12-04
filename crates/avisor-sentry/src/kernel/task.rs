@@ -5,9 +5,9 @@
 //! programs*, and the model splits along the lines gVisor draws in
 //! [`pkg/sentry/kernel`](https://github.com/google/gvisor/tree/master/pkg/sentry/kernel):
 //!
-//! - A **Process** is a Linux `mm + files + sighand` bundle: the toy memory
+//! - A **Process** is a Linux `mm + files + sighand` bundle: the address-space
 //!   model, the virtual fd table, and the virtual signal state. Processes
-//!   are the unit of sharing: `clone(CLONE_VM)` shares the memory model,
+//!   are the unit of sharing: `clone(CLONE_VM)` shares the address space,
 //!   `clone(CLONE_FILES)` the fd table, `clone(CLONE_SIGHAND)` the signal
 //!   table. Non-shared parts are deep-copied at fork time.
 //! - A **Task** is one schedulable thread: a real host tid used only by the
@@ -39,7 +39,7 @@ use avisor_abi::signal::{NSIG, SigAction, SigSet, sigaddset, sigdelset, sigismem
 
 use crate::fs::FdTable;
 use crate::loader::LoadPlan;
-use crate::mem::ToyMemory;
+use crate::mem::AddressSpace;
 
 /// One process-owned POSIX timer created by `timer_create(2)`.
 ///
@@ -151,8 +151,8 @@ impl Creds {
 /// `mem` ↔ `mm_struct`, `files` ↔ `files_struct`, `signals` ↔
 /// `sighand_struct` + signal state.
 pub struct Process {
-    /// The toy memory model for this address space (`CLONE_VM` shareable).
-    pub mem: Mutex<ToyMemory>,
+    /// The address-space model for this process (`CLONE_VM` shareable).
+    pub mem: Mutex<AddressSpace>,
     /// The virtual fd table and cwd (`CLONE_FILES` shareable).
     pub files: Mutex<FdTable>,
     /// The virtual signal tables (`CLONE_SIGHAND` shareable).
@@ -197,7 +197,7 @@ impl Process {
         creds: Creds,
     ) -> Arc<Self> {
         Arc::new(Self {
-            mem: Mutex::new(ToyMemory::from_plan(plan)),
+            mem: Mutex::new(AddressSpace::from_plan(plan)),
             files: Mutex::new(files),
             signals: Mutex::new(SignalState::default()),
             exe: Mutex::new(exe),
@@ -215,15 +215,7 @@ impl Process {
     /// task, which is registered at spawn). The arenas use the standard
     /// constants so memory syscalls behave sanely.
     pub fn fallback() -> Arc<Self> {
-        use crate::loader::{BRK_ARENA_LEN, DYN_LOAD_BASE, MMAP_ARENA_BASE, MMAP_ARENA_LEN};
-        use crate::mem::{BrkTracker, Range};
-        let mem = ToyMemory {
-            brk: BrkTracker::new(DYN_LOAD_BASE, BRK_ARENA_LEN),
-            mmap_arena: crate::mem::Arena::new(Range {
-                start: MMAP_ARENA_BASE,
-                len: MMAP_ARENA_LEN,
-            }),
-        };
+        let mem = AddressSpace::standalone();
         Arc::new(Self {
             mem: Mutex::new(mem),
             files: Mutex::new(FdTable::new(&[])),
