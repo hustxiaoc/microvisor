@@ -39,6 +39,7 @@ use crate::fs::{
 use crate::handlers::Kernel;
 use crate::pollables::{PendingPoll, fd_readiness, signalfd_mask_ready};
 use crate::reactor::PendingSyscall;
+use crate::signal::WaitMaskSwap;
 use crate::task::Task;
 use crate::seccomp::Response;
 use crate::trace;
@@ -230,7 +231,8 @@ impl UnixBinding {
 /// The guest fd sets are copied and translated into pollfds during initial
 /// dispatch. The reactor retains the translation tags and output pointers so
 /// completion can rebuild the three Linux fd-set bitmaps without retaining a
-/// syscall worker stack.
+/// syscall worker stack. `pselect6` with a non-NULL sigmask carries its
+/// temporary-mask guard (Stage 24); plain `select` carries `None`.
 pub struct PendingSelect {
     task: std::sync::Arc<Task>,
     fds: Vec<socket::PollFd>,
@@ -238,6 +240,8 @@ pub struct PendingSelect {
     sets: SelectSets,
     nbytes: usize,
     deadline: Option<Instant>,
+    // Boxed to keep the PendingSyscall enum small (clippy::result_large_err).
+    mask_swap: Option<Box<WaitMaskSwap>>,
 }
 
 /// Deferred state for a blocking `accept(2)` or `accept4(2)`.
@@ -507,6 +511,14 @@ impl PendingSelect {
         self.task.real_tid
     }
 
+    /// Restore a swapped-in temporary wait mask before a non-signal
+    /// completion (readiness, timeout, error); a no-op for plain `select`.
+    fn restore_mask(&self) {
+        if let Some(swap) = &self.mask_swap {
+            swap.restore();
+        }
+    }
+
     /// Check select readiness, timeout, and signal interruption once.
     ///
     /// Readiness wins over a simultaneously pending signal. Timeout
@@ -515,18 +527,31 @@ impl PendingSelect {
     pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         let mut fds = self.fds.clone();
         match kernel.poll_fds_snapshot(&self.task, &mut fds) {
-            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
-            Ok(ready) if ready > 0 => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
-            ).await),
-            Ok(_) if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
-            ),
-            Ok(_) if timeout_zero(&self.deadline) => Some(crate::signal::deliver_on_answer(
-                &self.task,
-                complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
-            ).await),
+            Err(response) => {
+                self.restore_mask();
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
+            Ok(ready) if ready > 0 => {
+                self.restore_mask();
+                Some(crate::signal::deliver_on_answer(
+                    &self.task,
+                    complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
+                ).await)
+            }
+            // See PendingPoll::poll for the deferred-restore protocol.
+            Ok(_) if crate::signal::deliverable_pending(&self.task) => match &self.mask_swap {
+                Some(swap) => swap.interrupt().await,
+                None => Some(
+                    crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
+                ),
+            },
+            Ok(_) if timeout_zero(&self.deadline) => {
+                self.restore_mask();
+                Some(crate::signal::deliver_on_answer(
+                    &self.task,
+                    complete_select(&self.task, &fds, &self.tags, self.sets, self.nbytes),
+                ).await)
+            }
             Ok(_) => None,
         }
     }
@@ -2677,18 +2702,20 @@ impl Kernel {
         } else {
             Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
         };
-        self.poll_common(t, fds_ptr, nfds, deadline)
+        self.poll_common(t, fds_ptr, nfds, deadline, None)
     }
 
     /// `ppoll(fds, nfds, timeout_ts, sigmask, sigsetsize)` — `man 2 ppoll`.
-    /// The signal mask is ignored (documented: signal delivery is Stage 4).
+    /// A non-NULL sigmask is swapped in as the thread's temporary blocked
+    /// set for the duration of the wait and restored on every exit path
+    /// (Stage 24, mirroring the kernel's `set_user_sigmask`).
     pub(crate) fn sys_ppoll(
         &self,
         t: std::sync::Arc<Task>,
         fds_ptr: u64,
         nfds: u64,
         ts_ptr: u64,
-        _sigmask: u64,
+        sigmask: crate::signal::SigmaskArg,
     ) -> Result<Response, PendingSyscall> {
         let deadline = if ts_ptr == 0 {
             None
@@ -2705,7 +2732,12 @@ impl Kernel {
                 Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
             }
         };
-        self.poll_common(t, fds_ptr, nfds, deadline)
+        let mask_swap = match crate::signal::parse_wait_sigmask(&t, sigmask) {
+            Ok(Some(mask)) => Some(Box::new(WaitMaskSwap::install(std::sync::Arc::clone(&t), mask))),
+            Ok(None) => None,
+            Err(errno) => return Ok(Response::ReturnErrno(errno)),
+        };
+        self.poll_common(t, fds_ptr, nfds, deadline, mask_swap)
     }
 
     /// The shared poll implementation: snapshot readiness, and if nothing is
@@ -2717,6 +2749,7 @@ impl Kernel {
         fds_ptr: u64,
         nfds: u64,
         deadline: Option<Instant>,
+        mask_swap: Option<Box<WaitMaskSwap>>,
     ) -> Result<Response, PendingSyscall> {
         if nfds > 1024 {
             return Ok(Response::ReturnErrno(errno::EINVAL));
@@ -2728,6 +2761,11 @@ impl Kernel {
         let mut fds = socket::parse_pollfds(&bytes);
         match self.poll_fds_snapshot(&t, &mut fds) {
             Ok(ready) if ready > 0 || timeout_zero(&deadline) => {
+                // Restore before the dispatch wrapper's deliver_on_answer so
+                // signal deliverability is evaluated under the original mask.
+                if let Some(swap) = &mask_swap {
+                    swap.restore();
+                }
                 let out = socket::serialize_pollfds(&fds);
                 Ok(match child_mem::write(t.mem_pid(), fds_ptr, &out) {
                     Ok(()) => Response::ReturnValue(ready as i64),
@@ -2739,6 +2777,7 @@ impl Kernel {
                 fds_ptr,
                 fds,
                 deadline,
+                mask_swap,
             })),
             Err(response) => Ok(response),
         }
@@ -2817,8 +2856,10 @@ impl Kernel {
     /// `man 2 select`. The three fd_sets are translated onto the shared
     /// pollfd readiness loop and translated back: `POLLIN`/errors mark the
     /// read set, `POLLOUT` the write set; the except set is never reported
-    /// (no OOB data exists in the sandbox — documented). `pselect6`'s
-    /// sigmask is ignored, the same caveat as `ppoll`.
+    /// (no OOB data exists in the sandbox — documented). `pselect6`'s sixth
+    /// argument points to a `{ sigset_t *ss, size_t ss_len }` pair whose
+    /// mask is swapped in for the duration of the wait (Stage 24); plain
+    /// `select` ignores it.
     pub(crate) fn sys_select(
         &self,
         t: std::sync::Arc<Task>,
@@ -2826,6 +2867,7 @@ impl Kernel {
         sets: SelectSets,
         timeout: u64,
         pselect: bool,
+        sig_pair: u64,
     ) -> Result<Response, PendingSyscall> {
         if nfds > 1024 {
             return Ok(Response::ReturnErrno(errno::EINVAL));
@@ -2847,6 +2889,20 @@ impl Kernel {
         let deadline = match select_deadline(&t, timeout, pselect) {
             Ok(d) => d,
             Err(e) => return Ok(Response::ReturnErrno(e)),
+        };
+        // pselect6's sigmask argument is a pointer to the {ss, ss_len} pair;
+        // a NULL outer pointer means no swap (glibc passes exactly that for
+        // a NULL sigmask).
+        let mask_swap = if pselect {
+            match parse_pselect6_sigmask(&t, sig_pair) {
+                Ok(Some(mask)) => {
+                    Some(Box::new(WaitMaskSwap::install(std::sync::Arc::clone(&t), mask)))
+                }
+                Ok(None) => None,
+                Err(errno) => return Ok(Response::ReturnErrno(errno)),
+            }
+        } else {
+            None
         };
 
         // One pollfd per watched bit, tagged with its set so revents can be
@@ -2872,6 +2928,11 @@ impl Kernel {
 
         match self.poll_fds_snapshot(&t, &mut fds) {
             Ok(ready) if ready > 0 || timeout_zero(&deadline) => {
+                // Restore before the dispatch wrapper's deliver_on_answer so
+                // signal deliverability is evaluated under the original mask.
+                if let Some(swap) = &mask_swap {
+                    swap.restore();
+                }
                 Ok(complete_select(&t, &fds, &tags, sets, nbytes))
             }
             Ok(_) => Err(PendingSyscall::Select(PendingSelect {
@@ -2881,6 +2942,7 @@ impl Kernel {
                 sets,
                 nbytes,
                 deadline,
+                mask_swap,
             })),
             Err(response) => Ok(response),
         }
@@ -3202,6 +3264,25 @@ fn select_deadline(t: &Task, ptr: u64, pselect: bool) -> Result<Option<Instant>,
         Duration::new(sec as u64, (frac as u32) * 1000)
     };
     Ok(Some(Instant::now() + dur))
+}
+
+/// Unmarshal `pselect6`'s sixth argument: a pointer to
+/// `{ sigset_t *ss, size_t ss_len }` (glibc passes NULL when the caller's
+/// sigmask is NULL). The pair's contents then follow the shared
+/// `set_user_sigmask` rules in [`crate::signal::parse_wait_sigmask`]: a NULL
+/// inner pointer with a nonzero length is `EINVAL`, a wrong length is
+/// `EINVAL`, and an unreadable pointer — outer or inner — is `EFAULT`.
+fn parse_pselect6_sigmask(
+    t: &Task,
+    ptr: u64,
+) -> Result<Option<avisor_abi::signal::SigSet>, i32> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let b = child_mem::read(t.mem_pid(), ptr, 16).map_err(|e| errno_of(&e))?;
+    let ss = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let ss_len = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    crate::signal::parse_wait_sigmask(t, crate::signal::SigmaskArg { ptr: ss, size: ss_len })
 }
 
 /// errno passthrough helper (same rule as handlers.rs).

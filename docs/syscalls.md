@@ -14,6 +14,22 @@ Legend:
 - ⬜ **planned** — not trapped yet or refused with `ENOSYS`
 - ⛔ **refused by design** — deliberately `ENOSYS`/`EPERM`, with the reason recorded
 
+## Stage 24 coverage (additions)
+
+| Syscall | x86_64 nr | Status | Notes |
+|---|---|---|---|
+| `ppoll` | 271 | ✅ | The temporary signal mask is validated (`EINVAL`/`EFAULT`, NULL mask ignores `sigsetsize`), swapped in for the wait, and restored on readiness, timeout, error, cancellation, and signal interruption — matching the kernel's `set_user_sigmask`/`restore_user_sigmask`. |
+| `pselect6` | 270 | ✅ | Same mask protocol via the `{ss, ss_len}` pair argument; destructive fd-set output semantics unchanged. |
+| `epoll_pwait` | 281 | ✅ | Same mask protocol over `epoll_wait`'s readiness core. |
+| `epoll_pwait2` | 441 | ✅ | New: `epoll_pwait` with a relative timespec timeout (kernel 5.11+), same mask protocol. |
+| `rt_sigsuspend` | 130 | 🟡 | Mask restore timing corrected to the kernel's `TIF_RESTORE_SIGMASK` protocol: the woken handler runs under the *temporary* mask and the original mask is reinstalled at the handler's `rt_sigreturn` (a per-thread LIFO stack, so nested handlers restore in order). |
+
+Signal-interrupted waits follow the native ordering exactly: the delivery
+decision runs under the temporary mask (a signal it unblocks wakes the wait
+with `EINTR`; one it blocks does not), readiness and timeouts restore the
+original mask before the answer, and a woken handler executes under the
+temporary mask with the restore landing at `rt_sigreturn`.
+
 ## Stage 18 coverage (additions)
 
 | Syscall | x86_64 nr | Status | Notes |
@@ -89,16 +105,16 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 
 | Syscall | x86_64 nr | Status | Notes |
 |---|---|---|---|
-| `poll`, `ppoll` | 7, 271 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; virtual pipes and inherited host fds verified; `ppoll` temporary signal mask ignored. |
-| `epoll_wait`, `epoll_pwait` | 232, 281 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; level, approximate edge, and one-shot bookkeeping retained; `epoll_pwait` temporary signal mask ignored. |
-| `select`, `pselect6` | 23, 270 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; destructive read/write/except fd-set outputs preserved; except-set/OOB data unsupported; `pselect6` temporary signal mask ignored. |
+| `poll`, `ppoll` | 7, 271 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; virtual pipes and inherited host fds verified; `ppoll`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
+| `epoll_wait`, `epoll_pwait` | 232, 281 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; level, approximate edge, and one-shot bookkeeping retained; `epoll_pwait`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
+| `select`, `pselect6` | 23, 270 | 🟡 | Immediate readiness snapshot or pending-reactor continuation; destructive read/write/except fd-set outputs preserved; except-set/OOB data unsupported; `pselect6`'s temporary signal mask is swapped and restored per the Stage 24 protocol. |
 | `accept`, `accept4` | 43, 288 | ✅ | Blocking waits use a pending-reactor continuation; nonblocking listeners return immediate `EAGAIN`; accepted-fd flags and optional peer-address output are preserved. |
 | `connect` | 42 | ✅ | Blocking TCP handshakes use a pending-reactor continuation with signal interruption and a 20-second cap; nonblocking sockets return immediate `EINPROGRESS`. UDP connect remains local bookkeeping. |
 | socket `read`, `recvfrom`, `recvmsg` | 0, 45, 47 | 🟡 | Blocking TCP/UDP receives use a pending-reactor continuation; TCP EOF, UDP source addresses, copied `recvmsg` iovecs, `O_NONBLOCK`, and `MSG_DONTWAIT` are preserved; ancillary data remains unsupported. |
 | socket `write`, `sendto`, `sendmsg` | 1, 44, 46 | 🟡 | Blocking TCP/UDP sends use a pending-reactor continuation with copied payloads; TCP partial writes, UDP datagram atomicity, `O_NONBLOCK`, and `MSG_DONTWAIT` are preserved; ancillary data and payload copies above 16 MiB remain unsupported. |
 | pipe `read`, `readv`, `write`, `writev` | 0, 19, 1, 20 | ✅ | Empty reads and full writes use pending-reactor continuations; copied `readv` output plans, copied `writev` payloads, `O_NONBLOCK`, EOF, `SIGPIPE`/`EPIPE`, partial large writes, and aggregate 4096-byte `PIPE_BUF` atomicity are preserved. |
 | eventfd/timerfd/signalfd `read`/`readv`, eventfd `write`/`writev` | 0, 19, 1, 20 | 🟡 | Supported blocking waits use typed reactor continuations; eventfd `readv` scatters an eight-byte record, while timerfd/signalfd require the complete record in iovec 0. Zero iovecs return 0; native nonempty eventfd `writev` returns `EINVAL`. `EFD_SEMAPHORE`, overflow-write wakeups, lazy timer expiration, one pending signal per signalfd read, copy-before-consume, `O_NONBLOCK`, and `EINTR` are preserved. |
-| `rt_sigsuspend` | 130 | 🟡 | Temporary-mask waits use a cleanup-safe pending-reactor continuation; signal wakeup returns `EINTR`, restores the old mask at delivery, and synthesizes SIGCHLD from host zombies. Signal masks remain process-wide rather than native per-thread state. |
+| `rt_sigsuspend` | 130 | 🟡 | Temporary-mask waits use a cleanup-safe pending-reactor continuation; signal wakeup returns `EINTR` and restores the old mask at the woken handler's `rt_sigreturn` (Stage 24 timing), and synthesizes SIGCHLD from host zombies. Masks are per-thread (Stage 17). |
 | `getitimer`, `setitimer` | 36, 38 | 🟡 | Process-scoped `ITIMER_REAL` uses sandbox monotonic deadlines and queues `SIGALRM` from the reactor, interrupting blocked continuations. One-shot and periodic reloads are supported; CPU-time timers return `EINVAL`. |
 
 ## Stage 13 coverage (additions)
@@ -162,7 +178,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `fsync`, `fdatasync`, `syncfs` | 74, 75, 306 | ✅ | Fid sync via `Tfsync`; `syncfs` is a global `sync(2)`. |
 | `statx` | 332 | 🟡 | `STATX_BASIC_STATS` only (no btime/attributes); `AT_EMPTY_PATH` works. |
 | `readv`, `pread64`, `pwrite64` | 19, 17, 18 | ✅ | Per-iovec reads with the kernel's short-read stop rule; blocking pipe `readv` uses the Stage 14 reactor with copied iovec metadata; positioned I/O is native to 9P. |
-| `select`, `pselect6` | 23, 270 | 🟡 | Shares the pollfd readiness core; except-set never reported; sigmask ignored. |
+| `select`, `pselect6` | 23, 270 | 🟡 | Shares the pollfd readiness core; except-set never reported; `pselect6` sigmask swapped per the Stage 24 protocol. |
 | `mremap` | 25 | 🟡 | Arena only: shrink in place, grow into adjacent free range, `MREMAP_MAYMOVE` relocates; no `MREMAP_FIXED`. |
 | `memfd_create` | 319 | 🟡 | Anonymous writable MemFile; no hugetlb, no seals. |
 | `uname` | 63 | ✅ | Virtual utsname; nodename/domainname from the container identity since Stage 16 (was `sandbox`/empty). |
@@ -197,7 +213,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `rt_sigsuspend`, `sigaltstack` | 130, 131 | 🟡 | Suspend uses the Stage 14 reactor with old-mask restoration; alternate-stack metadata is stored but not used for delivery. |
 | `pipe`, `pipe2`, `dup`, `dup2`, `dup3`, `fcntl` | 22, 293, 32, 33, 292, 72 | 🟡 | Reference-counted pipe ends and Gofer descriptions across fork and dup; scalar and vectored blocking pipe I/O use the Stage 14 reactor with aggregate `PIPE_BUF` atomicity; inherited host descriptors preserve access/status flags; virtual status flags are per slot; no actual advisory locks. |
 | `eventfd2`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4` | 290, 283, 286, 287, 289 | 🟡 | Sentry counters, lazy expiry, and one pending signal per read; blocking eventfd reads/writes and timerfd/signalfd reads use the Stage 14 reactor; no complete timer clock/flag support. |
-| `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, inherited host descriptors preserve requested read/write readiness, `epoll_pwait` mask ignored. |
+| `epoll_create1`, `epoll_ctl`, `epoll_wait`, `epoll_pwait`, `accept4` | 291, 233, 232, 281, 288 | 🟡 | Level-triggered server verified; approximate edge tracking, one-shot supported, inherited host descriptors preserve requested read/write readiness, `epoll_pwait` sigmask swapped per the Stage 24 protocol. |
 | `chdir`, `fchdir`, `getcwd`, `umask`, `ioctl` | 80, 81, 79, 95, 16 | 🟡 | Virtual cwd and umask; narrow ioctl subset. |
 | `/proc` and `/sys` through `openat`, `read`, `fstat`, `readlinkat`, `getdents64` | 257, 0, 5, 267, 217 | 🟡 | Synthetic read-only files; `/proc` enumerates namespace-local guest process leaders, excludes the managed launcher's reserved PID zero, and reports virtual PID/TGID/PPID/process-group fields. See the [Stage 19 design notes](design/stage-19-virtual-pid-namespace.md). |
 
@@ -220,7 +236,7 @@ by the Gofer's 9P layer / Landlock rights / `MS_RDONLY` pivot remount.
 | `setsockopt` | 54 | 🟡 | Accepted as no-ops (documented). |
 | `getsockopt` | 55 | 🟡 | `SO_ERROR` (async-connect channel, clears on read) and `SO_TYPE`; rest `ENOPROTOOPT`. |
 | `poll` | 7 | ✅ | Aggregates sockets (smoltcp readiness), files (always ready), stdio (native poll). |
-| `ppoll` | 271 | ✅ | Timespec timeout; sigmask ignored until Stage 4 signals. |
+| `ppoll` | 271 | ✅ | Timespec timeout; sigmask swapped and restored per the Stage 24 protocol. |
 
 ## Stage 2 coverage (additions)
 

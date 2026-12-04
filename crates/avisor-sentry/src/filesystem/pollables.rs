@@ -34,6 +34,7 @@ use crate::fs::{
 use crate::handlers::{errno_of, Kernel};
 use crate::reactor::PendingSyscall;
 use crate::seccomp::Response;
+use crate::signal::WaitMaskSwap;
 use crate::task::Task;
 use crate::trace;
 
@@ -533,17 +534,29 @@ enum PollableSnapshot {
 /// The pollfd array is copied from the guest during dispatch so the reactor
 /// never depends on the caller mutating it while blocked. Completion writes
 /// only the `revents` fields back, matching Linux's syscall contract.
+/// `ppoll` with a non-NULL sigmask carries its temporary-mask guard (Stage
+/// 24); plain `poll` carries `None`.
 pub struct PendingPoll {
     pub(crate) task: Arc<Task>,
     pub(crate) fds_ptr: u64,
     pub(crate) fds: Vec<avisor_abi::socket::PollFd>,
     pub(crate) deadline: Option<Instant>,
+    // Boxed to keep the PendingSyscall enum small (clippy::result_large_err).
+    pub(crate) mask_swap: Option<Box<WaitMaskSwap>>,
 }
 
 impl PendingPoll {
     /// Return the real task ID used to cancel this continuation after reap.
     pub fn tid(&self) -> i32 {
         self.task.real_tid
+    }
+
+    /// Restore a swapped-in temporary wait mask before a non-signal
+    /// completion (readiness, timeout, error); a no-op for plain `poll`.
+    fn restore_mask(&self) {
+        if let Some(swap) = &self.mask_swap {
+            swap.restore();
+        }
     }
 
     /// Check fd readiness, timeout, and signal interruption once.
@@ -553,8 +566,12 @@ impl PendingPoll {
     pub async fn poll(&self, kernel: &Kernel) -> Option<Response> {
         let mut fds = self.fds.clone();
         match kernel.poll_fds_snapshot(&self.task, &mut fds) {
-            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
+            Err(response) => {
+                self.restore_mask();
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
             Ok(ready) if ready > 0 => {
+                self.restore_mask();
                 let bytes = avisor_abi::socket::serialize_pollfds(&fds);
                 let response = match child_mem::write(self.task.mem_pid(), self.fds_ptr, &bytes) {
                     Ok(()) => Response::ReturnValue(ready as i64),
@@ -562,10 +579,18 @@ impl PendingPoll {
                 };
                 Some(crate::signal::deliver_on_answer(&self.task, response).await)
             }
-            Ok(_) if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
-            ),
+            // A signal deliverable under the *temporary* mask breaks the
+            // wait. With a swapped mask the restore is deferred to the
+            // delivery itself; `None` from `interrupt` means a signalfd
+            // read consumed the signal concurrently — keep waiting.
+            Ok(_) if crate::signal::deliverable_pending(&self.task) => match &self.mask_swap {
+                Some(swap) => swap.interrupt().await,
+                None => Some(
+                    crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
+                ),
+            },
             Ok(_) if deadline_expired(self.deadline) => {
+                self.restore_mask();
                 let bytes = avisor_abi::socket::serialize_pollfds(&fds);
                 let response = match child_mem::write(self.task.mem_pid(), self.fds_ptr, &bytes) {
                     Ok(()) => Response::ReturnValue(0),
@@ -578,17 +603,21 @@ impl PendingPoll {
     }
 }
 
-/// Deferred state for `epoll_wait(2)` and `epoll_pwait(2)`.
+/// Deferred state for `epoll_wait(2)`, `epoll_pwait(2)`, and
+/// `epoll_pwait2(2)`.
 ///
 /// The epoll interest set remains in the process fd table. The continuation
 /// stores only the output buffer, result cap, and deadline needed to repeat
-/// nonblocking readiness snapshots in the reactor.
+/// nonblocking readiness snapshots in the reactor, plus the temporary-mask
+/// guard when a `pwait` variant swapped one in (Stage 24).
 pub struct PendingEpollWait {
     task: Arc<Task>,
     epfd: i32,
     events_ptr: u64,
     maxevents: u64,
     deadline: Option<Instant>,
+    // Boxed to keep the PendingSyscall enum small (clippy::result_large_err).
+    mask_swap: Option<Box<WaitMaskSwap>>,
 }
 
 fn deadline_expired(deadline: Option<Instant>) -> bool {
@@ -599,6 +628,15 @@ impl PendingEpollWait {
     /// Return the real task ID used to cancel this continuation after reap.
     pub fn tid(&self) -> i32 {
         self.task.real_tid
+    }
+
+    /// Restore a swapped-in temporary wait mask before a non-signal
+    /// completion (readiness, timeout, error); a no-op for plain
+    /// `epoll_wait`.
+    fn restore_mask(&self) {
+        if let Some(swap) = &self.mask_swap {
+            swap.restore();
+        }
     }
 
     /// Check epoll readiness, timeout, and signal interruption once.
@@ -613,14 +651,27 @@ impl PendingEpollWait {
             self.events_ptr,
             self.maxevents,
         ) {
-            Err(response) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
-            Ok(Some(response)) => Some(crate::signal::deliver_on_answer(&self.task, response).await),
-            Ok(None) if crate::signal::deliverable_pending(&self.task) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
-            ),
-            Ok(None) if deadline_expired(self.deadline) => Some(
-                crate::signal::deliver_on_answer(&self.task, Response::ReturnValue(0)).await,
-            ),
+            Err(response) => {
+                self.restore_mask();
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
+            Ok(Some(response)) => {
+                self.restore_mask();
+                Some(crate::signal::deliver_on_answer(&self.task, response).await)
+            }
+            // See PendingPoll::poll for the deferred-restore protocol.
+            Ok(None) if crate::signal::deliverable_pending(&self.task) => match &self.mask_swap {
+                Some(swap) => swap.interrupt().await,
+                None => Some(
+                    crate::signal::deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await,
+                ),
+            },
+            Ok(None) if deadline_expired(self.deadline) => {
+                self.restore_mask();
+                Some(
+                    crate::signal::deliver_on_answer(&self.task, Response::ReturnValue(0)).await,
+                )
+            }
             Ok(None) => None,
         }
     }
@@ -3182,6 +3233,87 @@ pub fn sys_epoll_wait(
     maxevents: u64,
     timeout_ms: i32,
 ) -> Result<Response, PendingSyscall> {
+    epoll_wait_core(
+        k,
+        t,
+        epfd,
+        events_ptr,
+        maxevents,
+        ms_deadline(timeout_ms),
+        // epoll_wait takes no sigmask: the NULL/0 pair means "no swap".
+        crate::signal::SigmaskArg { ptr: 0, size: 0 },
+    )
+}
+
+/// `epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask, sigsetsize)` —
+/// `man 2 epoll_pwait`. `epoll_wait` with a temporary signal mask installed
+/// for the duration of the wait (Stage 24).
+pub fn sys_epoll_pwait(
+    k: &Kernel,
+    t: Arc<Task>,
+    epfd: u64,
+    events_ptr: u64,
+    maxevents: u64,
+    timeout_ms: i32,
+    sigmask: crate::signal::SigmaskArg,
+) -> Result<Response, PendingSyscall> {
+    epoll_wait_core(k, t, epfd, events_ptr, maxevents, ms_deadline(timeout_ms), sigmask)
+}
+
+/// `epoll_pwait2(epfd, events, maxevents, timeout_ts, sigmask, sigsetsize)` —
+/// `man 2 epoll_pwait2` (kernel 5.11+). `epoll_pwait` with a relative
+/// timespec timeout pointer instead of a milliseconds `int`.
+pub fn sys_epoll_pwait2(
+    k: &Kernel,
+    t: Arc<Task>,
+    epfd: u64,
+    events_ptr: u64,
+    maxevents: u64,
+    ts_ptr: u64,
+    sigmask: crate::signal::SigmaskArg,
+) -> Result<Response, PendingSyscall> {
+    let deadline = if ts_ptr == 0 {
+        None
+    } else {
+        match child_mem::read(t.mem_pid(), ts_ptr, 16) {
+            Ok(b) => {
+                let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                    return Ok(Response::ReturnErrno(errno::EINVAL));
+                }
+                Some(Instant::now() + Duration::new(sec as u64, nsec as u32))
+            }
+            Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
+        }
+    };
+    epoll_wait_core(k, t, epfd, events_ptr, maxevents, deadline, sigmask)
+}
+
+/// The deadline for a millisecond timeout argument: negative means forever.
+fn ms_deadline(timeout_ms: i32) -> Option<Instant> {
+    if timeout_ms < 0 {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+    }
+}
+
+/// The shared epoll wait implementation after timeout decoding: one
+/// readiness snapshot, then either an immediate answer or a reactor
+/// continuation. The sigmask pair is validated and, when non-NULL, swapped
+/// in before the first snapshot — the kernel's `set_user_sigmask` ordering —
+/// and restored on every non-parked exit; the parked continuation owns the
+/// guard from there (Stage 24).
+fn epoll_wait_core(
+    k: &Kernel,
+    t: Arc<Task>,
+    epfd: u64,
+    events_ptr: u64,
+    maxevents: u64,
+    deadline: Option<Instant>,
+    sigmask: crate::signal::SigmaskArg,
+) -> Result<Response, PendingSyscall> {
     let epfd = epfd as u32 as i32;
     // Native epoll_wait rejects only maxevents <= 0; there is no upper
     // bound (redis passes maxclients+128, far above the old 1024 teaching
@@ -3190,21 +3322,37 @@ pub fn sys_epoll_wait(
     if maxevents == 0 {
         return Ok(Response::ReturnErrno(errno::EINVAL));
     }
-    let deadline = if timeout_ms < 0 {
-        None
-    } else {
-        Some(Instant::now() + Duration::from_millis(timeout_ms as u64))
+    let mask_swap = match crate::signal::parse_wait_sigmask(&t, sigmask) {
+        Ok(Some(mask)) => Some(Box::new(WaitMaskSwap::install(Arc::clone(&t), mask))),
+        Ok(None) => None,
+        Err(errno) => return Ok(Response::ReturnErrno(errno)),
     };
     match epoll_snapshot(k, &t, epfd, events_ptr, maxevents) {
-        Err(response) => Ok(response),
-        Ok(Some(response)) => Ok(response),
-        Ok(None) if timeout_ms == 0 => Ok(Response::ReturnValue(0)),
+        Err(response) => {
+            if let Some(swap) = &mask_swap {
+                swap.restore();
+            }
+            Ok(response)
+        }
+        Ok(Some(response)) => {
+            if let Some(swap) = &mask_swap {
+                swap.restore();
+            }
+            Ok(response)
+        }
+        Ok(None) if deadline_expired(deadline) => {
+            if let Some(swap) = &mask_swap {
+                swap.restore();
+            }
+            Ok(Response::ReturnValue(0))
+        }
         Ok(None) => Err(PendingSyscall::EpollWait(PendingEpollWait {
             task: t,
             epfd,
             events_ptr,
             maxevents,
             deadline,
+            mask_swap,
         })),
     }
 }

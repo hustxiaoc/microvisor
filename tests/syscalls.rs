@@ -2277,6 +2277,47 @@ fn stage14_sigsuspend_pending_reactor_prevents_worker_starvation() {
     assert_eq!(run_in_sandbox(&binary), native);
 }
 
+/// Stage 24: the p*-wait syscalls swap in a temporary signal mask for the
+/// wait and restore the original per-thread mask on every exit path —
+/// readiness, timeout, argument errors, and signal interruption (where the
+/// handler runs under the temporary mask and the restore lands at
+/// `rt_sigreturn`, matching the kernel's `TIF_RESTORE_SIGMASK` protocol).
+#[test]
+fn stage24_wait_sigmask_semantics() {
+    let Some(binary) = build_fixture("wait_sigmask") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        (
+            "ppoll eintr ok usr2_blocked=0\nppoll timeout ok\nppoll blocked ok\npselect eintr ok\nepoll_pwait eintr ok\nepoll_pwait2 eintr ok\nepoll_pwait2 timeout ok\nppoll ready ok\nsigmask validation ok\nwait sigmask ok\n".into(),
+            0
+        )
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
+/// Stage 24: a dozen masked waits (a mix of ppoll, pselect6, epoll_pwait,
+/// and epoll_pwait2) parked in the pending-syscall reactor must not starve
+/// unrelated trapped syscalls, and every waiter must wake with EINTR, run
+/// its handler, and observe the pre-wait mask restored.
+#[test]
+fn stage24_wait_sigmask_reactor_prevents_worker_starvation() {
+    let Some(binary) = build_fixture("wait_sigmask_reactor") else {
+        return;
+    };
+    let native = run_natively(&binary);
+    assert_eq!(
+        native,
+        (
+            "wait sigmask reactor ready\nwait sigmask reactor ok\n".into(),
+            0
+        )
+    );
+    assert_eq!(run_in_sandbox(&binary), native);
+}
+
 /// Stage 15: unnamed AF_UNIX stream pairs preserve native full-duplex,
 /// readiness, flags, dup/fork lifetime, EOF/EPIPE, and reactor behavior.
 #[test]

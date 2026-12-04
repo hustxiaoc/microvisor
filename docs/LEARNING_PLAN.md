@@ -1063,6 +1063,70 @@ image.
 
 ---
 
+## Stage 24 — Signal-Aware Wait Syscalls
+
+> ✅ Implemented and verified — learning document:
+> [`docs/stages/stage-24-signal-aware-waits.md`](stages/stage-24-signal-aware-waits.md);
+> design record:
+> [`docs/design/stage-24-signal-aware-waits.md`](design/stage-24-signal-aware-waits.md).
+
+Complete the Post-Stage-14 roadmap's "temporary wait masks" item: the
+`p*` wait syscalls now install the caller's sigmask for the duration of the
+wait and restore the original per-thread mask on every exit path, closing
+the unblock-then-wait race for sandboxed programs.
+
+**Concepts to learn**
+- The kernel's `set_user_sigmask`/`restore_user_sigmask` pair
+  (`fs/select.c`): argument validation (`EINVAL` for a wrong `sigsetsize`,
+  `EFAULT` for a bad pointer, NULL mask ignores the size), SIGKILL/SIGSTOP
+  sanitization, and `pselect6`'s `{ss, ss_len}` pair indirection.
+- The `TIF_RESTORE_SIGMASK` protocol: on signal interruption the delivery
+  decision *and* the handler run under the temporary mask; the original
+  mask is pre-loaded into `uc_sigmask` and reinstalled by `rt_sigreturn`.
+- Why readiness beats a simultaneously pending signal, and why a signal
+  blocked by the *temporary* mask must not interrupt the wait.
+- How a deferred restore maps onto a user-space kernel whose handler runs
+  inside a staged trampoline frame: a per-thread LIFO restore stack consumed
+  by the CONTINUE'd `rt_sigreturn` dispatch hook.
+
+**Implementation tasks**
+- [x] `signal::parse_wait_sigmask` + `SigmaskArg`: shared validation for
+      all four syscalls, native-verified on kernel 5.15.
+- [x] `signal::WaitMaskSwap`: the swap guard with three restore paths —
+      immediate (readiness/timeout/error), deferred-to-`rt_sigreturn`
+      (signal interruption, via the `suspend_restore` handshake and the
+      per-thread `sigreturn_restore` LIFO stack), and `Drop`
+      (cancellation/shutdown).
+- [x] Migrate `PendingPoll`, `PendingSelect`, `PendingEpollWait`, and
+      `PendingSignalSuspend` onto the guard; the reactor's existing
+      `deliverable_pending` checks evaluate against the swapped mask with no
+      reactor changes.
+- [x] Key the deferred-restore state per thread (the Stage 14 single slot
+      let concurrent masked waits in one process clobber each other).
+- [x] `epoll_pwait2` (nr 441): timespec-timeout variant sharing the epoll
+      wait core.
+- [x] Native-comparison fixture covering EINTR, timeout, blocked-signal,
+      readiness-beats-signal, in-handler mask observation, and argument
+      validation for all four syscalls.
+- [x] Reactor starvation regression: twelve masked waits across all four
+      syscalls parked past the worker-pool ceiling.
+
+**Milestone:** ✅ **PASSED** (2026-12-04) — `wait_sigmask` matches native
+Linux byte for byte on EINTR, timeout, mask restoration, in-handler mask
+observation, and `EINVAL`/`EFAULT` validation for `ppoll`, `pselect6`,
+`epoll_pwait`, and `epoll_pwait2`; `wait_sigmask_reactor` parks twelve
+masked waits beyond the eight-worker ceiling while an unrelated trapped
+`clock_gettime` stays fast, and every waiter wakes with `EINTR`, runs its
+handler, and observes the pre-wait mask restored.
+
+**Study material**
+- `man 2 ppoll`, `man 2 pselect6`, `man 2 epoll_pwait`, `man 2 sigsuspend`
+- Linux `fs/select.c` (`set_user_sigmask`, `restore_user_sigmask`),
+  `kernel/signal.c` (`set_restore_sigmask`, `sigmask_to_save`)
+- gVisor: `pkg/sentry/syscalls/linux/sys_poll.go` (`BlockAndSwap`)
+
+---
+
 ## Working Agreements for Every Stage
 
 1. **One subsystem at a time** — finish the milestone before starting the next stage.

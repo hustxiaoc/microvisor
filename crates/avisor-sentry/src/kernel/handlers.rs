@@ -236,6 +236,10 @@ impl Kernel {
 
         // A pending signal must not replace the real frame restore or exit.
         if nr == SYS_RT_SIGRETURN {
+            // The frame restore itself is always CONTINUEd, but a masked
+            // wait's deferred mask restore lands exactly here (the kernel
+            // applies uc_sigmask at sigreturn — Stage 24).
+            signal::restore_mask_at_sigreturn(&t);
             return DispatchResult::Immediate(Response::Continue);
         }
 
@@ -278,22 +282,46 @@ impl Kernel {
             let result = if nr == SYS_POLL {
                 self.sys_poll(std::sync::Arc::clone(&t), a[0], a[1], a[2] as i32)
             } else {
-                self.sys_ppoll(std::sync::Arc::clone(&t), a[0], a[1], a[2], a[3])
+                // ppoll: a[3] = sigmask, a[4] = sigsetsize (Stage 24).
+                let sigmask = signal::SigmaskArg { ptr: a[3], size: a[4] };
+                self.sys_ppoll(std::sync::Arc::clone(&t), a[0], a[1], a[2], sigmask)
             };
             return match result {
                 Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
         }
-        if matches!(nr, SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT) {
-            return match pollables::sys_epoll_wait(
-                self,
-                std::sync::Arc::clone(&t),
-                a[0],
-                a[1],
-                a[2],
-                a[3] as i32,
-            ) {
+        if matches!(nr, SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_EPOLL_PWAIT2) {
+            let result = match nr {
+                SYS_EPOLL_WAIT => pollables::sys_epoll_wait(
+                    self,
+                    std::sync::Arc::clone(&t),
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3] as i32,
+                ),
+                SYS_EPOLL_PWAIT => pollables::sys_epoll_pwait(
+                    self,
+                    std::sync::Arc::clone(&t),
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3] as i32,
+                    signal::SigmaskArg { ptr: a[4], size: a[5] },
+                ),
+                // epoll_pwait2: a[3] is a relative timespec pointer.
+                _ => pollables::sys_epoll_pwait2(
+                    self,
+                    std::sync::Arc::clone(&t),
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3],
+                    signal::SigmaskArg { ptr: a[4], size: a[5] },
+                ),
+            };
+            return match result {
                 Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
             };
@@ -310,6 +338,7 @@ impl Kernel {
                 sets,
                 a[4],
                 nr == SYS_PSELECT6,
+                a[5],
             ) {
                 Ok(response) => DispatchResult::Immediate(signal::deliver_on_answer(&t, response).await),
                 Err(pending) => DispatchResult::Pending(pending),
@@ -2805,6 +2834,7 @@ fn syscall_name(nr: i32) -> String {
         SYS_EPOLL_CTL => "epoll_ctl",
         SYS_EPOLL_WAIT => "epoll_wait",
         SYS_EPOLL_PWAIT => "epoll_pwait",
+        SYS_EPOLL_PWAIT2 => "epoll_pwait2",
         SYS_ACCEPT4 => "accept4",
         SYS_CLONE3 => "clone3",
         SYS_FSYNC => "fsync",

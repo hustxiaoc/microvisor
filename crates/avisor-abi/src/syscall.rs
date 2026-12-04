@@ -245,8 +245,12 @@ pub const SYS_EPOLL_CREATE: i32 = 213;
 pub const SYS_EPOLL_CTL: i32 = 233;
 /// `epoll_wait(epfd, events, maxevents, timeout)`.
 pub const SYS_EPOLL_WAIT: i32 = 232;
-/// `epoll_pwait(...)` — same as `epoll_wait` (sigmask ignored, like ppoll).
+/// `epoll_pwait(epfd, events, maxevents, timeout_ms, sigmask, sigsetsize)`
+/// — `epoll_wait` with a temporary signal mask (Stage 24).
 pub const SYS_EPOLL_PWAIT: i32 = 281;
+/// `epoll_pwait2(epfd, events, maxevents, timeout_ts, sigmask, sigsetsize)`
+/// — `epoll_pwait` with a relative timespec timeout (kernel 5.11+).
+pub const SYS_EPOLL_PWAIT2: i32 = 441;
 /// `eventfd2(initval, flags)`.
 pub const SYS_EVENTFD2: i32 = 290;
 /// `timerfd_create(clockid, flags)`.

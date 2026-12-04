@@ -155,7 +155,7 @@ and the reason. See `security-boundary.md` for the privilege analysis and
   free range when possible, `MREMAP_MAYMOVE` relocates via a child-memory
   copy; `MREMAP_FIXED` is refused.
 - **`select`/`pselect6` share the pollfd readiness core**; the except set is
-  never reported (no OOB data exists), and `pselect6`'s sigmask is ignored
-  (the `ppoll` caveat).
+  never reported (no OOB data exists), and `pselect6`'s sigmask is swapped
+  and restored per the Stage 24 protocol.
 - **`syncfs` is a global `sync(2)`** — honest enough for a single-root
   sandbox.

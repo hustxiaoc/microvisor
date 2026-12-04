@@ -43,6 +43,18 @@
 //! task spinning in userspace never yields; native delivery would interrupt
 //! it); RT signals coalesce instead of queueing; `SA_ONSTACK` and
 //! `SA_RESTART` are not implemented.
+//!
+//! ## Temporary wait masks (Stage 24)
+//!
+//! `ppoll`/`pselect6`/`epoll_pwait`/`epoll_pwait2` install a temporary
+//! per-thread mask for the duration of the wait, exactly like the kernel's
+//! `set_user_sigmask`/`restore_user_sigmask` pair (`fs/select.c`).
+//! [`parse_wait_sigmask`] owns the argument validation, [`WaitMaskSwap`]
+//! owns the swap-and-restore lifecycle (immediate, deferred-to-delivery,
+//! and `Drop` paths), and the poll-family reactor continuations call it —
+//! their existing `deliverable_pending` checks then evaluate against the
+//! temporary mask with no reactor changes. See
+//! `docs/design/stage-24-signal-aware-waits.md`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -424,16 +436,153 @@ pub fn sys_sigaltstack(k: &Kernel, t: &Task, ss: u64, old_ss: u64) -> Response {
     Response::ReturnValue(0)
 }
 
-/// Deferred state for an `rt_sigsuspend(2)` wait.
+// ---------------------------------------------------------------------------
+// Temporary wait masks (ppoll / pselect6 / epoll_pwait / epoll_pwait2)
+// ---------------------------------------------------------------------------
+
+/// The raw `sigmask`/`sigsetsize` argument pair of the p*-wait syscalls
+/// (`ppoll`, `epoll_pwait`, `epoll_pwait2`; `pselect6` unmarshals its
+/// `{ ss, ss_len }` pair into the same shape first).
+#[derive(Clone, Copy)]
+pub struct SigmaskArg {
+    /// Guest pointer to the 8-byte sigset; 0 means "no swap" (and then the
+    /// size is never examined — native-verified on kernel 5.15).
+    pub ptr: u64,
+    /// The `sigsetsize` argument; must be 8 when `ptr` is non-NULL.
+    pub size: u64,
+}
+
+/// Parse and validate the `sigmask`/`sigsetsize` argument pair shared by
+/// the p*-wait syscalls, mirroring the kernel's `set_user_sigmask`
+/// (`fs/select.c`).
 ///
-/// The temporary mask remains installed while seccomp keeps the guest task
-/// blocked. Successful delivery transfers restoration to
-/// [`deliver_on_answer`]; every non-delivery destruction path restores the
-/// old mask in [`Drop`].
-pub struct PendingSignalSuspend {
+/// Returns `Ok(None)` when no swap is requested (a NULL mask — the kernel
+/// ignores `sigsetsize` entirely in that case, native-verified on 5.15),
+/// `Ok(Some(mask))` with SIGKILL/SIGSTOP stripped (they can never be
+/// blocked), or the errno the syscall must fail with: `EINVAL` for a wrong
+/// `sigsetsize`, `EFAULT` for an unreadable mask pointer. Validation runs
+/// even when the wait would complete immediately, because the kernel
+/// performs it before waiting. `pselect6` callers first unmarshal its
+/// `{ sigset_t *ss, size_t ss_len }` pair and pass the two words here.
+pub fn parse_wait_sigmask(t: &Task, arg: SigmaskArg) -> Result<Option<SigSet>, i32> {
+    if arg.ptr == 0 {
+        return Ok(None);
+    }
+    if arg.size != SIGSET_SIZE {
+        return Err(errno::EINVAL);
+    }
+    let bytes = child_mem::read(t.mem_pid(), arg.ptr, SIGSET_SIZE).map_err(|e| errno_of(&e))?;
+    let mask = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    Ok(Some(sigdelset(sigdelset(mask, SIGKILL), SIGSTOP)))
+}
+
+/// A temporary signal-mask swap for one wait syscall (Stage 24).
+///
+/// Installed at dispatch, before the first readiness snapshot, so the swap
+/// is atomic with the wait from the guest's point of view (the kernel's
+/// `set_user_sigmask`). The guard then guarantees the original mask comes
+/// back on every exit path, mirroring `restore_user_sigmask`:
+///
+/// - readiness, timeout, and error completions call [`Self::restore`]
+///   before the answer is built, so the dispatch wrapper's
+///   [`deliver_on_answer`] evaluates signal deliverability under the
+///   *original* mask (readiness beats a signal the original mask blocks);
+/// - signal interruption goes through [`Self::interrupt`], which defers the
+///   restore past the delivery: the kernel pre-loads the handler frame's
+///   `uc_sigmask` with the pre-wait mask (`TIF_RESTORE_SIGMASK`), so the
+///   delivery *decision* and the handler itself run under the *temporary*
+///   mask, and the original mask comes back only when the handler's
+///   `rt_sigreturn` executes — the dispatch hook
+///   [`restore_mask_at_sigreturn`] applies it there;
+/// - every other destruction (reactor cancellation, task death, shutdown,
+///   registration failure) restores through [`Drop`].
+pub struct WaitMaskSwap {
     task: Arc<Task>,
     old_mask: SigSet,
-    cleanup_armed: AtomicBool,
+    armed: AtomicBool,
+}
+
+impl WaitMaskSwap {
+    /// Install `new_mask` as the task's blocked set, returning the guard
+    /// that restores the previous mask.
+    pub fn install(task: Arc<Task>, new_mask: SigSet) -> Self {
+        let old_mask = {
+            let mut signals = task.proc_.signals.lock().unwrap();
+            let old = signals.mask_of(task.real_tid);
+            signals.set_mask(task.real_tid, new_mask);
+            old
+        };
+        Self {
+            task,
+            old_mask,
+            armed: AtomicBool::new(true),
+        }
+    }
+
+    /// Restore the pre-wait mask immediately (readiness, timeout, and error
+    /// exits). Idempotent: only the first call has an effect.
+    pub fn restore(&self) {
+        if !self.armed.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mut signals = self.task.proc_.signals.lock().unwrap();
+        signals.set_mask(self.task.real_tid, self.old_mask);
+        signals.suspend_restore.remove(&self.task.real_tid);
+        signals.sigreturn_restore.remove(&self.task.real_tid);
+    }
+
+    /// Break the wait with `EINTR`, deferring the mask restore to the
+    /// waking handler's `rt_sigreturn` (the kernel's
+    /// `set_restore_sigmask`/`uc_sigmask` protocol): the delivery *decision*
+    /// and the handler itself run under the temporary mask, and the
+    /// original mask returns with the handler frame.
+    ///
+    /// Returns `Some(response)` when a handler was staged (the guard is
+    /// disarmed — `deliver_on_answer` moved the restore to the sigreturn
+    /// stack). Returns `None` when no handler was staged — the deliverable
+    /// signal was consumed concurrently (a signalfd read racing the reactor
+    /// sweep) or carries no handler — so the caller un-records the slot and
+    /// keeps waiting under the temporary mask rather than returning a
+    /// spurious `EINTR` with no staged handler.
+    pub async fn interrupt(&self) -> Option<Response> {
+        {
+            let mut signals = self.task.proc_.signals.lock().unwrap();
+            signals.suspend_restore.insert(self.task.real_tid, self.old_mask);
+        }
+        let response = deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await;
+        let delivered = {
+            let mut signals = self.task.proc_.signals.lock().unwrap();
+            signals.suspend_restore.remove(&self.task.real_tid).is_none()
+        };
+        if delivered {
+            // Delivery consumed the handshake slot and pushed the restore
+            // onto the sigreturn stack; Drop must not repeat it.
+            self.armed.store(false, Ordering::Release);
+            Some(response)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for WaitMaskSwap {
+    fn drop(&mut self) {
+        // Registration failure, invalid notification, task cancellation,
+        // and reactor shutdown all destroy the continuation without
+        // delivery; none may leave the thread's mask suspended.
+        self.restore();
+    }
+}
+
+/// Deferred state for an `rt_sigsuspend(2)` wait.
+///
+/// The temporary mask is owned by the shared [`WaitMaskSwap`] guard:
+/// successful delivery transfers restoration to [`deliver_on_answer`]
+/// through the guard's `interrupt`; every non-delivery destruction path
+/// restores the old mask through the guard's `Drop`.
+pub struct PendingSignalSuspend {
+    task: Arc<Task>,
+    swap: WaitMaskSwap,
 }
 
 impl PendingSignalSuspend {
@@ -449,48 +598,7 @@ impl PendingSignalSuspend {
         if !deliverable_pending(&self.task) {
             return None;
         }
-        {
-            let mut signals = self.task.proc_.signals.lock().unwrap();
-            signals.suspend_restore = Some((self.task.real_tid, self.old_mask));
-        }
-        let response = deliver_on_answer(&self.task, Response::ReturnErrno(errno::EINTR)).await;
-        let delivered = {
-            let mut signals = self.task.proc_.signals.lock().unwrap();
-            if signals.suspend_restore.is_none() {
-                true
-            } else {
-                // A concurrent signalfd read can consume the selected signal
-                // between the readiness check and delivery. Keep waiting
-                // under the temporary mask rather than returning a spurious
-                // EINTR with no staged handler.
-                signals.suspend_restore = None;
-                false
-            }
-        };
-        if delivered {
-            // Delivery consumed `suspend_restore` and restored the old mask.
-            // Disarming prevents Drop from repeating that transition.
-            self.cleanup_armed.store(false, Ordering::Release);
-            Some(response)
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for PendingSignalSuspend {
-    fn drop(&mut self) {
-        if !self.cleanup_armed.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        // Registration failure, invalid notification, task cancellation, and
-        // reactor shutdown all destroy the continuation without delivery.
-        // None may leave the thread's mask suspended.
-        let mut signals = self.task.proc_.signals.lock().unwrap();
-        signals.set_mask(self.task.real_tid, self.old_mask);
-        if signals.suspend_restore == Some((self.task.real_tid, self.old_mask)) {
-            signals.suspend_restore = None;
-        }
+        self.swap.interrupt().await
     }
 }
 
@@ -509,17 +617,8 @@ pub async fn sys_rt_sigsuspend(
         Ok(b) => u64::from_le_bytes(b[0..8].try_into().unwrap()) & !(u64::MAX << (NSIG - 1)),
         Err(e) => return Ok(Response::ReturnErrno(errno_of(&e))),
     };
-    let old_mask = {
-        let mut signals = t.proc_.signals.lock().unwrap();
-        let old = signals.mask_of(t.real_tid);
-        signals.set_mask(t.real_tid, new_mask);
-        old
-    };
-    let pending = PendingSignalSuspend {
-        task: t,
-        old_mask,
-        cleanup_armed: AtomicBool::new(true),
-    };
+    let swap = WaitMaskSwap::install(Arc::clone(&t), new_mask);
+    let pending = PendingSignalSuspend { task: t, swap };
     if let Some(response) = pending.poll(k).await {
         Ok(response)
     } else {
@@ -592,19 +691,6 @@ pub async fn deliver_on_answer(t: &Task, response: Response) -> Response {
         let signo = deliverable.trailing_zeros() as i32 + 1;
         (signo, signals.actions[signo as usize - 1])
     };
-    // A sigsuspend that woke for this delivery gets its old mask back now
-    // (POSIX: the restore happens after the handler runs — and the handler
-    // runs entirely inside the staged frame, so "at delivery" is the only
-    // hook we get).
-    {
-        let mut signals = t.proc_.signals.lock().unwrap();
-        if let Some((tid, old)) = signals.suspend_restore
-            && tid == t.real_tid
-        {
-            signals.suspend_restore = None;
-            signals.set_mask(tid, old);
-        }
-    }
     if action.handler <= SIG_IGN {
         let mut signals = t.proc_.signals.lock().unwrap();
         signals.clear_pending(t.real_tid, signo);
@@ -613,6 +699,20 @@ pub async fn deliver_on_answer(t: &Task, response: Response) -> Response {
             default_action(t, signo);
         }
         return response;
+    }
+    // A masked wait (sigsuspend or the Stage 24 p*-wait family) that woke
+    // for this delivery defers its mask restore past the handler: move the
+    // handshake entry onto the thread's sigreturn stack. The handler then
+    // runs under the *temporary* mask — the kernel's exact
+    // `TIF_RESTORE_SIGMASK`/`uc_sigmask` behavior — and
+    // `restore_mask_at_sigreturn` reinstalls the old mask when the handler
+    // returns. A stack (not a slot) because nested handlers restore in LIFO
+    // order, like kernel frames.
+    {
+        let mut signals = t.proc_.signals.lock().unwrap();
+        if let Some(old) = signals.suspend_restore.remove(&t.real_tid) {
+            signals.sigreturn_restore.entry(t.real_tid).or_default().push(old);
+        }
     }
     crate::exec::reserve_staging(t.real_tgid).await;
     // SA_RESETHAND: reset to SIG_DFL after delivery (one-shot).
@@ -635,6 +735,34 @@ pub async fn deliver_on_answer(t: &Task, response: Response) -> Response {
     match response {
         Response::Continue => Response::ReturnErrno(errno::EINTR),
         completed => completed,
+    }
+}
+
+/// Apply a masked wait's deferred mask restore at `rt_sigreturn(2)`.
+///
+/// The kernel pre-loads a woken wait's handler frame with the pre-wait mask
+/// in `uc_sigmask` (`sigmask_to_save()` under `TIF_RESTORE_SIGMASK`), so the
+/// handler runs under the *temporary* mask and the original mask comes back
+/// only when the handler's `rt_sigreturn` executes. Avisor's `rt_sigreturn`
+/// is CONTINUEd — the host kernel owns the real frame — so the virtual half
+/// of that contract lands here: the dispatch path calls this before
+/// continuing, and it pops the thread's deferred restore stack (LIFO, one
+/// entry per nested masked-wait delivery).
+pub fn restore_mask_at_sigreturn(t: &Task) {
+    let mut signals = t.proc_.signals.lock().unwrap();
+    let old = signals
+        .sigreturn_restore
+        .get_mut(&t.real_tid)
+        .and_then(Vec::pop);
+    if let Some(old) = old {
+        signals.set_mask(t.real_tid, old);
+    }
+    if signals
+        .sigreturn_restore
+        .get(&t.real_tid)
+        .is_some_and(Vec::is_empty)
+    {
+        signals.sigreturn_restore.remove(&t.real_tid);
     }
 }
 

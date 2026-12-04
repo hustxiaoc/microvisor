@@ -649,10 +649,28 @@ pub struct SignalState {
     pub pending_thread: BTreeMap<i32, SigSet>,
     /// `sigaltstack`: `(sp, size)` when an alternate stack is installed.
     pub altstack: Option<(u64, u64, i32)>,
-    /// `rt_sigsuspend` semantics: `(tid, mask)` to restore once the waking
-    /// signal has been delivered (Linux restores the old mask only *after*
-    /// the handler runs; `deliver_on_answer` applies this at delivery time).
-    pub suspend_restore: Option<(i32, SigSet)>,
+    /// Deferred mask restores for waits that swapped in a temporary signal
+    /// mask (`rt_sigsuspend`, and since Stage 24 the `ppoll`/`pselect6`/
+    /// `epoll_pwait*` family), keyed by real tid: the mask to reinstall once
+    /// the waking signal has been delivered. This is the *handshake* slot: a
+    /// masked wait's `WaitMaskSwap::interrupt` records the pre-wait mask
+    /// here, and `deliver_on_answer` moves it to `sigreturn_restore` when it
+    /// actually stages a handler (proving the wait's `EINTR` carries a real
+    /// delivery, not a raced signalfd read). Keyed per thread (Stage 24):
+    /// one process-wide slot let two concurrently parked threads overwrite
+    /// each other's restore.
+    pub suspend_restore: BTreeMap<i32, SigSet>,
+    /// Masks to reinstall when each thread's current signal handler returns,
+    /// keyed by real tid, as a stack (nested handlers restore in LIFO
+    /// order). This mirrors the kernel: a masked wait's `EINTR` pre-loads
+    /// the handler frame's `uc_sigmask` with the pre-wait mask
+    /// (`sigmask_to_save()` under `TIF_RESTORE_SIGMASK`), so the handler
+    /// runs under the *temporary* mask and the original mask comes back
+    /// only when `rt_sigreturn` executes. Avisor's `rt_sigreturn` is
+    /// CONTINUEd (the host kernel owns the real frame), so the virtual half
+    /// of that contract is applied by the dispatch hook in
+    /// `signal::restore_mask_at_sigreturn`.
+    pub sigreturn_restore: BTreeMap<i32, Vec<SigSet>>,
     /// Absolute sandbox-uptime deadline for `ITIMER_REAL`, in nanoseconds.
     ///
     /// Linux interval timers are process-scoped and survive `execve(2)`.
@@ -671,7 +689,8 @@ impl Default for SignalState {
             pending: 0,
             pending_thread: BTreeMap::new(),
             altstack: None,
-            suspend_restore: None,
+            suspend_restore: BTreeMap::new(),
+            sigreturn_restore: BTreeMap::new(),
             real_timer_deadline_ns: None,
             real_timer_interval_ns: 0,
         }
@@ -734,10 +753,13 @@ impl SignalState {
     }
 
     /// Drop per-thread state when a task dies (or before a recycled tid is
-    /// reused): its mask and any thread-directed pending signals.
+    /// reused): its mask, any thread-directed pending signals, and any
+    /// deferred wait-mask restores.
     pub fn drop_thread(&mut self, tid: i32) {
         self.masks.remove(&tid);
         self.pending_thread.remove(&tid);
+        self.suspend_restore.remove(&tid);
+        self.sigreturn_restore.remove(&tid);
     }
 
     /// Fork semantics: pending signals are not inherited; dispositions and
@@ -750,7 +772,10 @@ impl SignalState {
             pending: 0,
             pending_thread: BTreeMap::new(),
             altstack: self.altstack,
-            suspend_restore: None,
+            // A forked child is never mid-wait or mid-handler: no deferred
+            // restores.
+            suspend_restore: BTreeMap::new(),
+            sigreturn_restore: BTreeMap::new(),
             // POSIX interval timers are not inherited across fork.
             real_timer_deadline_ns: None,
             real_timer_interval_ns: 0,
