@@ -1031,8 +1031,7 @@ listeners on the same port after repeated `--net` configuration.
 > [`docs/stages/stage-23-shebang-execution.md`](stages/stage-23-shebang-execution.md);
 > design record:
 > [`docs/design/stage-23-shebang-execution.md`](design/stage-23-shebang-execution.md).
-> The implementation commit link will be added when this working tree is
-> committed.
+> ([commit `3cb1ea5`](https://github.com/provon/avisor/commit/3cb1ea5))
 
 Extend initial launch and virtual `execve(2)` from ELF-only inputs to Linux
 `#!` scripts without asking a shell to interpret non-ELF files.

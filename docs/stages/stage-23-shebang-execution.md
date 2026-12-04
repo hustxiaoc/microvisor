@@ -114,5 +114,5 @@ interpreter with the same path is intentionally irrelevant.
 
 The detailed rationale is in
 [`docs/design/stage-23-shebang-execution.md`](../design/stage-23-shebang-execution.md).
-The implementation commit link will be added after this working tree is
-committed.
+The implementation landed in
+[commit `3cb1ea5`](https://github.com/provon/avisor/commit/3cb1ea5).
