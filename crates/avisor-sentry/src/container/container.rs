@@ -266,9 +266,34 @@ pub fn prepare(spec: ContainerSpec) -> io::Result<Prepared> {
     // guest trust path the CLI negotiated (the private key never leaves the
     // gateway process).
     if let Some((point, content)) = &spec.trust_ca {
+        // The well-known standalone path, for clients pointed at it
+        // explicitly (`--cacert`, a custom SSL_CERT_FILE).
         mounts.push(MountPlan::BindFile {
             point: normalize_container_path(point, "egress CA")?,
             content: Arc::clone(content),
+        });
+        // ...and the rootfs's system CA bundle with the gateway CA appended,
+        // so OpenSSL/GnuTLS/Go clients trust the gateway through their
+        // *normal* trust configuration — no SSL_CERT_FILE needed. The
+        // bundle is read from the rootfs on the host (the resolv_conf()
+        // precedent) and served virtually, so a read-only rootfs is fine.
+        let candidates = [
+            "etc/ssl/certs/ca-certificates.crt",
+            "etc/pki/tls/certs/ca-bundle.crt",
+        ];
+        let bundle = candidates
+            .iter()
+            .find(|c| spec.rootfs.join(c).is_file())
+            .copied()
+            .unwrap_or(candidates[0]);
+        let mut combined = std::fs::read(spec.rootfs.join(bundle)).unwrap_or_default();
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(content);
+        mounts.push(MountPlan::BindFile {
+            point: bundle.to_string(),
+            content: Arc::new(combined),
         });
     }
     for p in &spec.masked {

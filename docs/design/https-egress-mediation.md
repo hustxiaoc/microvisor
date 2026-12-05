@@ -167,10 +167,17 @@ The concrete decisions taken, beyond what the sections above prescribe:
 - **CA provisioning.** The CA is generated inside the gateway at startup
   (ephemeral; a pinned CA may be configured) and the private key never
   leaves the process. The public certificate crosses the socketpair
-  handshake, and the CLI injects it into the guest at
-  `/etc/ssl/certs/avisor-egress-ca.pem` via the Stage 16 `BindFile`
-  mechanism. Clients use it through their normal trust configuration
-  (`SSL_CERT_FILE` / `--cacert` in the test).
+  handshake, and the CLI injects it two ways: a well-known standalone file
+  at `/etc/ssl/certs/avisor-egress-ca.pem`, and — so no `SSL_CERT_FILE` is
+  needed — appended to the rootfs's system CA bundle
+  (`etc/ssl/certs/ca-certificates.crt`, or the RHEL path when that is what
+  the rootfs has), served virtually via the Stage 16 `BindFile` mechanism
+  so a read-only rootfs is unaffected.
+- **Proxy configuration.** The CLI seeds `https_proxy`/`HTTPS_PROXY` in the
+  guest environment with the gateway's handshake address (a user-supplied
+  value wins), so clients that honor proxy variables need no manual
+  `--env`. Clients that honor no proxy configuration at all remain
+  Milestone 2's transparent-mediation case.
 - **Sandbox authentication.** Listener isolation, the design's first
   option: the gateway binds the host side of the dedicated per-sandbox
   veth pair, so only that sandbox can reach it. Proxy authentication
@@ -200,7 +207,8 @@ The concrete decisions taken, beyond what the sections above prescribe:
   same three-line pattern in `run_shim` is follow-up work.
 - **Verification.** `tests/syscalls.rs::stage26_egress_gateway_injects_and_denies`
   covers the Milestone-1 checklist with a local python TLS upstream and a
-  synthetic token: single injected header despite client duplicates,
-  replace-mode placeholder rules, 403 for unconfigured authorities,
-  relayed-not-followed redirects, EPERM for direct egress, and token
-  absence from the guest environment and gateway logs.
+  synthetic token — with **no proxy or CA environment variables passed**:
+  single injected header despite client duplicates, replace-mode
+  placeholder rules, 403 for unconfigured authorities, relayed-not-followed
+  redirects, EPERM for direct egress, automatic proxy-variable seeding, and
+  token absence from the guest environment and gateway logs.

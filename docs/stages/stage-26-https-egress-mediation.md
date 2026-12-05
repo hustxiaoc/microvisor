@@ -63,8 +63,11 @@ Three smaller lessons fell out of the implementation:
   listen address, and tears the gateway down by closing the socket (the
   gateway's watchdog exits on EOF; Drop reaps with a SIGKILL backstop).
 - **Container wiring**: `--egress FILE`; the CA is injected as a read-only
-  `BindFile` at `/etc/ssl/certs/avisor-egress-ca.pem`; the guest's egress
-  allow-list is the gateway's listen address.
+  `BindFile` both at `/etc/ssl/certs/avisor-egress-ca.pem` and appended to
+  the rootfs's system CA bundle (so no `SSL_CERT_FILE` is needed); the
+  guest's egress allow-list is the gateway's listen address; and
+  `https_proxy`/`HTTPS_PROXY` are seeded automatically (a user-supplied
+  value wins), so no manual `--env` is needed either.
 - **`EgressPolicy`** (`kernel/egress.rs`): `Open` without `--egress`
   (unchanged behavior); with it, `connect(2)` permits only the gateway and
   every datagram send fails with `EPERM` — checked at the syscall boundary
@@ -74,18 +77,18 @@ Three smaller lessons fell out of the implementation:
 
 ## End-to-End Walkthrough
 
-`avisor run --net mvX=10.203.0.2/30 --egress gateway.conf --env
-https_proxy=http://10.203.0.1:8443 --env
-SSL_CERT_FILE=/etc/ssl/certs/avisor-egress-ca.pem /usr/bin/curl
+`avisor run --net mvX=10.203.0.2/30 --egress gateway.conf /usr/bin/curl
 https://upstream.test:9443/v1/data`
 
 1. The CLI forks the gateway. The gateway parses its config, generates a
    fresh CA, binds `10.203.0.1:8443` (the veth host address), and reports
    the public CA certificate and listen address over the socketpair.
-2. `prepare()` injects the CA into the guest at
-   `/etc/ssl/certs/avisor-egress-ca.pem` and sets the egress policy to
-   "only `10.203.0.1:8443`". The sandbox starts; the Gofer, Sentry, and
-   guest never see the CA key or the token.
+2. `prepare()` injects the CA into the guest — standalone at
+   `/etc/ssl/certs/avisor-egress-ca.pem` and appended to the system bundle
+   at `/etc/ssl/certs/ca-certificates.crt` — sets the egress policy to
+   "only `10.203.0.1:8443`", and seeds `https_proxy`/`HTTPS_PROXY` with
+   the gateway address. The sandbox starts; the Gofer, Sentry, and guest
+   never see the CA key or the token.
 3. curl connects to the gateway (the only reachable peer), sends
    `CONNECT upstream.test:9443`, and the gateway admits it against the
    route table — an unconfigured authority gets 403 here.
@@ -128,10 +131,12 @@ sudo ip link set mvh up; sudo ip link set mvs up
 sudo ip addr add 10.203.0.1/30 dev mvh
 # gateway.conf: listen = 10.203.0.1:8443 plus one [[route]] (see the test)
 sudo ./target/debug/avisor run --net mvs=10.203.0.2/30 --egress gateway.conf \
-  --env https_proxy=http://10.203.0.1:8443 \
-  --env SSL_CERT_FILE=/etc/ssl/certs/avisor-egress-ca.pem \
   /usr/bin/curl -sS https://upstream.test:9443/v1/data
 ```
+
+No proxy or CA environment variables are needed: the CLI seeds
+`https_proxy`/`HTTPS_PROXY` from the gateway handshake, and the gateway CA
+is appended to the rootfs's system bundle.
 
 ## Known Limitations and Divergences
 

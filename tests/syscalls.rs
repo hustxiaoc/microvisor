@@ -3508,10 +3508,11 @@ server.serve_forever()
             .expect("spawn avisor");
         collect_sandbox(child, Duration::from_secs(30))
     };
-    let proxy_env = [
-        "https_proxy=http://10.203.0.1:8443",
-        "SSL_CERT_FILE=/etc/ssl/certs/avisor-egress-ca.pem",
-    ];
+    // No proxy or CA environment variables are passed: `--egress` seeds
+    // https_proxy/HTTPS_PROXY automatically, and the gateway CA is appended
+    // to the rootfs's system bundle, so the client works with its normal
+    // trust configuration (the design doc's provisioning rule).
+    let proxy_env: [&str; 0] = [];
 
     // 1. An upstream redirect is relayed, never followed: the client sees
     //    the 302 and the upstream log shows exactly one request (with the
@@ -3583,10 +3584,15 @@ server.serve_forever()
         "expected EPERM; stderr:\n{err}"
     );
 
-    // 6. Hygiene: the token appears neither in the guest's environment nor
-    //    in the gateway's log output.
+    // 6. Hygiene: the proxy variables are seeded automatically (no manual
+    //    --env), and the token appears neither in the guest's environment
+    //    nor in the gateway's log output.
     let (out, err, code) = run_egress(&proxy_env, &["/usr/bin/env"]);
     assert_eq!(code, 0, "env run failed; stderr:\n{err}");
+    assert!(
+        out.contains("https_proxy=http://10.203.0.1:8443"),
+        "https_proxy must be seeded automatically: {out}"
+    );
     assert!(!out.contains(token), "token leaked into the guest environment");
     assert!(!err.contains(token), "token leaked into the gateway log");
 }

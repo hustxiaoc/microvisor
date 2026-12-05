@@ -80,8 +80,9 @@ fn print_usage() {
          \x20   --trace-log FILE    write Sentry+Gofer trace lines to FILE\n\
          \x20                       instead of stderr (implies tracing on)\n\
          \x20   --egress FILE       run the HTTPS egress gateway with FILE's\n\
-         \x20                       routes; the guest trusts its CA and may\n\
-         \x20                       reach only the gateway (Stage 26)\n\
+         \x20                       routes; the guest trusts its CA (system\n\
+         \x20                       bundle) and gets https_proxy seeded, so no\n\
+         \x20                       --env is needed; only the gateway is reachable\n\
          \n\
          ENVIRONMENT:\n\
          \x20   RUST_LOG=trace      log every intercepted syscall to stderr"
@@ -316,6 +317,15 @@ fn run_prepared(parsed: ParsedContainer) -> io::Result<ExitCode> {
                 std::sync::Arc::new(handle.ca_pem.clone()),
             ));
             spec.egress_allow = Some((handle.listen.ip(), handle.listen.port()));
+            // Seed the proxy variables so clients that honor them need no
+            // manual `--env`: the gateway address is only known after the
+            // handshake. A user-supplied value always wins.
+            let proxy_url = format!("http://{}:{}", handle.listen.ip(), handle.listen.port());
+            for key in ["https_proxy", "HTTPS_PROXY"] {
+                if !spec.env.iter().any(|kv| kv.starts_with(&format!("{key}="))) {
+                    spec.env.push(format!("{key}={proxy_url}"));
+                }
+            }
             Some(handle)
         }
         None => None,

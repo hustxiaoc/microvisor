@@ -1225,21 +1225,25 @@ reachable peer.
       socketpair handshake carrying only the public CA certificate, and
       EOF-driven teardown.
 - [x] Container wiring: `--egress FILE`, the CA `BindFile` at
-      `/etc/ssl/certs/avisor-egress-ca.pem`, and the guest egress
-      allow-list from the handshake.
+      `/etc/ssl/certs/avisor-egress-ca.pem` **and** appended to the rootfs's
+      system CA bundle (no `SSL_CERT_FILE` needed), automatic
+      `https_proxy`/`HTTPS_PROXY` seeding (no manual `--env` needed), and
+      the guest egress allow-list from the handshake.
 - [x] `EgressPolicy` in the Sentry: `connect(2)` and datagram sends limited
       to the gateway address (`EPERM` otherwise); `Open` without `--egress`.
 - [x] End-to-end verification with a local TLS upstream and a synthetic
       token: injection, replacement, authority refusal, relayed redirects,
-      direct-egress denial, and token hygiene.
+      direct-egress denial, and token hygiene — all with zero proxy/CA
+      environment variables passed.
 
 **Milestone:** ✅ **PASSED** (2026-12-04) — a sandboxed curl keeps its
-original API URL, trusts the per-run gateway CA, and calls the allowed
-route without the upstream token; the upstream sees exactly one injected
-header even when the client sends duplicates; wrong authorities, wrong
-placeholders, and direct egress fail without a credential-bearing upstream
-request; redirects are relayed, not followed; the token appears in neither
-the guest environment nor the gateway logs.
+original API URL and calls the allowed route without the upstream token and
+without any proxy or CA environment configuration (the CLI seeds the proxy
+variables; the gateway CA rides the system bundle); the upstream sees
+exactly one injected header even when the client sends duplicates; wrong
+authorities, wrong placeholders, and direct egress fail without a
+credential-bearing upstream request; redirects are relayed, not followed;
+the token appears in neither the guest environment nor the gateway logs.
 
 **Study material**
 - `man 2 connect`, RFC 9112 (HTTP/1.1 messaging), RFC 8446 (TLS 1.3)
